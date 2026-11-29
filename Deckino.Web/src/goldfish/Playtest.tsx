@@ -91,6 +91,12 @@ export function Playtest({ deck, storageKey, href }: { deck: PlayDeck; storageKe
   )
 }
 
+type Row = 'creatures' | 'other' | 'lands'
+const rowOf = (c: GameCard): Row => {
+  const type = c.faceDown ? 'Creature' : shownType(c)
+  return type.includes('Land') ? 'lands' : type.includes('Creature') ? 'creatures' : 'other'
+}
+
 const zoneNames: Record<Zone, string> = {
   library: 'Library',
   hand: 'Hand',
@@ -259,11 +265,12 @@ export function PlaytestTable({
     else if (zone === 'graveyard' || zone === 'exile') setDrawer({ kind: zone })
   }
 
-  function drop(uid: string, to: Zone, bottom: boolean, onto: string | null) {
+  function drop(uid: string, to: Zone, bottom: boolean, onto: string | null, order: string[] | null) {
     const from = zoneOf(g, uid)
     if (onto) return dispatch({ type: 'attach', uid, to: onto })
     // Dragged off what it was on, onto the battlefield's empty space: on its own again.
     if (from === 'battlefield' && to === 'battlefield' && card(uid).attachedTo) return dispatch({ type: 'attach', uid })
+    if (from === 'battlefield' && to === 'battlefield') return order && playing && dispatch({ type: 'arrange', battlefield: order })
     // Within the library only Shift (to the bottom) moves anything: a looked-at card sent under.
     if (!from || (from === to && !(to === 'library' && bottom)) || !playing) return
     if (to === 'battlefield' && (from === 'hand' || from === 'command')) dispatch({ type: 'play', uid })
@@ -313,7 +320,7 @@ export function PlaytestTable({
       setOver(null)
       setOnto(null)
       const zone = e.type === 'pointercancel' ? null : zoneAt(e.clientX, e.clientY) // a cancelled drag drops nothing
-      if (zone) drop(d.uid, zone, e.shiftKey, ontoAt(e.clientX, e.clientY, d.uid))
+      if (zone) drop(d.uid, zone, e.shiftKey, ontoAt(e.clientX, e.clientY, d.uid), arrangeAt(e.clientX, e.clientY, d.uid))
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)
@@ -381,30 +388,65 @@ export function PlaytestTable({
     .map((c, i) => `radial-gradient(circle at ${light.length === 1 ? 50 : (i / (light.length - 1)) * 100}% 0%, rgb(${colourLight[c]} / 0.10), transparent 55%)`)
     .join(', ')
 
-  // The battlefield in rows: creatures, other permanents, lands. Untapped copies of the same land with nothing on
-  // them stack into one pile.
-  const rows: Record<'creatures' | 'other' | 'lands', { uid: string; pile: number }[]> = { creatures: [], other: [], lands: [] }
-  const piles = new Map<string, { uid: string; pile: number }>()
+  // The battlefield in rows: creatures, other permanents, lands. Copies of the same land with nothing on them stack
+  // into one pile, the tapped ones into a second pile right after it; the two stay where that land first came in.
+  type FieldSlot = { uid: string; pile: number; copies: string[]; land?: string } // land: the card a pile is of
+  const rows: Record<Row, FieldSlot[]> = { creatures: [], other: [], lands: [] }
+  const piles = new Map<string, { untapped?: FieldSlot; tapped?: FieldSlot }>()
+  const landOrder: (FieldSlot | string)[] = [] // a string: where a land's piles go
   const attached = new Map<string, string[]>() // host -> what's on it, in the order they came into play
   for (const uid of g.zones.battlefield) {
     const host = card(uid).attachedTo
     if (host && g.zones.battlefield.includes(host)) attached.set(host, [...(attached.get(host) ?? []), uid])
   }
+  // On top of a pile: the copy just tapped or untapped (so it's the one that turns), else the newest.
+  const prev = h.past[h.past.length - 1]
+  const turned = (uid: string) => prev?.cards[uid] && prev.cards[uid].tapped !== card(uid).tapped
   for (const uid of g.zones.battlefield) {
     if (attached.has(card(uid).attachedTo ?? '')) continue // drawn with its host
     const c = card(uid)
-    const type = c.faceDown ? 'Creature' : shownType(c)
-    const row = type.includes('Land') ? 'lands' : type.includes('Creature') ? 'creatures' : 'other'
-    const stackable = row === 'lands' && !c.tapped && !c.token && !c.backFace && Object.keys(c.counters).length === 0 && !attached.has(uid)
-    const pile = stackable ? piles.get(c.card.id) : undefined
-    if (pile) {
-      pile.pile++
-      pile.uid = uid // the newest copy on top, so a click taps the one played last
+    const row = rowOf(c)
+    const slot: FieldSlot = { uid, pile: 1, copies: [uid] }
+    if (row !== 'lands' || c.token || c.backFace || Object.keys(c.counters).length || attached.has(uid)) {
+      ;(row === 'lands' ? landOrder : rows[row]).push(slot)
       continue
     }
-    const slot = { uid, pile: 1 }
-    if (stackable) piles.set(c.card.id, slot)
-    rows[row].push(slot)
+    const land = piles.get(c.card.id) ?? (landOrder.push(c.card.id), piles.set(c.card.id, {}).get(c.card.id)!)
+    const state = c.tapped ? 'tapped' : 'untapped'
+    const pile = land[state]
+    if (!pile) land[state] = { ...slot, land: c.card.id }
+    else {
+      pile.pile++
+      pile.copies.push(uid)
+      if (turned(uid) || !turned(pile.uid)) pile.uid = uid
+    }
+  }
+  rows.lands = landOrder.flatMap((s) => (typeof s === 'string' ? [piles.get(s)!.untapped, piles.get(s)!.tapped].filter((p) => !!p) : [s]))
+
+  // A permanent dragged within its row, as the new battlefield order: onto another it takes that one's place (a land's
+  // two piles move together), onto the row's empty space it goes last. Null when it moves nowhere.
+  function arrangeAt(x: number, y: number, uid: string): string[] | null {
+    const el = document.elementFromPoint(x, y)
+    const row = rowOf(card(uid))
+    if (el?.closest('[data-row]')?.getAttribute('data-row') !== row) return null
+    const units: FieldSlot[][] = []
+    for (const s of rows[row]) {
+      const last = units.at(-1)?.[0]
+      if (s.land && last?.land === s.land) units.at(-1)!.push(s)
+      else units.push([s])
+    }
+    const unitOf = (u: string) => units.findIndex((unit) => unit.some((s) => s.copies.includes(u)))
+    let target = el.closest('[data-uid]')?.getAttribute('data-uid')
+    const host = target && card(target).attachedTo
+    if (host && g.zones.battlefield.includes(host)) target = host
+    const from = unitOf(uid)
+    const to = target ? unitOf(target) : units.length - 1
+    if (from < 0 || to < 0 || from === to) return null
+    units.splice(to, 0, ...units.splice(from, 1))
+    const order = units.flat().flatMap((s) => s.copies)
+    const inRow = new Set(order)
+    let i = 0
+    return g.zones.battlefield.map((u) => (inRow.has(u) ? order[i++] : u))
   }
 
   const landsInPlay = g.zones.battlefield.filter((u) => !card(u).faceDown && shownType(card(u)).includes('Land')).length
@@ -425,7 +467,7 @@ export function PlaytestTable({
   )
 
   // A permanent with auras or equipment: they peek out above it, behind it.
-  const fieldSlot = (s: { uid: string; pile: number }) => {
+  const fieldSlot = (s: FieldSlot) => {
     const on = attached.get(s.uid)
     if (!on) return slot(s.uid, { pile: s.pile })
     return (
@@ -767,7 +809,7 @@ export function PlaytestTable({
           ))}
         </dl>
         <Text size="sm" c="dimmed" mt="md">
-          Click a card in hand to play it, click a permanent to tap it, click the library to draw, drag cards between zones (hold Shift to put one on
+          Click a card in hand to play it, click a permanent to tap it, click the library to draw, drag cards between zones or onto another permanent in their row to reorder them (hold Shift to put one on
           the bottom of the library), drag an aura or equipment onto a permanent to attach it, and right-click for everything else.
         </Text>
       </Modal>

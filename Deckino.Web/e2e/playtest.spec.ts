@@ -421,3 +421,64 @@ test('auras and equipment go on a permanent: cast onto it, dragged onto it, deta
   await page.mouse.wheel(0, 300)
   await expect.poll(() => handCards.evaluate((e) => e.scrollLeft)).toBeGreaterThan(0)
 })
+
+test('permanents reorder within their row by dragging, and tapped lands pile up beside the untapped ones', async ({ page }, testInfo) => {
+  await page.goto('/playtest?seed=11')
+  await page.getByLabel('Decklist').fill('4 Chief Engineer\n4 Etherium Sculptor\n12 Forest\n12 Island\n')
+  await page.getByRole('button', { name: 'Playtest' }).click()
+  await table(page).getByRole('button', { name: 'Keep' }).click()
+
+  await table(page).getByRole('button', { name: /^Library,/ }).click({ button: 'right' })
+  await page.getByRole('menuitem', { name: 'Search the library' }).click()
+  const search = table(page).getByRole('complementary', { name: 'Search the library' })
+  for (const name of ['Chief Engineer', 'Etherium Sculptor', 'Island', 'Forest', 'Forest', 'Forest', 'Island']) {
+    await search.getByRole('textbox', { name: 'Filter by name' }).fill(name)
+    await search.getByRole('button', { name }).first().click()
+    await page.getByRole('menuitem', { name: 'Battlefield' }).click()
+  }
+  await page.keyboard.press('Escape') // ends the search
+  await expect(search).toHaveCount(0)
+
+  const creatures = battlefield(page).getByRole('group', { name: 'Creatures' })
+  const lands = battlefield(page).getByRole('group', { name: 'Lands' })
+  const order = (row: Locator) => labels(row.locator(':scope > [data-uid]'))
+  const dragOnto = async (from: Locator, to: Locator) => {
+    const a = (await from.boundingBox())!
+    const b = (await to.boundingBox())!
+    await page.mouse.move(a.x + a.width / 2, a.y + a.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2, { steps: 8 })
+    await page.mouse.up()
+  }
+
+  // Creatures: the Sculptor dragged onto the Engineer takes its place.
+  expect(await order(creatures)).toEqual(['Chief Engineer', 'Etherium Sculptor'])
+  await dragOnto(creatures.getByRole('button', { name: 'Etherium Sculptor' }), creatures.getByRole('button', { name: 'Chief Engineer' }))
+  await expect.poll(() => order(creatures)).toEqual(['Etherium Sculptor', 'Chief Engineer'])
+  // Not into another row: a creature dropped on the lands stays a creature, where it was.
+  await dragOnto(creatures.getByRole('button', { name: 'Chief Engineer' }), lands.getByRole('button', { name: 'Island, 2 copies' }))
+  expect(await order(creatures)).toEqual(['Etherium Sculptor', 'Chief Engineer'])
+
+  // Lands: a tapped copy starts a second pile right after its land's, and it's the copy that turns.
+  const turning = (slot: Locator) => slot.evaluate((e) => e.querySelector('[class*="card"]')!.getAnimations().length > 0)
+  expect(await order(lands)).toEqual(['Island, 2 copies', 'Forest, 3 copies'])
+  await lands.getByRole('button', { name: 'Island, 2 copies' }).click()
+  await expect.poll(() => turning(lands.getByRole('button', { name: 'Island, tapped' }))).toBe(true)
+  await expect.poll(() => order(lands)).toEqual(['Island', 'Island, tapped', 'Forest, 3 copies'])
+  await lands.getByRole('button', { name: 'Island', exact: true }).click()
+  await expect.poll(() => order(lands)).toEqual(['Island, tapped, 2 copies', 'Forest, 3 copies'])
+  // Untapping one keeps the Islands where they were, though the Forests came in between them.
+  await lands.getByRole('button', { name: 'Island, tapped, 2 copies' }).click()
+  await expect.poll(() => turning(lands.getByRole('button', { name: 'Island', exact: true }))).toBe(true)
+  await expect.poll(() => order(lands)).toEqual(['Island', 'Island, tapped', 'Forest, 3 copies'])
+  await lands.getByRole('button', { name: 'Forest, 3 copies' }).click()
+  await lands.getByRole('button', { name: 'Forest, 2 copies' }).click()
+  await expect.poll(() => order(lands)).toEqual(['Island', 'Island, tapped', 'Forest', 'Forest, tapped, 2 copies'])
+  // The Forests dragged onto the Islands go in front of them, both piles together.
+  await dragOnto(lands.getByRole('button', { name: 'Forest', exact: true }), lands.getByRole('button', { name: 'Island', exact: true }))
+  await expect.poll(() => order(lands)).toEqual(['Forest', 'Forest, tapped, 2 copies', 'Island', 'Island, tapped'])
+  await milestone(page, testInfo, '67-playtest-arranged', 'screen')
+  // Undo puts them back.
+  await page.keyboard.press('Control+z')
+  await expect.poll(() => order(lands)).toEqual(['Island', 'Island, tapped', 'Forest', 'Forest, tapped, 2 copies'])
+})

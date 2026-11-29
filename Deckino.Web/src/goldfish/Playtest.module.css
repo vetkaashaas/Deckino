@@ -450,6 +450,11 @@
   box-shadow: 0 2px 6px rgb(0 0 0 / 0.5);
 }
 
+/* A tapped card lies across the middle of its square slot: the count goes on its corner, not the slot's. */
+.slot[data-tapped] .pileCount {
+  top: calc(var(--w) * 25 / 126 - 6px);
+}
+
 .badges {
   position: absolute;
   left: 4px;

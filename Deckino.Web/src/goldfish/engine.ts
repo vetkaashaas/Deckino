@@ -54,6 +54,7 @@ export type Action =
   | { type: 'nextTurn' }
   | { type: 'play'; uid: string; backFace?: boolean }
   | { type: 'move'; uid: string; to: Zone; bottom?: boolean }
+  | { type: 'arrange'; battlefield: string[] } // the same permanents in a new order
   | { type: 'tap'; uid: string }
   | { type: 'untapAll' }
   | { type: 'flip'; uid: string }
@@ -242,6 +243,12 @@ export function apply(game: Game, action: Action): Game {
     }
     case 'move':
       return moveCard(game, action.uid, action.to, action.bottom)
+    case 'arrange': {
+      const field = game.zones.battlefield
+      const same = action.battlefield.length === field.length && action.battlefield.every((u) => field.includes(u))
+      if (!same || action.battlefield.every((u, i) => u === field[i])) return game
+      return { ...game, zones: { ...game.zones, battlefield: action.battlefield } }
+    }
     case 'tap':
       return update(game, action.uid, (c) => ({ ...c, tapped: !c.tapped }))
     case 'untapAll': {

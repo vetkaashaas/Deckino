@@ -108,7 +108,10 @@ fn main() {
         let _ = window.update(cx, |_, window, cx| guard_close(services.clone(), window, cx));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
-                cx.quit();
+                // Exit now, not through cx.quit(): after an update restart a windowless Toolbox lingered for minutes,
+                // holding the install folder, and Velopack (which can't open this process to wait for it) gave up
+                // and restarted the old version. Every path that closes the window stopped the services first.
+                std::process::exit(0);
             }
         })
         .detach();

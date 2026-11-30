@@ -223,13 +223,21 @@ impl CardCatalogueLookup {
         let printings = statement
             .query_map(params, |row| {
                 let set_code: String = row.get(1)?;
-                let symbol = self.paths.data_root.join(SET_ICONS_FOLDER).join(format!("{}.svg", set_code.to_lowercase()));
+                let collector_number: String = row.get(3)?;
+                // The List reprints carry their original set's symbol (and a tiny planeswalker bottom left), not The
+                // List's icon: Scryfall numbers them "<original set>-<number>".
+                let symbol_set = match collector_number.split_once('-') {
+                    Some((original, _)) if set_code.eq_ignore_ascii_case("plst") => original,
+                    _ => &set_code,
+                };
+                let symbol =
+                    self.paths.data_root.join(SET_ICONS_FOLDER).join(format!("{}.svg", symbol_set.to_lowercase()));
                 Ok(CataloguePrinting {
                     printing_id: row.get(0)?,
                     symbol_path: symbol.exists().then_some(symbol),
                     set_code,
                     set_name: row.get(2)?,
-                    collector_number: row.get(3)?,
+                    collector_number,
                     art_path: row.get::<_, Option<String>>(4)?.map(|path| self.absolute(&path)),
                 })
             })?

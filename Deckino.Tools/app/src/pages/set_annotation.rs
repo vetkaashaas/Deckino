@@ -117,6 +117,8 @@ struct SetAnnotationPage {
     zoom_offset: Point<f32>,
     /// Where the photo well was last drawn: the pointer's place in it.
     crop_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// A right-button drag moves the zoomed photo: where the pointer was at the last move.
+    pan_from: Option<Point<Pixels>>,
     selected: Option<String>,
     /// The model's confidence per printing for the photo on screen.
     confidences: HashMap<String, f64>,
@@ -152,6 +154,7 @@ impl SetAnnotationPage {
             zoom: 1.,
             zoom_offset: point(0., 0.),
             crop_bounds: Rc::new(Cell::new(Bounds::default())),
+            pan_from: None,
             selected: None,
             confidences: HashMap::new(),
             top_confidence: HashMap::new(),
@@ -488,6 +491,21 @@ impl SetAnnotationPage {
         );
         self.zoom = zoom;
         cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Right-button drag: the photo follows the pointer, within its edges.
+    fn pan_to(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(from) = self.pan_from.filter(|_| event.pressed_button == Some(MouseButton::Right)) else {
+            self.pan_from = None;
+            return;
+        };
+        let (dx, dy) = (f32::from(event.position.x - from.x), f32::from(event.position.y - from.y));
+        self.pan_from = Some(event.position);
+        let zoom = self.zoom;
+        let clamp = |value: f32, size: f32| value.clamp(0., size * (zoom - 1.));
+        self.zoom_offset =
+            point(clamp(self.zoom_offset.x - dx, CROP_WIDTH), clamp(self.zoom_offset.y - dy, CROP_HEIGHT));
         cx.notify();
     }
 
@@ -854,7 +872,15 @@ impl Render for SetAnnotationPage {
                         .object_fit(ObjectFit::Contain),
                 )
             })
-            .on_scroll(cx.listener(|page, event: &ScrollEvent, _, cx| page.zoom_at(event, cx)));
+            .on_scroll(cx.listener(|page, event: &ScrollEvent, _, cx| page.zoom_at(event, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|page, event: &MouseDownEvent, _, _| page.pan_from = Some(event.position)),
+            )
+            .on_mouse_move(cx.listener(|page, event: &MouseMoveEvent, _, cx| page.pan_to(event, cx)))
+            .on_mouse_up(MouseButton::Right, cx.listener(|page, _: &MouseUpEvent, _, _| page.pan_from = None))
+            .on_mouse_up_out(MouseButton::Right, cx.listener(|page, _: &MouseUpEvent, _, _| page.pan_from = None))
+            .when(self.zoom > 1., |el| el.cursor(CursorStyle::OpenHand));
         let tiles: Vec<AnyElement> = current
             .as_ref()
             .map(|item| {
@@ -880,17 +906,23 @@ impl Render for SetAnnotationPage {
                     .disabled(current.is_none())
                     .on_click(cx.listener(|page, _, _, cx| page.move_by(1, cx))),
             )
-            .child(ui::dim("1–9 picks a printing, Enter saves, ← → move, the mouse wheel zooms the photo"));
+            .child(ui::dim("1–9 picks a printing, Enter saves, ← → move, the mouse wheel zooms the photo and a right-drag moves it"));
+        // The buttons stay put; only the printings scroll.
         let candidates = v_flex()
-            .id("set-candidates")
             .flex_1()
             .min_w_0()
             .h_full()
             .min_h_0()
             .gap(px(12.))
-            .overflow_y_scroll()
             .child(actions)
-            .child(h_flex().flex_none().flex_wrap().items_start().gap(px(8.)).children(tiles));
+            .child(
+                div()
+                    .id("set-candidates")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(h_flex().flex_wrap().items_start().gap(px(8.)).children(tiles)),
+            );
 
         ui::page("set-annotation", false)
             .track_focus(&self.focus)

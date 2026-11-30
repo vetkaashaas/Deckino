@@ -129,6 +129,9 @@ pub struct CardIdentity {
     pub oracle_id: Option<String>,
     pub printing_id: Option<String>,
     pub reviewed_utc: Option<DateTime<Utc>>,
+    /// When someone picked PrintingId on the Set Annotation page (or it was the artwork's only printing). Only then
+    /// is PrintingId a set label: Identify Card fills it with a default printing.
+    pub printing_reviewed_utc: Option<DateTime<Utc>>,
 }
 
 fn source_toolbox() -> String {
@@ -160,6 +163,7 @@ impl CardIdentity {
             oracle_id: None,
             printing_id: None,
             reviewed_utc: None,
+            printing_reviewed_utc: None,
         }
     }
 
@@ -172,6 +176,7 @@ impl CardIdentity {
             oracle_id: None,
             printing_id: None,
             reviewed_utc: None,
+            printing_reviewed_utc: None,
             ..self
         }
     }

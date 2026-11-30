@@ -741,6 +741,8 @@ impl CardIdentificationPage {
                 .as_ref()
                 .map(|s| s.candidates.clone())
                 .or_else(|| previous.and_then(|p| p.toolbox_candidates.clone())),
+            // Read from disk when saving (below): the queue's copy predates a set picked on Set Annotation.
+            printing_reviewed_utc: None,
             status: status.to_string(),
             oracle_id,
             printing_id,
@@ -754,7 +756,13 @@ impl CardIdentificationPage {
         let write = rt::spawn(async move {
             let _operation = coordinator.acquire("save card identity")?;
             tokio::task::spawn_blocking(move || -> Result<()> {
-                store.save_identity(&photo.image_path, &identity)?;
+                // A set picked on Set Annotation stays picked while the card and printing do.
+                let printing_reviewed_utc = store
+                    .try_load_identity(&photo.image_path)
+                    .filter(|saved| same_id(&saved.oracle_id, &identity.oracle_id)
+                        && same_id(&saved.printing_id, &identity.printing_id))
+                    .and_then(|saved| saved.printing_reviewed_utc);
+                store.save_identity(&photo.image_path, &CardIdentity { printing_reviewed_utc, ..identity })?;
                 if status == CardIdentityStatus::NOT_A_CARD {
                     save_no_card_annotation(&store, &photo)?;
                 }
@@ -974,12 +982,23 @@ impl CardIdentificationPage {
         let Some(card) = value else { return };
         let lookup = self.services.card_catalogue_lookup.clone();
         let oracle_id = card.oracle_id.clone();
-        let printings = rt::spawn(async move { lookup.printings(&oracle_id).await });
+        // The label on disk, not the queue's copy: Set Annotation may have picked the printing since the queue loaded.
+        let photo = self.current.as_ref().map(|item| item.photo.image_path.clone());
+        let store = photo.as_ref().map(|path| self.services.store_for(path).clone());
+        let printings = rt::spawn(async move {
+            let saved = match (store, photo) {
+                (Some(store), Some(path)) => {
+                    tokio::task::spawn_blocking(move || store.try_load_identity(&path)).await.ok().flatten()
+                }
+                _ => None,
+            };
+            lookup.printings(&oracle_id).await.map(|printings| (printings, saved))
+        });
         cx.spawn(async move |this, cx| {
             let result = printings.await;
             let _ = this.update(cx, |page, cx| {
-                let printings = match result {
-                    Ok(printings) => printings,
+                let (printings, saved) = match result {
+                    Ok(found) => found,
                     Err(error) => {
                         page.status = format!("Could not list the printings of {}: {error:#}", card.name);
                         cx.notify();
@@ -997,15 +1016,22 @@ impl CardIdentificationPage {
                     );
                 }
                 page.printings = page.all_printings.clone();
+                // The printing already saved for this card comes first: confirming the card again must not swap a set
+                // picked on Set Annotation for the model's match.
+                let saved = saved
+                    .filter(|identity| {
+                        identity.oracle_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&card.oracle_id))
+                    })
+                    .and_then(|identity| identity.printing_id.clone());
+                let find = |id: Option<&str>| {
+                    id.and_then(|id| {
+                        page.all_printings.iter().find(|printing| printing.printing_id.eq_ignore_ascii_case(id)).cloned()
+                    })
+                };
                 page.selected_printing = if page.all_printings.len() == 1 {
                     page.all_printings.first().cloned()
                 } else {
-                    page.all_printings
-                        .iter()
-                        .find(|printing| {
-                            card.printing_id.as_deref().is_some_and(|id| printing.printing_id.eq_ignore_ascii_case(id))
-                        })
-                        .cloned()
+                    find(saved.as_deref()).or_else(|| find(card.printing_id.as_deref()))
                 };
                 cx.notify();
             });
@@ -1898,4 +1924,11 @@ fn local_short_date_time(utc: &str) -> Option<String> {
         String::from_utf16_lossy(&date[..date_length as usize - 1]),
         String::from_utf16_lossy(&time[..time_length as usize - 1])
     ))
+}
+
+fn same_id(left: &Option<String>, right: &Option<String>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        (left, right) => left == right,
+    }
 }

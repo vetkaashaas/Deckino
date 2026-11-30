@@ -32,6 +32,8 @@ pub mod identity_production_workflow;
 pub mod model_publish;
 pub mod scryfall;
 pub mod services;
+pub mod set_identifier_workflow;
+pub mod set_suggestions;
 pub mod sync_options;
 pub mod toolbox_update;
 pub mod training_environment;

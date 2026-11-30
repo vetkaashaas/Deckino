@@ -1,0 +1,680 @@
+"""Set identifier: tells apart the paper printings that share one artwork, from the whole card.
+
+The artwork model (artwork.py) names the card and its artwork; printings that reuse the artwork look identical to it.
+This model sees the whole rectified card (set symbol, frame, border, stamps, language) and is only ever asked to rank
+the few printings of one artwork, so it trains on exactly that: one class per printed face of every artwork printed
+more than once, with each batch made of whole artwork groups so the other printings are the negatives.
+
+References are Scryfall's scans: card_images (one printing per artwork) plus printing_images (the other printings),
+both downloaded by the Toolbox's Set Identifier page. Real photos count only when their ``._identity.json`` has a
+``PrintingReviewedUtc`` (the set was checked on the Set Annotation page), never the preselected default. Cards in the
+model benchmark are never trained on; benchmark photos with a checked set are only scored.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import math
+import os
+import random
+import sqlite3
+import sys
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator, Sequence
+
+import numpy as np
+import torch
+from PIL import Image
+from torch import Tensor, nn
+from torch.utils.data import DataLoader, Dataset, Sampler
+from torchvision import transforms
+from torchvision.transforms import functional as TF
+
+from .artwork import _device, _endless, _real_targets, _supervised_contrastive_loss, _write_json
+from .artwork_benchmark import LABEL_STATUSES, benchmark_oracles
+from .artwork_camera_probe import CORNER_NAMES
+from .artwork_mobile import _homography
+from .camera_augmentation import CameraDegradation
+from .events import emit
+from .extraction_phone import phone_frame
+from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork
+
+SET_SCHEMA_VERSION = 1
+# The whole card as the network sees it (width, height): ~1.4 px of input per rectified-card pixel, so the set
+# symbol keeps what the frame has of it. The network's size doesn't depend on it.
+CARD_SIZE = (320, 448)
+EMBEDDING_DIM = 128
+# Scans cut down once to a little over CARD_SIZE (Scryfall's are progressive JPEGs, slow to decode every epoch).
+REFERENCE_SIZE = (352, 492)
+REFERENCE_CACHE = f"set-cards/{REFERENCE_SIZE[0]}x{REFERENCE_SIZE[1]}"
+# Printings of one artwork in a batch, at most; reprinted basics have dozens.
+GROUP_CAP = 8
+REAL_PAIRS_PER_BATCH = 4
+# Labelled photos kept out of training to measure real-photo accuracy, by a hash of the photo (never by session).
+VALIDATION_SHARE = 0.15
+# A suggestion's confidence: the softmax of the candidates' cosines at the ArcFace scale.
+CONFIDENCE_SCALE = 30.0
+# Corner misplacement, as a share of the card: about the extractor's typical miss.
+CORNER_JITTER = 0.02
+
+
+@dataclass(frozen=True)
+class PrintingFace:
+    printing_id: str
+    face_index: int
+    illustration_id: str
+    image_path: str
+    set_code: str
+    collector_number: str
+    name: str
+
+    @property
+    def key(self) -> str:
+        return f"{self.printing_id}:{self.face_index}"
+
+
+@dataclass(frozen=True)
+class SetPhoto:
+    image_path: Path
+    corners: tuple[tuple[float, float], ...]
+    oracle_id: str
+    printing_id: str
+
+
+def _hash(value: str) -> int:
+    return int(hashlib.sha256(value.encode("utf-8")).hexdigest()[:15], 16)
+
+
+def load_printing_faces(data_root: Path) -> tuple[list[PrintingFace], dict[str, int]]:
+    """Every downloaded face of an artwork with more than one paper printing, and what was left out."""
+    connection = sqlite3.connect(f"{(data_root / 'deckino.db').resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        if not connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'printing_images'").fetchone():
+            raise ValueError("The catalogue has no printing images yet: run the Set Identifier page's catalogue stage")
+        images = """
+            SELECT scryfall_id, face_index, illustration_id, status, file_path FROM card_images
+            UNION ALL
+            SELECT scryfall_id, face_index, illustration_id, status, file_path FROM printing_images"""
+        rows = connection.execute(f"""
+            SELECT i.scryfall_id, i.face_index, i.illustration_id, i.status, i.file_path,
+                   c.set_code, c.collector_number, c.name
+            FROM ({images}) i JOIN cards c ON c.scryfall_id = i.scryfall_id
+            WHERE c.is_paper = 1 AND i.illustration_id IS NOT NULL
+              AND COALESCE(c.layout, '') <> 'art_series'
+            ORDER BY i.illustration_id, c.scryfall_id, i.face_index""").fetchall()
+    finally:
+        connection.close()
+    groups: dict[str, list[tuple]] = defaultdict(list)
+    for row in rows:
+        groups[row[2]].append(row)
+    faces: list[PrintingFace] = []
+    report = {"not_downloaded": 0, "missing_file": 0}
+    # A face in both tables (Scryfall Sync moved the artwork's card_images printing since Sync printings) is one class.
+    seen: set[str] = set()
+    for art, members in groups.items():
+        if len({member[0] for member in members}) < 2:
+            continue
+        for printing, face, _, status, path, set_code, collector, name in members:
+            if f"{printing.lower()}:{int(face)}" in seen:
+                continue
+            if status != "downloaded" or not path:
+                report["not_downloaded"] += 1
+            elif not (data_root / path).is_file():
+                report["missing_file"] += 1
+            else:
+                faces.append(PrintingFace(printing.lower(), int(face), art, path, set_code, collector, name))
+                seen.add(faces[-1].key)
+    # A group whose other printings never downloaded has nothing to tell apart.
+    by_art: dict[str, set[str]] = defaultdict(set)
+    for face in faces:
+        by_art[face.illustration_id].add(face.printing_id)
+    faces = [face for face in faces if len(by_art[face.illustration_id]) > 1]
+    return faces, report
+
+
+def load_set_photos(root: Path) -> list[SetPhoto]:
+    """Photos under ``root`` whose set was checked (``PrintingReviewedUtc``) and whose four corners are drawn."""
+    photos: list[SetPhoto] = []
+    for identity_path in sorted(root.rglob("*._identity.json")):
+        try:
+            identity = json.loads(identity_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if identity.get("Status") not in LABEL_STATUSES or not identity.get("OracleId") \
+                or not identity.get("PrintingId") or not identity.get("PrintingReviewedUtc"):
+            continue
+        annotation_path = identity_path.with_name(identity_path.name.replace("._identity.json", "._annotations.json"))
+        if not annotation_path.is_file():
+            continue
+        try:
+            annotation = json.loads(annotation_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not annotation.get("CardPresent") or any(not annotation.get(name) for name in CORNER_NAMES) \
+                or not identity.get("ImageFile"):
+            continue
+        image_path = identity_path.parent / identity["ImageFile"]
+        if image_path.is_file():
+            photos.append(SetPhoto(image_path, tuple((annotation[name]["X"], annotation[name]["Y"]) for name in CORNER_NAMES),
+                                   identity["OracleId"].lower(), identity["PrintingId"].lower()))
+    return photos
+
+
+def _is_validation(photo: SetPhoto, root: Path) -> bool:
+    return _hash(photo.image_path.relative_to(root).as_posix().lower()) % 1000 < VALIDATION_SHARE * 1000
+
+
+def _corner_box(width: int, height: int) -> list[tuple[float, float]]:
+    return [(0., 0.), (width - 1., 0.), (width - 1., height - 1.), (0., height - 1.)]
+
+
+def _warp(image: Image.Image, corners: Sequence[tuple[float, float]], fill: tuple[int, int, int] = (0, 0, 0)) -> Image.Image:
+    """The quadrilateral ``corners`` (pixels: top-left, top-right, bottom-right, bottom-left) as a CARD_SIZE card."""
+    coefficients = _homography(_corner_box(*CARD_SIZE), list(corners))
+    return image.transform(CARD_SIZE, Image.Transform.PERSPECTIVE, coefficients, Image.Resampling.BILINEAR,
+                           fillcolor=fill)
+
+
+def photo_card(frame: Image.Image, corners: Sequence[tuple[float, float]], jitter: float = 0.) -> Image.Image:
+    """The card in a photo as the phone sees it: the photo shrunk to the VGA frame, then rectified."""
+    frame = Image.fromarray(phone_frame(frame))
+    width, height = frame.size
+    points = [((x + random.uniform(-jitter, jitter)) * (width - 1), (y + random.uniform(-jitter, jitter)) * (height - 1))
+              for x, y in corners]
+    return _warp(frame, points)
+
+
+def _reference(data_root: Path, face: PrintingFace) -> Image.Image:
+    source_path = data_root / face.image_path
+    cached = data_root / REFERENCE_CACHE / face.image_path
+    with contextlib.suppress(OSError):
+        if cached.stat().st_mtime >= source_path.stat().st_mtime:
+            with Image.open(cached) as image:
+                return image.convert("RGB")
+    with Image.open(source_path) as source:
+        image = source.convert("RGB").resize(REFERENCE_SIZE, Image.Resampling.LANCZOS)
+    temporary = cached.with_name(f"{cached.name}.{os.getpid()}.tmp")
+    # Only a cache: a full or read-only disk leaves training on the slow path.
+    with contextlib.suppress(OSError):
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        image.save(temporary, "JPEG", quality=95, subsampling=0)
+        temporary.replace(cached)
+    with contextlib.suppress(OSError):
+        temporary.unlink(missing_ok=True)
+    return image
+
+
+def _scan_view(image: Image.Image, rng: random.Random) -> Image.Image:
+    """A scan as a photo's rectified card: corners a little off (some background shows, or some border is lost)."""
+    width, height = image.size
+    points = [(x + rng.uniform(-CORNER_JITTER, CORNER_JITTER) * width, y + rng.uniform(-CORNER_JITTER, CORNER_JITTER) * height)
+              for x, y in _corner_box(width, height)]
+    background = tuple(rng.randrange(256) for _ in range(3))
+    return _warp(image, points, background)
+
+
+_COLOUR = transforms.RandomApply([transforms.ColorJitter(contrast=0.15, saturation=0.15, hue=0.03)], p=0.5)
+
+
+class ScanPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
+    """Two uint8 views of each printing face's scan; CameraDegradation runs on the training device."""
+
+    def __init__(self, data_root: Path, faces: Sequence[PrintingFace]) -> None:
+        self.data_root, self.faces = data_root, list(faces)
+
+    def __len__(self) -> int:
+        return len(self.faces)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, Tensor, int]:
+        image = _reference(self.data_root, self.faces[index])
+        rng = random.Random()
+        return (TF.pil_to_tensor(_COLOUR(_scan_view(image, rng))), TF.pil_to_tensor(_COLOUR(_scan_view(image, rng))),
+                index)
+
+
+class PhotoPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
+    """Two views of each labelled photo (the corners jittered differently), already normalized."""
+
+    def __init__(self, photos: Sequence[SetPhoto]) -> None:
+        self.photos = list(photos)
+        self.transform = transforms.Compose([
+            transforms.RandomApply([transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02)], p=0.7),
+            transforms.ToTensor(), transforms.Normalize(NORMALIZE_MEAN, NORMALIZE_STD)])
+
+    def __len__(self) -> int:
+        return len(self.photos)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, Tensor, int]:
+        photo = self.photos[index]
+        with Image.open(photo.image_path) as source:
+            frame = source.convert("RGB")
+        return (self.transform(photo_card(frame, photo.corners, CORNER_JITTER / 2)),
+                self.transform(photo_card(frame, photo.corners, CORNER_JITTER / 2)), index)
+
+
+class GroupBatchSampler(Sampler[list[int]]):
+    """Batches of whole artwork groups (at most GROUP_CAP printings each), so other printings are the negatives."""
+
+    def __init__(self, faces: Sequence[PrintingFace], batch_size: int) -> None:
+        groups: dict[str, list[int]] = defaultdict(list)
+        for index, face in enumerate(faces):
+            # A resumed run's class whose image is gone keeps its head row but has no scan to draw.
+            if face.image_path:
+                groups[face.illustration_id].append(index)
+        self.groups, self.batch_size = list(groups.values()), batch_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        order = random.sample(self.groups, len(self.groups))
+        batch: list[int] = []
+        for group in order:
+            # A small batch (after an out-of-memory retry) still takes a group, never an empty batch.
+            members = random.sample(group, min(GROUP_CAP, self.batch_size, len(group)))
+            if batch and len(batch) + len(members) > self.batch_size:
+                yield batch
+                batch = []
+            batch.extend(members)
+        if len(batch) >= 2:
+            yield batch
+
+    def __len__(self) -> int:
+        return math.ceil(sum(min(GROUP_CAP, self.batch_size, len(group)) for group in self.groups) / self.batch_size)
+
+
+def _normalize(views: Tensor) -> Tensor:
+    return TF.normalize(views, NORMALIZE_MEAN, NORMALIZE_STD)
+
+
+def _classes(output: Path, faces: list[PrintingFace], resuming: bool) -> list[PrintingFace]:
+    """The run's classes: fixed when it started, so a resumed run keeps its head even if more images arrived."""
+    path = output / "printings.json"
+    if resuming and path.is_file():
+        known = {face.key: face for face in faces}
+        saved = json.loads(path.read_text(encoding="utf-8"))["printings"]
+        # A class whose image went away since the run started keeps its place (the head's row) without scans.
+        missing = [item for item in saved if item["key"] not in known]
+        if missing:
+            emit("set_classes_missing_images", count=len(missing), example=missing[0]["key"])
+        return [known.get(item["key"]) or PrintingFace(item["printing_id"], int(item["face_index"]),
+                                                       item["illustration_id"], "", item["set_code"],
+                                                       item["collector_number"], item["name"]) for item in saved]
+    _write_json(path, {"set_schema_version": SET_SCHEMA_VERSION, "printings": [
+        {"key": face.key, "printing_id": face.printing_id, "face_index": face.face_index,
+         "illustration_id": face.illustration_id, "set_code": face.set_code,
+         "collector_number": face.collector_number, "name": face.name} for face in faces]})
+    return faces
+
+
+def _photo_candidates(photos: Sequence[SetPhoto], faces: Sequence[PrintingFace]) -> tuple[list[SetPhoto], Tensor | None]:
+    """The photos whose printing is a class, and each one's classes (that printing's faces), padded by repeats."""
+    by_printing: dict[str, list[int]] = defaultdict(list)
+    for index, face in enumerate(faces):
+        by_printing[face.printing_id].append(index)
+    kept = [photo for photo in photos if photo.printing_id in by_printing]
+    if not kept:
+        return [], None
+    rows = [by_printing[photo.printing_id] for photo in kept]
+    width = max(len(row) for row in rows)
+    return kept, torch.tensor([row + row[:1] * (width - len(row)) for row in rows])
+
+
+def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs: int, batch_size: int,
+              learning_rate: float, workers: int, device_name: str, cuda_device_index: int | None, seed: int,
+              resume: Path | None) -> dict[str, Any]:
+    if epochs < 1 or batch_size < 8:
+        raise ValueError("epochs must be positive and the batch at least 8 printings")
+    torch.manual_seed(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    data_root = data_root.resolve()
+    output = artifacts_root / model_version
+    output.mkdir(parents=True, exist_ok=True)
+    found, excluded = load_printing_faces(data_root)
+    faces = _classes(output, found, resume is not None)
+    if len(faces) < 2:
+        raise ValueError("Fewer than two printings share an artwork: download the printing images first")
+    imports = data_root / "training" / "camera" / "imports"
+    benchmarked = benchmark_oracles(data_root)
+    labelled = load_set_photos(imports) if imports.is_dir() else []
+    training_photos = [photo for photo in labelled if photo.oracle_id not in benchmarked
+                       and not _is_validation(photo, imports)]
+    photos, photo_candidates = _photo_candidates(training_photos, faces)
+    # At least two scans (one group) per batch, and the total still the batch asked for.
+    real_pairs = min(REAL_PAIRS_PER_BATCH, len(photos), batch_size // 2 - 2)
+    emit("set_dataset", printings=len({face.printing_id for face in faces}), faces=len(faces),
+         artworks=len({face.illustration_id for face in faces}), labelled_photos=len(labelled),
+         training_photos=len(photos), **excluded)
+
+    device = _device(device_name, cuda_device_index)
+    model = EmbeddingNetwork(EMBEDDING_DIM, pretrained=resume is None).to(device)
+    head = ArcMarginProduct(EMBEDDING_DIM, len(faces)).to(device)
+    groups = {art: index for index, art in enumerate(sorted({face.illustration_id for face in faces}))}
+    class_groups = torch.tensor([groups[face.illustration_id] for face in faces], device=device)
+    optimizer = torch.optim.AdamW(list(model.parameters()) + list(head.parameters()), lr=learning_rate,
+                                  weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    config = {"set_schema_version": SET_SCHEMA_VERSION, "model_version": model_version, "card_size": list(CARD_SIZE),
+              "embedding_dim": EMBEDDING_DIM, "classes": len(faces), "batch_size": batch_size, "epochs": epochs,
+              "learning_rate": learning_rate, "seed": seed, "real_photos": len(photos),
+              "real_photo_pairs_per_batch": real_pairs, "group_cap": GROUP_CAP}
+    start_epoch, best_loss = 0, math.inf
+    if resume is not None:
+        checkpoint = torch.load(resume, map_location="cpu", weights_only=False)
+        if checkpoint.get("config", {}).get("classes") != len(faces):
+            raise ValueError("The checkpoint's printing classes don't match this run")
+        model.load_state_dict(checkpoint["model_state"])
+        head.load_state_dict(checkpoint["head_state"])
+        optimizer.load_state_dict(checkpoint["optimizer_state"])
+        scheduler.load_state_dict(checkpoint["scheduler_state"])
+        start_epoch, best_loss = int(checkpoint["completed_epoch"]), float(checkpoint["best_loss"])
+        # Fresh randomness for the remaining epochs, not a replay of epoch 1's batches and augmentations.
+        torch.manual_seed(seed + start_epoch)
+        random.seed(seed + start_epoch)
+        np.random.seed(seed + start_epoch)
+        emit("set_checkpoint_resumed", completed_epoch=start_epoch)
+    _write_json(output / "configuration.json", config)
+
+    loader = DataLoader(ScanPairDataset(data_root, faces),
+                        batch_sampler=GroupBatchSampler(faces, max(2, batch_size // 2 - real_pairs)),
+                        num_workers=workers, pin_memory=device.type == "cuda", persistent_workers=workers > 0)
+    real_batches = None
+    if photos:
+        real_batches = _endless(DataLoader(PhotoPairDataset(photos), batch_size=real_pairs, shuffle=True,
+                                           num_workers=min(2, workers), drop_last=True,
+                                           persistent_workers=workers > 0))
+    degrade = CameraDegradation()
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+
+    def save(path: Path, epoch: int) -> None:
+        temporary = path.with_suffix(".tmp")
+        torch.save({"set_schema_version": SET_SCHEMA_VERSION, "config": config, "completed_epoch": epoch,
+                    "best_loss": best_loss, "model_state": model.state_dict(), "head_state": head.state_dict(),
+                    "optimizer_state": optimizer.state_dict(), "scheduler_state": scheduler.state_dict()}, temporary)
+        temporary.replace(path)
+
+    for epoch in range(start_epoch + 1, epochs + 1):
+        started, total, batches = time.monotonic(), 0.0, 0
+        model.train()
+        head.train()
+        for first, second, labels in loader:
+            images = [_normalize(degrade(torch.cat((first, second)).to(device, non_blocking=True)))]
+            labels = labels.to(device)
+            labels = torch.cat((labels, labels))
+            if real_batches is not None:
+                real_first, real_second, photo_indices = next(real_batches)
+                images.append(torch.cat((real_first, real_second)).to(device, non_blocking=True))
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
+                embeddings = model(torch.cat(images)).float()
+            if real_batches is not None:
+                labels = torch.cat((labels, _real_targets(embeddings[labels.shape[0]:].detach(),
+                                                          photo_candidates[photo_indices].to(device),
+                                                          head.weight.detach())))
+            logits = head(embeddings, labels)
+            # The task itself: pick the right printing among the artwork's printings only.
+            same_artwork = class_groups.unsqueeze(0) == class_groups[labels].unsqueeze(1)
+            loss = (nn.functional.cross_entropy(logits, labels)
+                    + nn.functional.cross_entropy(logits.masked_fill(~same_artwork, -torch.inf), labels)
+                    + 0.2 * _supervised_contrastive_loss(embeddings, labels, 0.07))
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            total += float(loss.detach())
+            batches += 1
+        scheduler.step()
+        epoch_loss = total / max(1, batches)
+        if not math.isfinite(epoch_loss):
+            raise ValueError(f"Training diverged in epoch {epoch} (loss {epoch_loss}): resume from the last checkpoint "
+                             "or start a new run with a lower learning rate")
+        improved = epoch_loss < best_loss - 1e-5
+        if improved:
+            best_loss = epoch_loss
+        save(output / "last.pt", epoch)
+        if improved:
+            save(output / "best.pt", epoch)
+        emit("set_epoch_completed", epoch=epoch, epochs=epochs, loss=epoch_loss,
+             elapsed_seconds=round(time.monotonic() - started, 1))
+    return {"model_version": model_version, "best_loss": best_loss}
+
+
+def _load_model(checkpoint_path: Path, device: torch.device) -> EmbeddingNetwork:
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model = EmbeddingNetwork(int(checkpoint["config"]["embedding_dim"]), pretrained=False)
+    model.load_state_dict(checkpoint["model_state"])
+    return model.to(device).eval()
+
+
+class _CleanScans(Dataset[Tensor]):
+    def __init__(self, data_root: Path, faces: Sequence[PrintingFace]) -> None:
+        self.data_root, self.faces = data_root, list(faces)
+
+    def __len__(self) -> int:
+        return len(self.faces)
+
+    def __getitem__(self, index: int) -> Tensor:
+        image = _reference(self.data_root, self.faces[index]).resize(CARD_SIZE, Image.Resampling.BICUBIC)
+        return TF.pil_to_tensor(image)
+
+
+class _SeededScanViews(Dataset[Tensor]):
+    def __init__(self, data_root: Path, faces: Sequence[PrintingFace]) -> None:
+        self.data_root, self.faces = data_root, list(faces)
+
+    def __len__(self) -> int:
+        return len(self.faces)
+
+    def __getitem__(self, index: int) -> Tensor:
+        face = self.faces[index]
+        rng = random.Random(_hash(f"test:{face.key}"))
+        return TF.pil_to_tensor(_scan_view(_reference(self.data_root, face), rng))
+
+
+@torch.inference_mode()
+def _embed(model: EmbeddingNetwork, dataset: Dataset, device: torch.device, batch_size: int, workers: int,
+           degrade: CameraDegradation | None = None) -> Tensor:
+    vectors = []
+    for views in DataLoader(dataset, batch_size=batch_size, num_workers=workers):
+        views = views.to(device)
+        views = degrade(views) if degrade is not None else views.float() / 255
+        vectors.append(model(_normalize(views)).float().cpu())
+    return torch.cat(vectors)
+
+
+def _rank(query: Tensor, references: Tensor, candidates: Sequence[int], faces: Sequence[PrintingFace]) -> list[dict[str, Any]]:
+    """Candidate printings best first; a printing scores its best face. Confidence is a softmax over printings."""
+    scores: dict[str, float] = {}
+    for index in candidates:
+        score = float(references[index] @ query)
+        printing = faces[index].printing_id
+        scores[printing] = max(score, scores.get(printing, -1.))
+    ranked = sorted(scores.items(), key=lambda item: -item[1])
+    weights = np.exp(CONFIDENCE_SCALE * (np.array([score for _, score in ranked]) - ranked[0][1]))
+    return [{"printing_id": printing, "score": round(score, 4), "confidence": round(float(weight / weights.sum()), 4)}
+            for (printing, score), weight in zip(ranked, weights)]
+
+
+def _real_scores(model: EmbeddingNetwork, photos: Sequence[SetPhoto], references: Tensor, faces: Sequence[PrintingFace],
+                 device: torch.device) -> dict[str, Any]:
+    by_printing: dict[str, list[int]] = defaultdict(list)
+    by_art: dict[str, list[int]] = defaultdict(list)
+    for index, face in enumerate(faces):
+        by_printing[face.printing_id].append(index)
+        by_art[face.illustration_id].append(index)
+    results = []
+    for photo in photos:
+        if photo.printing_id not in by_printing:
+            continue
+        candidates = sorted({index for face in by_printing[photo.printing_id]
+                             for index in by_art[faces[face].illustration_id]})
+        # Only its own printing left (the others' images gone): nothing to tell apart, as in the synthetic scores.
+        if len({faces[index].printing_id for index in candidates}) < 2:
+            continue
+        with Image.open(photo.image_path) as source:
+            card = photo_card(source.convert("RGB"), photo.corners)
+        with torch.inference_mode():
+            query = model(_normalize(TF.to_tensor(card).unsqueeze(0).to(device))).float().cpu()[0]
+        ranked = _rank(query, references, candidates, faces)
+        results.append({"image": photo.image_path.name, "printing_id": photo.printing_id,
+                        "predicted": ranked[0]["printing_id"], "confidence": ranked[0]["confidence"],
+                        "candidates": len(ranked), "correct": ranked[0]["printing_id"] == photo.printing_id})
+    return _summary(results)
+
+
+def _summary(results: list[dict[str, Any]]) -> dict[str, Any]:
+    confident = [item for item in results if item["confidence"] >= 0.9]
+    return {"count": len(results),
+            "top1": round(sum(item["correct"] for item in results) / len(results), 4) if results else None,
+            "confident_share": round(len(confident) / len(results), 4) if results else None,
+            "confident_precision": round(sum(item["correct"] for item in confident) / len(confident), 4)
+            if confident else None,
+            "wrong": [item for item in results if not item["correct"]][:200]}
+
+
+def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: str, cuda_device_index: int | None,
+                 batch_size: int, workers: int) -> dict[str, Any]:
+    """Top-1 among each artwork's printings: synthetic camera views of every scan, held-out labelled photos and the
+    benchmark's photos. Also writes the reference embeddings the suggestions and the app score against."""
+    data_root = data_root.resolve()
+    torch.manual_seed(20261129)
+    random.seed(20261129)
+    device = _device(device_name, cuda_device_index)
+    model = _load_model(checkpoint, device)
+    artifact_root = checkpoint.parent
+    saved = json.loads((artifact_root / "printings.json").read_text(encoding="utf-8"))["printings"]
+    known = {face.key: face for face in load_printing_faces(data_root)[0]}
+    faces = [known[item["key"]] for item in saved if item["key"] in known]
+    if not faces:
+        raise ValueError("None of this run's printings are in the catalogue's downloaded images: run Sync printings "
+                         "and the images stage again")
+    references = _embed(model, _CleanScans(data_root, faces), device, batch_size, workers)
+    np.save(artifact_root / "printing-embeddings.npy", references.numpy().astype(np.float16))
+    _write_json(artifact_root / "printing-embeddings.json", {
+        "set_schema_version": SET_SCHEMA_VERSION, "dtype": "float16", "dimension": int(references.shape[1]),
+        "keys": [face.key for face in faces]})
+    emit("set_references_embedded", faces=len(faces))
+
+    # Synthetic: one seeded camera view per scan, ranked among its artwork's printings.
+    queries = _embed(model, _SeededScanViews(data_root, faces), device, batch_size, workers, CameraDegradation())
+    by_art: dict[str, list[int]] = defaultdict(list)
+    for index, face in enumerate(faces):
+        by_art[face.illustration_id].append(index)
+    synthetic = []
+    for index, face in enumerate(faces):
+        # A group cut to one printing (the others' images gone) has nothing to tell apart.
+        if len({faces[other].printing_id for other in by_art[face.illustration_id]}) < 2:
+            continue
+        ranked = _rank(queries[index], references, by_art[face.illustration_id], faces)
+        synthetic.append({"image": face.key, "printing_id": face.printing_id, "predicted": ranked[0]["printing_id"],
+                          "confidence": ranked[0]["confidence"], "candidates": len(ranked),
+                          "correct": ranked[0]["printing_id"] == face.printing_id})
+    imports = data_root / "training" / "camera" / "imports"
+    validation = [photo for photo in (load_set_photos(imports) if imports.is_dir() else [])
+                  if _is_validation(photo, imports)]
+    benchmark_root = data_root / "training" / "camera" / "benchmark"
+    benchmark = load_set_photos(benchmark_root) if benchmark_root.is_dir() else []
+    report = {"set_schema_version": SET_SCHEMA_VERSION, "model_version": artifact_root.name,
+              "printings": len({face.printing_id for face in faces}), "artworks": len(by_art),
+              "synthetic": _summary(synthetic),
+              "real_validation": _real_scores(model, validation, references, faces, device),
+              "benchmark": _real_scores(model, benchmark, references, faces, device)}
+    _write_json(output, report)
+    emit("set_evaluated", synthetic_top1=report["synthetic"]["top1"],
+         real_validation_top1=report["real_validation"]["top1"], real_validation=report["real_validation"]["count"],
+         benchmark_top1=report["benchmark"]["top1"], benchmark=report["benchmark"]["count"])
+    return report
+
+
+class _NormalizedNetwork(nn.Module):
+    """[0, 1] RGB in, the L2-normalized printing embedding out."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
+        self.register_buffer("mean", torch.tensor(NORMALIZE_MEAN).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor(NORMALIZE_STD).view(1, 3, 1, 1))
+
+    def forward(self, card: Tensor) -> Tensor:
+        return self.model((card - self.mean) / self.std)
+
+
+def export_set(checkpoint: Path) -> Path:
+    """printing.onnx beside the checkpoint: input ``card`` [1, 3, 448, 320] float RGB in [0, 1], output ``embedding``."""
+    model = _NormalizedNetwork(_load_model(checkpoint, torch.device("cpu"))).eval()
+    path = checkpoint.parent / "printing.onnx"
+    dummy = torch.rand(1, 3, CARD_SIZE[1], CARD_SIZE[0])
+    options = dict(input_names=["card"], output_names=["embedding"], opset_version=17)
+    try:
+        torch.onnx.export(model, dummy, str(path), dynamo=False, do_constant_folding=True, **options)
+    except TypeError:  # torch before 2.5 has no dynamo switch and exports TorchScript anyway.
+        torch.onnx.export(model, dummy, str(path), do_constant_folding=True, **options)
+    import onnxruntime as ort
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    with torch.inference_mode():
+        expected = model(dummy).numpy()
+    error = float(np.abs(session.run(["embedding"], {"card": dummy.numpy()})[0] - expected).max())
+    if error > 1e-3:
+        raise ValueError(f"printing.onnx disagrees with the checkpoint by {error}")
+    emit("set_exported", onnx=path.name, bytes=path.stat().st_size, max_abs_error=error)
+    return path
+
+
+def resolve_set_version(training_root: Path, model_version: str | None) -> str:
+    if model_version:
+        return model_version
+    pointer = training_root / "current-set.json"
+    if pointer.is_file():
+        version = json.loads(pointer.read_text(encoding="utf-8-sig")).get("model_version")
+        if version:
+            return str(version)
+    raise ValueError("No set model on this PC yet: train one on the Set Identifier page or pull one on Model Sync")
+
+
+def run_set_worker(training_root: Path, model_version: str | None = None) -> int:
+    """Keep the current set model loaded and rank one photo's candidate printings per request, over JSON lines:
+    ``{"request_id", "image_path", "corners": [{"x", "y"} x4], "printing_ids": [...]}`` in, ``set_suggestion``
+    (or ``set_suggestion_error``) out. Guesses for review only: never train on them."""
+    import onnxruntime as ort
+    try:
+        version = resolve_set_version(training_root, model_version)
+        root = training_root / "artifacts" / version
+        for name in ("printing.onnx", "printing-embeddings.npy", "printing-embeddings.json"):
+            if not (root / name).is_file():
+                raise ValueError(f"{version} is missing {name}")
+    except ValueError as error:
+        emit("set_worker_error", message=str(error))
+        return 1
+    keys = json.loads((root / "printing-embeddings.json").read_text(encoding="utf-8"))["keys"]
+    references = torch.from_numpy(np.load(root / "printing-embeddings.npy").astype(np.float32))
+    faces = [PrintingFace(key.rsplit(":", 1)[0], int(key.rsplit(":", 1)[1]), "", "", "", "", "") for key in keys]
+    by_printing: dict[str, list[int]] = defaultdict(list)
+    for index, face in enumerate(faces):
+        by_printing[face.printing_id].append(index)
+    session = ort.InferenceSession(str(root / "printing.onnx"), providers=["CPUExecutionProvider"])
+    emit("set_worker_ready", model_version=version)
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        request_id = None
+        try:
+            request = json.loads(line)
+            request_id = str(request["request_id"])
+            corners = [(point["x"], point["y"]) for point in request["corners"]]
+            # A ranking without some of the printings would be sure of the rest: no answer beats a false 100%.
+            unknown = [printing for printing in request["printing_ids"] if printing.lower() not in by_printing]
+            if unknown:
+                raise ValueError(f"{version} has no reference for {len(unknown)} of this photo's "
+                                 f"{len(request['printing_ids'])} printings: train a run after Sync printings")
+            with Image.open(request["image_path"]) as source:
+                card = photo_card(source.convert("RGB"), corners)
+            embedding = session.run(["embedding"], {"card": TF.to_tensor(card).unsqueeze(0).numpy()})[0][0]
+            candidates = [index for printing in request["printing_ids"] for index in by_printing.get(printing.lower(), [])]
+            ranked = _rank(torch.from_numpy(embedding), references, candidates, faces) if candidates else []
+            emit("set_suggestion", request_id=request_id, model_version=version, candidates=[
+                {"PrintingId": item["printing_id"], "Score": item["score"], "Confidence": item["confidence"]}
+                for item in ranked])
+        except Exception as error:  # A bad photo must not stop the warm worker.
+            emit("set_suggestion_error", request_id=request_id, message=str(error))
+    return 0

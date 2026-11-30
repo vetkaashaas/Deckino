@@ -41,6 +41,21 @@ const ART_FOR_ORACLE: &str = "
     (SELECT i.file_path FROM cards c JOIN card_images i ON i.scryfall_id = c.scryfall_id
      WHERE c.oracle_id = o.oracle_id AND +i.status = 'downloaded' ORDER BY c.released_at DESC, i.face_index LIMIT 1)";
 
+// A printing's cached front: card_images holds one printing per artwork, printing_images the other printings of
+// artworks printed more than once (downloaded from the Set Identifier page).
+const PRINTING_ART: &str = "
+    COALESCE((SELECT file_path FROM card_images WHERE scryfall_id = c.scryfall_id AND status = 'downloaded'
+              ORDER BY face_index LIMIT 1),
+             (SELECT file_path FROM printing_images WHERE scryfall_id = c.scryfall_id AND status = 'downloaded'
+              ORDER BY face_index LIMIT 1))";
+
+// The illustrations on a printing's faces. (`+c.is_paper` in the query keeps SQLite on these lookups instead of
+// scanning every paper printing: 0.2 ms a photo instead of 55.)
+const SHARED_ARTS: &str = "
+    SELECT illustration_id FROM card_images WHERE scryfall_id = $printingId
+    UNION SELECT illustration_id FROM printing_images WHERE scryfall_id = $printingId
+    UNION SELECT illustration_id FROM cards WHERE scryfall_id = $printingId";
+
 /// Card names and cached full-card images for the Identify Card page, from the synced Scryfall catalogue.
 /// Image paths are stored relative to the data root and returned absolute.
 pub struct CardCatalogueLookup {
@@ -154,17 +169,57 @@ impl CardCatalogueLookup {
     /// Every paper printing of a card, newest first, for picking the exact one in a photo.
     pub async fn printings(&self, oracle_id: &str) -> Result<Vec<CataloguePrinting>> {
         let connection = self.database.open()?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(&format!(
             "SELECT c.scryfall_id AS PrintingId, c.set_code AS SetCode, s.name AS SetName,
                    c.collector_number AS CollectorNumber,
-                   (SELECT file_path FROM card_images WHERE scryfall_id = c.scryfall_id AND status = 'downloaded'
-                    ORDER BY face_index LIMIT 1) AS ArtPath
+                   {PRINTING_ART} AS ArtPath
             FROM cards c LEFT JOIN sets s ON s.code = c.set_code
             WHERE c.oracle_id = $oracleId AND c.is_paper = 1
             ORDER BY c.released_at DESC, c.set_code, length(c.collector_number), c.collector_number",
+        ))?;
+        self.read_printings(&mut statement, named_params! {"$oracleId": oracle_id})
+    }
+
+    /// Whether every paper printing is in the catalogue (Set Identifier's "Sync printings"), not only one per artwork.
+    /// Until then every artwork looks printed once.
+    pub fn has_all_printings(&self) -> Result<bool> {
+        let connection = self.database.open()?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM sync_state WHERE bulk_type = 'default_cards'",
+            [],
+            |row| row.get(0),
         )?;
+        Ok(count > 0)
+    }
+
+    /// The paper printings that show the same illustration as a printing's faces, the printing itself among them,
+    /// newest first: the set identifier's candidates. One printing alone means its set needs no picking.
+    pub async fn shared_art_printings(&self, printing_id: &str) -> Result<Vec<CataloguePrinting>> {
+        let connection = self.database.open()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT c.scryfall_id AS PrintingId, c.set_code AS SetCode, s.name AS SetName,
+                   c.collector_number AS CollectorNumber,
+                   {PRINTING_ART} AS ArtPath
+            FROM cards c LEFT JOIN sets s ON s.code = c.set_code
+            WHERE +c.is_paper = 1 AND c.layout IS NOT 'art_series' AND c.scryfall_id IN (
+                SELECT scryfall_id FROM card_images WHERE illustration_id IN ({SHARED_ARTS})
+                UNION SELECT scryfall_id FROM printing_images WHERE illustration_id IN ({SHARED_ARTS})
+                -- A printing whose face neither table holds right now (Scryfall Sync moved the artwork's card_images
+                -- printing since Sync printings): still a candidate, or a photo could be set as the only printing.
+                UNION SELECT scryfall_id FROM cards WHERE illustration_id IN ({SHARED_ARTS})
+                UNION SELECT $printingId)
+            ORDER BY c.released_at DESC, c.set_code, length(c.collector_number), c.collector_number",
+        ))?;
+        self.read_printings(&mut statement, named_params! {"$printingId": printing_id})
+    }
+
+    fn read_printings(
+        &self,
+        statement: &mut rusqlite::Statement,
+        params: &[(&str, &dyn rusqlite::ToSql)],
+    ) -> Result<Vec<CataloguePrinting>> {
         let printings = statement
-            .query_map(named_params! {"$oracleId": oracle_id}, |row| {
+            .query_map(params, |row| {
                 Ok(CataloguePrinting {
                     printing_id: row.get(0)?,
                     set_code: row.get(1)?,

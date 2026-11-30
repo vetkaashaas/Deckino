@@ -57,6 +57,7 @@ impl TrainingRunSyncService {
     pub const DELETED_PREFIX: &str = "training-runs/deleted/";
     pub const ARTWORK_KIND: &str = "artwork";
     pub const EXTRACTION_KIND: &str = "extraction";
+    pub const SET_KIND: &str = "set";
 
     pub fn new(
         paths: TrainingPaths,
@@ -119,6 +120,16 @@ impl TrainingRunSyncService {
             self.upload(Self::EXTRACTION_KIND, &extraction, &zip_path, cancel).await?;
             uploaded.push(extraction);
         }
+        if let Some(set) = self.exporter.resolve_packable_set_model()
+            && !in_bucket.contains(&BucketTrainingRun::new(Self::SET_KIND, set.as_str(), 0).key())
+        {
+            let zip_path = {
+                let _lease = self.coordinator.acquire("pack a training run")?;
+                self.exporter.export_set_identity(&set, cancel).await?
+            };
+            self.upload(Self::SET_KIND, &set, &zip_path, cancel).await?;
+            uploaded.push(set);
+        }
         Ok(uploaded)
     }
 
@@ -149,12 +160,12 @@ impl TrainingRunSyncService {
             let parts: Vec<&str> = item.key[Self::PREFIX.len()..].split('/').collect();
             // The version names the local download (incoming/<kind>-<version>.zip): one with a path in it is skipped.
             match parts.as_slice() {
-                [kind @ (Self::ARTWORK_KIND | Self::EXTRACTION_KIND), name]
+                [kind @ (Self::ARTWORK_KIND | Self::EXTRACTION_KIND | Self::SET_KIND), name]
                     if name.strip_suffix(".zip").is_some_and(is_safe_model_version) =>
                 {
                     runs.push(BucketTrainingRun::new(*kind, &name[..name.len() - 4], item.size));
                 }
-                ["deleted", kind @ (Self::ARTWORK_KIND | Self::EXTRACTION_KIND), version]
+                ["deleted", kind @ (Self::ARTWORK_KIND | Self::EXTRACTION_KIND | Self::SET_KIND), version]
                     if is_safe_model_version(version) =>
                 {
                     deleted.push(BucketTrainingRun::new(*kind, *version, 0));
@@ -182,6 +193,8 @@ impl TrainingRunSyncService {
                     Self::ARTWORK_KIND
                 } else if version.starts_with("extractor-run-") {
                     Self::EXTRACTION_KIND
+                } else if version.starts_with("set-run-") {
+                    Self::SET_KIND
                 } else {
                     return None;
                 };
@@ -239,7 +252,11 @@ impl TrainingRunSyncService {
             bail!("{} is not a model version.", run.model_version);
         }
         let training = &self.paths.training_root;
-        let mobile_kind = if run.kind == Self::ARTWORK_KIND { "artwork" } else { "extractor" };
+        let mobile_kind = match run.kind.as_str() {
+            Self::ARTWORK_KIND => "artwork",
+            Self::SET_KIND => "set",
+            _ => "extractor",
+        };
         let mut folders = vec![
             self.paths.artifacts_root.clone(),
             training.join("mobile").join(mobile_kind),
@@ -291,6 +308,9 @@ impl TrainingRunSyncService {
                     if imported.qualified { ", qualified)" } else { ", not qualified)" }
                 ));
             }
+            if run.kind == Self::SET_KIND {
+                return self.exporter.import_set_bundle(&zip_path, cancel).await;
+            }
             let extraction = self.exporter.import_extraction_bundle(&zip_path, cancel).await?;
             Ok(format!("{} ({} files)", extraction.model_version, extraction.file_count))
         }
@@ -304,10 +324,10 @@ impl TrainingRunSyncService {
 
     /// The model version this PC uses now for a kind (its current-*.json pointer), if any.
     pub fn current_version(&self, kind: &str) -> Option<String> {
-        if kind == Self::ARTWORK_KIND {
-            self.exporter.read_current_artwork_pointer().map(|pointer| pointer.model_version)
-        } else {
-            self.exporter.read_current_extraction_pointer().map(|pointer| pointer.model_version)
+        match kind {
+            Self::ARTWORK_KIND => self.exporter.read_current_artwork_pointer().map(|pointer| pointer.model_version),
+            Self::SET_KIND => self.exporter.read_current_set_pointer(),
+            _ => self.exporter.read_current_extraction_pointer().map(|pointer| pointer.model_version),
         }
     }
 }

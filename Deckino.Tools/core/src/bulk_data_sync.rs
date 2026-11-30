@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use chrono::{DateTime, Utc};
 use flate2::read::MultiGzDecoder;
 use reqwest::{StatusCode, Url};
@@ -65,6 +65,16 @@ pub struct BulkSyncResult {
     /// Paper printings added for artwork Scryfall's file lists under an online-only printing.
     pub paper_printings_added: i32,
     pub skipped_up_to_date: Vec<String>,
+}
+
+/// What the printing catalogue holds after `sync_printings`. `printings_imported` is None when Scryfall's
+/// default_cards file hadn't changed since the last import.
+#[derive(Clone, Debug)]
+pub struct PrintingSyncResult {
+    pub printings_imported: Option<i32>,
+    /// Artworks on more than one paper printing: the ones the set identifier tells apart.
+    pub shared_artworks: i64,
+    pub printing_images: i64,
 }
 
 struct CardRow {
@@ -171,10 +181,143 @@ impl BulkDataSyncService {
         })
     }
 
+    /// Every paper printing (Scryfall's default_cards) joins the catalogue, and the faces of each artwork printed more
+    /// than once that card_images doesn't hold (it keeps one printing per artwork) queue in printing_images: the set
+    /// identifier tells those printings apart. Runs from the Set Identifier page, not every Scryfall Sync: the file
+    /// is several hundred MB and its images ~10 GB. Needs oracle_cards imported first (`sync_all`).
+    pub async fn sync_printings(
+        &self,
+        progress: &(dyn Fn(BulkSyncStatus) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<PrintingSyncResult> {
+        std::fs::create_dir_all(self.options.bulk_directory())?;
+        progress(BulkSyncStatus::new("checking Scryfall", 0, None, BulkSyncPhase::Checking));
+        let entries = self.get_bulk_entries(cancel).await?;
+        let entry = entries
+            .iter()
+            .find(|e| e.r#type == "default_cards")
+            .ok_or_else(|| anyhow!("Scryfall's bulk data lists no default_cards file."))?;
+        let mut printings_imported = None;
+        if !self.is_up_to_date("default_cards", &entry.updated_at)? {
+            progress(BulkSyncStatus::new("downloading default_cards", 0, None, BulkSyncPhase::Downloading));
+            let file = self.download_to_file(entry, "default_cards", progress, cancel).await?;
+            progress(BulkSyncStatus::new("importing printings", 0, None, BulkSyncPhase::Importing));
+            printings_imported = Some(run_blocking(|| self.import_default_cards(&file, progress, cancel))?);
+            std::fs::remove_file(&file)?;
+            self.mark_synced("default_cards", &entry.updated_at)?;
+        }
+        let connection = self.database.open()?;
+        let (shared_artworks, printing_images) = connection.query_row(
+            "SELECT COUNT(DISTINCT illustration_id), COUNT(*) FROM printing_images",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(PrintingSyncResult { printings_imported, shared_artworks, printing_images })
+    }
+
+    fn import_default_cards(
+        &self,
+        path: &Path,
+        progress: &(dyn Fn(BulkSyncStatus) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<i32> {
+        let batch_size = self.options.import_batch_size;
+        let mut set_counts = SetCounts::new();
+        let mut ensured_sets = HashSet::new();
+        let mut batch = Vec::with_capacity(batch_size);
+        let mut faces = Vec::new();
+        let mut processed: i64 = 0;
+
+        let mut connection = self.database.open()?;
+        let transaction = connection.transaction()?;
+        let known_oracles: HashSet<String> = transaction
+            .prepare("SELECT oracle_id FROM oracle_cards")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let reader = BufReader::new(MultiGzDecoder::new(std::fs::File::open(path)?));
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            check(cancel)?;
+            let Some(dto) = serde_json::from_str::<Option<ScryfallCardDto>>(&line)? else { continue };
+            let (mut row, images) = card_rows(&dto);
+            // Digital-only printings stay out: the catalogue keeps only the ones unique_artwork lists.
+            if dto.set.is_empty() || !row.is_paper {
+                continue;
+            }
+            // A card newer than the last oracle import: named when Sync printings next imports a changed
+            // default_cards after Scryfall Sync has the oracle.
+            if row.oracle_id.as_ref().is_some_and(|id| !known_oracles.contains(id)) {
+                row.oracle_id = None;
+            }
+            processed += 1;
+            count_set(&mut set_counts, &dto);
+            // Art Series cards stay out of the set identifier (they aren't playable printings of the artwork).
+            if row.layout.as_deref() != Some("art_series") {
+                faces.extend(images);
+            }
+            batch.push(row);
+            if batch.len() >= batch_size {
+                ensure_sets(&transaction, &batch, &mut ensured_sets, &set_counts)?;
+                flush_cards(&transaction, &mut batch)?;
+                progress(BulkSyncStatus::new("importing printings", processed, None, BulkSyncPhase::Importing));
+            }
+        }
+        if !batch.is_empty() {
+            ensure_sets(&transaction, &batch, &mut ensured_sets, &set_counts)?;
+            flush_cards(&transaction, &mut batch)?;
+        }
+
+        // A face's artwork is shared when another paper printing shows the same illustration.
+        let mut printings_by_art: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for face in &faces {
+            if let Some(art) = &face.illustration_id {
+                printings_by_art.entry(art).or_default().insert(&face.scryfall_id);
+            }
+        }
+        let shared: HashSet<String> = printings_by_art
+            .into_iter()
+            .filter(|(_, printings)| printings.len() > 1)
+            .map(|(art, _)| art.to_string())
+            .collect();
+        let in_card_images: HashSet<String> = transaction
+            .prepare("SELECT image_id FROM card_images")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut kept: Vec<ImageRow> = faces
+            .into_iter()
+            .filter(|face| {
+                face.illustration_id.as_ref().is_some_and(|art| shared.contains(art))
+                    && !in_card_images.contains(&face.image_id)
+            })
+            .collect();
+        let kept_ids: HashSet<&str> = kept.iter().map(|face| face.image_id.as_str()).collect();
+        let stale: Vec<String> = transaction
+            .prepare("SELECT image_id FROM printing_images")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|id| !kept_ids.contains(id.as_str()))
+            .collect();
+        drop(kept_ids);
+        delete_images(&transaction, "printing_images", &stale)?;
+        flush_images(&transaction, "printing_images", &mut kept)?;
+        transaction
+            .execute("UPDATE sets SET card_count = (SELECT COUNT(*) FROM cards c WHERE c.set_code = sets.code)", [])?;
+        transaction.commit()?;
+        progress(BulkSyncStatus::new("printings imported", processed, None, BulkSyncPhase::Importing));
+        Ok(processed as i32)
+    }
+
     /// Scryfall's unique_artwork file lists each artwork once, under a printing it picks. When that printing is
     /// online-only (Vintage Masters, Magic Online promos), art later printed on paper (a Duel Deck reprint) looked
     /// digital-only: the printing picker hid it and artwork training never downloaded it. Scryfall's search finds
     /// the paper printings of those cards; each one showing such an artwork joins the catalogue with its images.
+    /// "Has a paper face in card_images", not "has a paper card": Sync printings puts every paper printing in cards
+    /// (their faces in printing_images), which would hide newly reprinted online art from artwork training.
     async fn add_paper_printings_of_online_art(
         &self,
         progress: &(dyn Fn(BulkSyncStatus) + Send + Sync),
@@ -186,7 +329,8 @@ impl BulkDataSyncService {
                 .prepare(
                     "SELECT d.oracle_id, d.illustration_id FROM cards d
                     WHERE d.is_paper = 0 AND d.oracle_id IS NOT NULL AND d.illustration_id IS NOT NULL
-                      AND NOT EXISTS (SELECT 1 FROM cards p WHERE p.is_paper = 1 AND p.illustration_id = d.illustration_id)",
+                      AND NOT EXISTS (SELECT 1 FROM card_images i JOIN cards p ON p.scryfall_id = i.scryfall_id
+                                      WHERE p.is_paper = 1 AND i.illustration_id = d.illustration_id)",
                 )?
                 .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -254,7 +398,10 @@ impl BulkDataSyncService {
             }
             ensure_sets(&transaction, &batch, &mut HashSet::new(), &set_counts)?;
             flush_cards(&transaction, &mut batch)?;
-            flush_card_images(&transaction, &mut images)?;
+            // A face now in card_images leaves printing_images (it keeps the faces card_images doesn't hold).
+            let moved: Vec<String> = images.iter().map(|image| image.image_id.clone()).collect();
+            delete_images(&transaction, "printing_images", &moved)?;
+            flush_images(&transaction, "card_images", &mut images)?;
             transaction.execute(
                 "UPDATE sets SET card_count = (SELECT COUNT(*) FROM cards c WHERE c.set_code = sets.code)",
                 [],
@@ -428,26 +575,12 @@ impl BulkDataSyncService {
             batch.push(row);
             images.extend(card_images);
 
-            match set_counts.get_mut(&dto.set) {
-                Some(entry) => {
-                    if let Some(set_name) = &dto.set_name {
-                        entry.0 = set_name.clone();
-                    }
-                    if entry.1.is_none() {
-                        entry.1 = dto.released_at.clone();
-                    }
-                    entry.2 += 1;
-                }
-                None => {
-                    let name = dto.set_name.clone().unwrap_or_else(|| dto.set.clone());
-                    set_counts.insert(dto.set.clone(), (name, dto.released_at.clone(), 1));
-                }
-            }
+            count_set(&mut set_counts, &dto);
 
             if batch.len() >= batch_size {
                 ensure_sets(&transaction, &batch, &mut ensured_sets, &set_counts)?;
                 flush_cards(&transaction, &mut batch)?;
-                flush_card_images(&transaction, &mut images)?;
+                flush_images(&transaction, "card_images", &mut images)?;
                 progress(BulkSyncStatus::new("importing cards", processed, None, BulkSyncPhase::Importing));
             }
         }
@@ -455,8 +588,12 @@ impl BulkDataSyncService {
         if !batch.is_empty() {
             ensure_sets(&transaction, &batch, &mut ensured_sets, &set_counts)?;
             flush_cards(&transaction, &mut batch)?;
-            flush_card_images(&transaction, &mut images)?;
+            flush_images(&transaction, "card_images", &mut images)?;
         }
+
+        // A face now in card_images leaves printing_images: Scryfall picked another printing of a shared artwork.
+        let listed: Vec<String> = listed_images.iter().cloned().collect();
+        delete_images(&transaction, "printing_images", &listed)?;
 
         // Faces the file no longer lists for a paper printing (a single image now split into faces, a printing gone
         // digital-only) leave the download queue and training. The file never lists the paper printings added for
@@ -475,13 +612,34 @@ impl BulkDataSyncService {
             .into_iter()
             .filter(|id| !listed_images.contains(id))
             .collect();
-        for chunk in stale.chunks(900) {
-            let placeholders = vec!["?"; chunk.len()].join(",");
-            transaction.execute(
-                &format!("DELETE FROM card_images WHERE image_id IN ({placeholders})"),
-                rusqlite::params_from_iter(chunk),
-            )?;
+        // Once Sync printings has run, a face that leaves card_images because the file now lists its artwork under
+        // another paper printing is still one of that artwork's printings: it moves to printing_images (downloaded
+        // again there) instead of vanishing from Set Annotation and a resumed set run until the next import.
+        let printings_synced: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sync_state WHERE bulk_type = 'default_cards')",
+            [],
+            |row| row.get(0),
+        )?;
+        if printings_synced {
+            let now = round_trip_utc_now();
+            for chunk in stale.chunks(900) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let parameters = std::iter::once(now.as_str()).chain(chunk.iter().map(String::as_str));
+                transaction.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO printing_images
+                           (image_id, scryfall_id, face_index, illustration_id, image_uri, status, updated_at)
+                         SELECT i.image_id, i.scryfall_id, i.face_index, i.illustration_id, i.image_uri, 'pending', ?
+                         FROM card_images i JOIN cards c ON c.scryfall_id = i.scryfall_id
+                         WHERE i.image_id IN ({placeholders}) AND c.is_paper = 1 AND c.layout IS NOT 'art_series'
+                           AND EXISTS (SELECT 1 FROM card_images o
+                                       WHERE o.illustration_id = i.illustration_id AND o.scryfall_id <> i.scryfall_id)"
+                    ),
+                    rusqlite::params_from_iter(parameters),
+                )?;
+            }
         }
+        delete_images(&transaction, "card_images", &stale)?;
 
         transaction
             .execute("UPDATE sets SET card_count = (SELECT COUNT(*) FROM cards c WHERE c.set_code = sets.code)", [])?;
@@ -563,6 +721,24 @@ fn card_rows(dto: &ScryfallCardDto) -> (CardRow, Vec<ImageRow>) {
     (row, images)
 }
 
+fn count_set(set_counts: &mut SetCounts, dto: &ScryfallCardDto) {
+    match set_counts.get_mut(&dto.set) {
+        Some(entry) => {
+            if let Some(set_name) = &dto.set_name {
+                entry.0 = set_name.clone();
+            }
+            if entry.1.is_none() {
+                entry.1 = dto.released_at.clone();
+            }
+            entry.2 += 1;
+        }
+        None => {
+            let name = dto.set_name.clone().unwrap_or_else(|| dto.set.clone());
+            set_counts.insert(dto.set.clone(), (name, dto.released_at.clone(), 1));
+        }
+    }
+}
+
 fn ensure_sets(
     transaction: &Transaction,
     batch: &[CardRow],
@@ -616,10 +792,23 @@ fn flush_cards(transaction: &Transaction, batch: &mut Vec<CardRow>) -> Result<()
     Ok(())
 }
 
-fn flush_card_images(transaction: &Transaction, images: &mut Vec<ImageRow>) -> Result<()> {
+/// `table` is card_images or printing_images: a constant, never input.
+fn delete_images(transaction: &Transaction, table: &str, image_ids: &[String]) -> Result<()> {
+    for chunk in image_ids.chunks(900) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        transaction.execute(
+            &format!("DELETE FROM {table} WHERE image_id IN ({placeholders})"),
+            rusqlite::params_from_iter(chunk),
+        )?;
+    }
+    Ok(())
+}
+
+/// `table` is card_images or printing_images: a constant, never input.
+fn flush_images(transaction: &Transaction, table: &str, images: &mut Vec<ImageRow>) -> Result<()> {
     // A changed image URI means Scryfall replaced the scan, so the cached file is downloaded again.
-    let mut statement = transaction.prepare_cached(
-        "INSERT INTO card_images
+    let mut statement = transaction.prepare_cached(&format!(
+        "INSERT INTO {table}
           (image_id, scryfall_id, face_index, illustration_id, image_uri, status, updated_at)
         VALUES ($imageId, $scryfallId, $faceIndex, $illustrationId, $imageUri, 'pending', $now)
         ON CONFLICT(image_id) DO UPDATE SET
@@ -629,8 +818,8 @@ fn flush_card_images(transaction: &Transaction, images: &mut Vec<ImageRow>) -> R
           file_path = CASE WHEN image_uri = $imageUri THEN file_path ELSE NULL END,
           file_bytes = CASE WHEN image_uri = $imageUri THEN file_bytes ELSE NULL END,
           error = CASE WHEN image_uri = $imageUri THEN error ELSE NULL END,
-          updated_at = $now",
-    )?;
+          updated_at = $now"
+    ))?;
     for image in images.iter() {
         statement.execute(named_params! {
             "$imageId": image.image_id,

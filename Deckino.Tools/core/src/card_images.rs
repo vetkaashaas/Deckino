@@ -77,6 +77,7 @@ pub struct CardImagePreparation {
 }
 
 const FOLDER: &str = "card-images";
+const PRINTING_FOLDER: &str = "printing-images";
 
 // Caches from before full-card references: art crops, and the extraction scene cards that were downloaded
 // separately. Both are replaced by card-images.
@@ -87,10 +88,14 @@ const PROGRESS_INTERVAL_MS: i64 = 100;
 
 /// Scryfall's full-card image of every paper face, cached under the data root. Recognition references and
 /// extraction scenes both read these. Paths in `card_images.file_path` are relative to the data root.
+/// `printings()` is the same cache for `printing_images` (the set identifier's other printings), in its own folder.
 pub struct CardImageService {
     database: Database,
     client: Arc<ScryfallClient>,
     options: SyncOptions,
+    // Constants, never input: table names can't be SQL parameters.
+    table: &'static str,
+    folder: &'static str,
 }
 
 struct PendingFace {
@@ -104,11 +109,15 @@ struct PendingFace {
 
 impl CardImageService {
     pub fn new(database: Database, client: Arc<ScryfallClient>, options: SyncOptions) -> Self {
-        Self { database, client, options }
+        Self { database, client, options, table: "card_images", folder: FOLDER }
+    }
+
+    pub fn printings(database: Database, client: Arc<ScryfallClient>, options: SyncOptions) -> Self {
+        Self { database, client, options, table: "printing_images", folder: PRINTING_FOLDER }
     }
 
     pub fn images_directory(&self) -> PathBuf {
-        self.options.data_root.join(FOLDER)
+        self.options.data_root.join(self.folder)
     }
 
     /// A `card_images.file_path` (relative to the data root, forward slashes) as a full path.
@@ -123,10 +132,11 @@ impl CardImageService {
     pub async fn inspect(&self, cancel: &CancellationToken) -> Result<CardImageCacheStatus> {
         check(cancel)?;
         let connection = self.database.open()?;
-        let mut statement = connection.prepare(
+        let mut statement = connection.prepare(&format!(
             "SELECT status AS Status, COUNT(*) AS Count, COALESCE(SUM(file_bytes), 0) AS Bytes
-            FROM card_images GROUP BY status",
-        )?;
+            FROM {} GROUP BY status",
+            self.table
+        ))?;
         let rows = statement
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -153,7 +163,8 @@ impl CardImageService {
         check(cancel)?;
         // The database and file work is long and blocking (the C# ran it under Task.Run).
         run_blocking(|| {
-            let (legacy_files, legacy_bytes) = self.remove_legacy_caches()?;
+            let (legacy_files, legacy_bytes) =
+                if self.table == "card_images" { self.remove_legacy_caches()? } else { (0, 0) };
             let requeued = self.requeue(retry_failed)?;
             let recovered = self.reconcile_existing_files(progress, cancel)?;
             let (unused_files, unused_bytes) = self.remove_unused_images(cancel)?;
@@ -175,7 +186,7 @@ impl CardImageService {
         }
         let connection = self.database.open()?;
         let used: HashSet<String> = connection
-            .prepare("SELECT file_path FROM card_images WHERE file_path IS NOT NULL")?
+            .prepare(&format!("SELECT file_path FROM {} WHERE file_path IS NOT NULL", self.table))?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
@@ -223,7 +234,10 @@ impl CardImageService {
     fn requeue(&self, retry_failed: bool) -> Result<i64> {
         let connection = self.database.open()?;
         let downloaded = connection
-            .prepare("SELECT image_id AS Id, file_path AS Path FROM card_images WHERE status = 'downloaded'")?
+            .prepare(&format!(
+                "SELECT image_id AS Id, file_path AS Path FROM {} WHERE status = 'downloaded'",
+                self.table
+            ))?
             .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let missing: Vec<String> = downloaded
@@ -234,7 +248,10 @@ impl CardImageService {
         let now = round_trip_utc_now();
         let mut requeued = if retry_failed {
             connection.execute(
-                "UPDATE card_images SET status = 'pending', error = NULL, updated_at = $now WHERE status = 'failed'",
+                &format!(
+                    "UPDATE {} SET status = 'pending', error = NULL, updated_at = $now WHERE status = 'failed'",
+                    self.table
+                ),
                 named_params! {"$now": now},
             )? as i64
         } else {
@@ -245,8 +262,9 @@ impl CardImageService {
             let parameters = std::iter::once(now.as_str()).chain(chunk.iter().map(String::as_str));
             requeued += connection.execute(
                 &format!(
-                    "UPDATE card_images SET status = 'pending', file_path = NULL, file_bytes = NULL, updated_at = ?
-                    WHERE image_id IN ({placeholders})"
+                    "UPDATE {} SET status = 'pending', file_path = NULL, file_bytes = NULL, updated_at = ?
+                    WHERE image_id IN ({placeholders})",
+                    self.table
                 ),
                 rusqlite::params_from_iter(parameters),
             )? as i64;
@@ -260,7 +278,7 @@ impl CardImageService {
         cancel: &CancellationToken,
     ) -> Result<i64> {
         let mut connection = self.database.open()?;
-        let pending = load_pending(&connection, None)?;
+        let pending = load_pending(&connection, self.table, None)?;
         if pending.is_empty() {
             if let Some(progress) = progress {
                 progress(CardImageReconcileStatus { scanned: 0, total: 0, recovered: 0 });
@@ -271,7 +289,7 @@ impl CardImageService {
         let mut found = Vec::new();
         for (index, face) in pending.iter().enumerate() {
             check(cancel)?;
-            let relative = relative_path_of(face);
+            let relative = self.relative_path_of(face);
             if let Some(bytes) = try_get_complete_jpeg_length(&self.absolute(&relative)) {
                 found.push((face.image_id.clone(), relative, bytes));
             }
@@ -290,11 +308,12 @@ impl CardImageService {
         let now = round_trip_utc_now();
         let mut updated = 0;
         {
-            let mut statement = transaction.prepare(
-                "UPDATE card_images
+            let mut statement = transaction.prepare(&format!(
+                "UPDATE {}
                 SET status = 'downloaded', file_path = $Path, file_bytes = $Bytes, error = NULL, updated_at = $Now
                 WHERE image_id = $Id AND status = 'pending'",
-            )?;
+                self.table
+            ))?;
             for (id, path, bytes) in &found {
                 updated +=
                     statement.execute(named_params! {"$Path": path, "$Bytes": bytes, "$Now": now, "$Id": id})? as i64;
@@ -314,7 +333,7 @@ impl CardImageService {
         let writer = Mutex::new(self.database.open()?);
         let queue = {
             let connection = writer.lock().unwrap_or_else(|e| e.into_inner());
-            load_pending(&connection, maximum)?
+            load_pending(&connection, self.table, maximum)?
         };
         if queue.is_empty() {
             return Ok(CardImageRunResult { downloaded: 0, failed: 0, cancelled: cancel.is_cancelled() });
@@ -335,7 +354,7 @@ impl CardImageService {
                     (&writer, &downloaded, &failed, &last_report, &reported_finished, &new_failures);
                 async move {
                     check(cancel)?;
-                    let relative = relative_path_of(face);
+                    let relative = self.relative_path_of(face);
                     let (error, bytes) = match self.download_one(&face.image_uri, &self.absolute(&relative), cancel).await
                     {
                         Ok(bytes) => (None, bytes),
@@ -356,14 +375,20 @@ impl CardImageService {
                         let now = round_trip_utc_now();
                         match &error {
                             None => connection.execute(
-                                "UPDATE card_images
-                                SET status = 'downloaded', file_path = $relative, file_bytes = $bytes, error = NULL,
-                                    updated_at = $now
-                                WHERE image_id = $id",
+                                &format!(
+                                    "UPDATE {}
+                                    SET status = 'downloaded', file_path = $relative, file_bytes = $bytes, error = NULL,
+                                        updated_at = $now
+                                    WHERE image_id = $id",
+                                    self.table
+                                ),
                                 named_params! {"$relative": relative, "$bytes": bytes, "$now": now, "$id": face.image_id},
                             )?,
                             Some(error) => connection.execute(
-                                "UPDATE card_images SET status = 'failed', error = $error, updated_at = $now WHERE image_id = $id",
+                                &format!(
+                                    "UPDATE {} SET status = 'failed', error = $error, updated_at = $now WHERE image_id = $id",
+                                    self.table
+                                ),
                                 named_params! {"$error": error, "$now": now, "$id": face.image_id},
                             )?,
                         };
@@ -427,12 +452,14 @@ impl CardImageService {
 
     // The name carries a hash of the image URI: when Scryfall replaces a scan (a new URI) the old file is never
     // mistaken for the new one, and two image rows of one face never share a file.
-    pub fn relative_path(set_code: &str, collector_number: &str, face_index: i64, image_uri: &str) -> String {
-        let hash = hex::encode(Sha256::digest(image_uri.as_bytes()));
+    fn relative_path_of(&self, face: &PendingFace) -> String {
+        let hash = hex::encode(Sha256::digest(face.image_uri.as_bytes()));
         format!(
-            "{FOLDER}/{}/{}-{face_index}-{}.jpg",
-            BulkDataSyncService::sanitize_file_name(set_code),
-            BulkDataSyncService::sanitize_file_name(collector_number),
+            "{}/{}/{}-{}-{}.jpg",
+            self.folder,
+            BulkDataSyncService::sanitize_file_name(&face.set_code),
+            BulkDataSyncService::sanitize_file_name(&face.collector_number),
+            face.face_index,
             &hash[..8]
         )
     }
@@ -474,15 +501,15 @@ fn full_path_key(path: &Path) -> String {
 
 // Pending faces in image-id order, which is Scryfall-id order: effectively random across sets, so a capped
 // download (extraction's first scenes) still samples the whole catalogue.
-fn load_pending(connection: &Connection, maximum: Option<i32>) -> Result<Vec<PendingFace>> {
-    let mut statement = connection.prepare(
+fn load_pending(connection: &Connection, table: &str, maximum: Option<i32>) -> Result<Vec<PendingFace>> {
+    let mut statement = connection.prepare(&format!(
         "SELECT i.image_id AS ImageId, i.image_uri AS ImageUri, i.face_index AS FaceIndex,
                c.name AS Name, c.set_code AS SetCode, c.collector_number AS CollectorNumber
-        FROM card_images i JOIN cards c ON c.scryfall_id = i.scryfall_id
+        FROM {table} i JOIN cards c ON c.scryfall_id = i.scryfall_id
         WHERE i.status = 'pending'
         ORDER BY i.image_id
-        LIMIT $limit",
-    )?;
+        LIMIT $limit"
+    ))?;
     let faces = statement
         .query_map(named_params! {"$limit": maximum.unwrap_or(-1)}, |row| {
             Ok(PendingFace {
@@ -496,10 +523,6 @@ fn load_pending(connection: &Connection, maximum: Option<i32>) -> Result<Vec<Pen
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(faces)
-}
-
-fn relative_path_of(face: &PendingFace) -> String {
-    CardImageService::relative_path(&face.set_code, &face.collector_number, face.face_index, &face.image_uri)
 }
 
 fn try_get_complete_jpeg_length(path: &Path) -> Option<i64> {

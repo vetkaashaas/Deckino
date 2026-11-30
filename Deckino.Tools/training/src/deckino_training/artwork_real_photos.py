@@ -53,10 +53,17 @@ def load_real_photos(data_root: Path) -> list[RealPhoto]:
     photos: list[RealPhoto] = []
     connection = sqlite3.connect(data_root / "deckino.db")
     try:
+        # Set Annotation labels any paper printing; printing_images (Sync printings) holds the ones unique_artwork
+        # didn't pick, and their illustration names the same artwork class.
+        images = "SELECT scryfall_id, illustration_id, face_index FROM card_images"
+        if connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'printing_images'").fetchone():
+            images += " UNION SELECT scryfall_id, illustration_id, face_index FROM printing_images"
         faces: dict[str, list[str]] = {}
         for printing, illustration, face in connection.execute(
-                "SELECT lower(scryfall_id), illustration_id, face_index FROM card_images ORDER BY face_index"):
-            faces.setdefault(printing, []).append(face_artwork_id(illustration, printing, face))
+                f"SELECT lower(scryfall_id), illustration_id, face_index FROM ({images}) ORDER BY face_index"):
+            artwork = face_artwork_id(illustration, printing, face)
+            if artwork not in faces.setdefault(printing, []):
+                faces[printing].append(artwork)
     finally:
         connection.close()
     for identity_path in sorted((data_root / "training" / "camera" / "imports").rglob("*._identity.json")):

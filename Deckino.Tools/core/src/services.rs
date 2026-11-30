@@ -20,6 +20,8 @@ use crate::model_publish::ModelPublishService;
 use crate::paths::{self, TrainingPaths};
 use crate::python::PythonProcessRunner;
 use crate::scryfall::ScryfallClient;
+use crate::set_identifier_workflow::SetIdentifierWorkflowService;
+use crate::set_suggestions::SetSuggestionService;
 use crate::sync_options::SyncOptions;
 use crate::toolbox_update::ToolboxUpdateService;
 use crate::training_environment::TrainingEnvironmentService;
@@ -47,6 +49,9 @@ pub struct Services {
     pub benchmark_image_import: Arc<CameraImageImportService>,
     pub bulk_data_sync: Arc<BulkDataSyncService>,
     pub card_images: Arc<CardImageService>,
+    /// The other printings of artworks printed more than once: the set identifier's references.
+    pub printing_images: Arc<CardImageService>,
+    pub set_workflow: Arc<SetIdentifierWorkflowService>,
     pub card_catalogue_lookup: Arc<CardCatalogueLookup>,
     pub python_runner: Arc<PythonProcessRunner>,
     pub training_environment: Arc<TrainingEnvironmentService>,
@@ -55,6 +60,7 @@ pub struct Services {
     pub identity_workflow: Arc<IdentityProductionWorkflowService>,
     pub extraction_corner_suggestions: Arc<ExtractionCornerSuggestionService>,
     pub card_identity_suggestions: Arc<CardIdentitySuggestionService>,
+    pub set_suggestions: Arc<SetSuggestionService>,
 }
 
 impl Services {
@@ -114,6 +120,16 @@ impl Services {
         let bulk_data_sync =
             Arc::new(BulkDataSyncService::new(database.clone(), scryfall.clone(), sync_options.clone()));
         let card_images = Arc::new(CardImageService::new(database.clone(), scryfall.clone(), sync_options.clone()));
+        let printing_images =
+            Arc::new(CardImageService::printings(database.clone(), scryfall.clone(), sync_options.clone()));
+        let set_workflow = Arc::new(SetIdentifierWorkflowService::new(
+            paths.clone(),
+            python_runner.clone(),
+            training_result_exporter.clone(),
+            bulk_data_sync.clone(),
+            card_images.clone(),
+            printing_images.clone(),
+        ));
         let card_catalogue_lookup = Arc::new(CardCatalogueLookup::new(database.clone(), paths.clone()));
         let training_environment =
             Arc::new(TrainingEnvironmentService::new(paths.clone(), python_runner.clone(), http.clone()));
@@ -129,6 +145,12 @@ impl Services {
             log.clone(),
         ));
         let card_identity_suggestions = Arc::new(CardIdentitySuggestionService::new(
+            paths.clone(),
+            python_runner.clone(),
+            training_result_exporter.clone(),
+            log.clone(),
+        ));
+        let set_suggestions = Arc::new(SetSuggestionService::new(
             paths.clone(),
             python_runner.clone(),
             training_result_exporter.clone(),
@@ -154,6 +176,8 @@ impl Services {
             benchmark_image_import,
             bulk_data_sync,
             card_images,
+            printing_images,
+            set_workflow,
             card_catalogue_lookup,
             python_runner,
             training_environment,
@@ -162,6 +186,7 @@ impl Services {
             identity_workflow,
             extraction_corner_suggestions,
             card_identity_suggestions,
+            set_suggestions,
         })
     }
 
@@ -187,6 +212,7 @@ impl Services {
         tokio::join!(
             self.extraction_corner_suggestions.shutdown(),
             self.card_identity_suggestions.shutdown(),
+            self.set_suggestions.shutdown(),
             self.camera_dataset_sync.shutdown(),
             self.benchmark_dataset_sync.shutdown(),
         );

@@ -346,6 +346,38 @@ def build_parser() -> argparse.ArgumentParser:
     extraction_mobile_parser.add_argument("--model-version")
     extraction_mobile_parser.add_argument("--checkpoint", type=Path)
     extraction_mobile_parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="cpu")
+
+    set_train_parser = subparsers.add_parser(
+        "train-set", help="Train the set identifier on the printings that share an artwork (whole card)")
+    set_train_parser.add_argument("--data-root", type=Path, required=True)
+    set_train_parser.add_argument("--artifacts-root", type=Path, required=True)
+    set_train_parser.add_argument("--model-version", required=True)
+    set_train_parser.add_argument("--epochs", type=int, default=20)
+    set_train_parser.add_argument("--batch-size", type=int, default=64, help="Images per step, two views each")
+    set_train_parser.add_argument("--learning-rate", type=float, default=3e-4)
+    set_train_parser.add_argument("--workers", type=int, default=4)
+    set_train_parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    set_train_parser.add_argument("--cuda-device-index", type=int)
+    set_train_parser.add_argument("--seed", type=int, default=20261129)
+    set_train_parser.add_argument("--resume", type=Path)
+
+    set_evaluate_parser = subparsers.add_parser(
+        "evaluate-set", help="Embed every printing and score the set identifier on scans, held-out and benchmark photos")
+    set_evaluate_parser.add_argument("--data-root", type=Path, required=True)
+    set_evaluate_parser.add_argument("--checkpoint", type=Path, required=True)
+    set_evaluate_parser.add_argument("--output", type=Path, required=True)
+    set_evaluate_parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
+    set_evaluate_parser.add_argument("--cuda-device-index", type=int)
+    set_evaluate_parser.add_argument("--batch-size", type=int, default=64)
+    set_evaluate_parser.add_argument("--workers", type=int, default=0)
+
+    set_export_parser = subparsers.add_parser("export-set", help="Write printing.onnx beside a set checkpoint")
+    set_export_parser.add_argument("--checkpoint", type=Path, required=True)
+
+    set_worker_parser = subparsers.add_parser(
+        "set-suggestion-worker", help="Keep the current set model loaded and rank candidate printings over JSONL")
+    set_worker_parser.add_argument("--training-root", type=Path, required=True)
+    set_worker_parser.add_argument("--model-version", help="Default: current-set.json")
     return parser
 
 
@@ -426,6 +458,24 @@ def run(arguments: argparse.Namespace) -> int:
     if arguments.command == "card-identity-worker":
         from .identity_suggestions import run_identity_worker
         return run_identity_worker(arguments.training_root, arguments.model_version)
+    if arguments.command == "train-set":
+        from .set_identifier import train_set
+        train_set(arguments.data_root, arguments.artifacts_root, arguments.model_version, arguments.epochs,
+                  arguments.batch_size, arguments.learning_rate, arguments.workers, arguments.device,
+                  arguments.cuda_device_index, arguments.seed, arguments.resume)
+        return 0
+    if arguments.command == "evaluate-set":
+        from .set_identifier import evaluate_set
+        evaluate_set(arguments.data_root, arguments.checkpoint, arguments.output, arguments.device,
+                     arguments.cuda_device_index, arguments.batch_size, arguments.workers)
+        return 0
+    if arguments.command == "export-set":
+        from .set_identifier import export_set
+        export_set(arguments.checkpoint)
+        return 0
+    if arguments.command == "set-suggestion-worker":
+        from .set_identifier import run_set_worker
+        return run_set_worker(arguments.training_root, arguments.model_version)
     if arguments.command == "export-title-reader":
         from .title_ocr import export_title_reader
         export_title_reader(arguments.training_root, arguments.output_dir)

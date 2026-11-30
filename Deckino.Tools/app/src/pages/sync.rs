@@ -702,8 +702,9 @@ impl SyncPage {
             let connection = services.database.open()?;
             let synced = if want_synced {
                 Some(connection.query_row(
-                    "SELECT MAX(synced_at), (julianday('now') - julianday(MAX(synced_at))) * 86400.0 FROM sync_state",
-                    [],
+                    "SELECT MAX(synced_at), (julianday('now') - julianday(MAX(synced_at))) * 86400.0 FROM sync_state WHERE bulk_type <> ?1",
+                    // Sync printings (Set Identifier) has its own row: this page's age is the oracle and artwork data.
+                    ["default_cards"],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?)
             } else {
@@ -870,7 +871,7 @@ impl Render for SyncPage {
             .child(
                 ui::section(None, None, vec![])
                     .child(ui::stats(vec![
-                        ui::stat_tile("Printings", self.printings.clone(), Some("one per artwork")),
+                        ui::stat_tile("Printings", self.printings.clone(), Some("on paper and online")),
                         ui::stat_tile("Oracle cards", self.oracle_cards.clone(), Some("unique cards")),
                         ui::stat_tile("Sets", self.sets.clone(), Some("in the catalogue")),
                         ui::stat_tile(

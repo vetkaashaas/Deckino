@@ -87,6 +87,17 @@ const ARTWORK_IMPORT_REQUIRED: &[&str] = &[
     "index/index-labels.json",
 ];
 
+// A set identifier run: the checkpoint to resume or re-export, the phone-ready ONNX model and the printings it knows.
+const SET_FILES: &[&str] = &[
+    "best.pt",
+    "printing.onnx",
+    "printing-embeddings.npy",
+    "printing-embeddings.json",
+    "printings.json",
+    "configuration.json",
+    "set-evaluation.json",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZipVerificationResult {
     pub zip_path: PathBuf,
@@ -159,6 +170,7 @@ impl TrainingResultExporter {
     pub const CURRENT_ARTWORK_POINTER_SCHEMA: i32 = 1;
     pub const LATEST_HANDOFF_ZIP_FILE_NAME: &str = "deckino-extraction-handoff-latest.zip";
     pub const CURRENT_EXTRACTION_POINTER_SCHEMA: i32 = 1;
+    pub const SET_IDENTITY_KIND: &str = "set-identity";
 
     pub fn new(paths: TrainingPaths) -> Self {
         Self { paths }
@@ -567,6 +579,112 @@ impl TrainingResultExporter {
         Ok(path.clone())
     }
 
+    /// The newest finished set identifier run on this PC (trained here or imported).
+    pub fn resolve_packable_set_model(&self) -> Option<String> {
+        std::fs::read_dir(&self.paths.artifacts_root)
+            .ok()?
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|folder| {
+                let name = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                name.starts_with("set-run-")
+                    && is_safe_model_version(&name)
+                    && SET_FILES.iter().all(|file| folder.join(file).is_file())
+            })
+            .max_by_key(|folder| {
+                std::fs::metadata(folder.join("printing.onnx"))
+                    .and_then(|metadata| metadata.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+            })
+            .and_then(|folder| folder.file_name().map(|name| name.to_string_lossy().into_owned()))
+    }
+
+    /// Zip a finished set identifier run for the bucket and other PCs.
+    pub async fn export_set_identity(&self, model_version: &str, cancel: &CancellationToken) -> Result<PathBuf> {
+        let version = model_version.to_string();
+        self.blocking(cancel, move |this, cancel| {
+            let artifact_root = this.paths.artifact_root(&version);
+            for name in SET_FILES {
+                if !artifact_root.join(name).is_file() {
+                    bail!("Cannot export: {name} is missing.");
+                }
+            }
+            let sources =
+                SET_FILES.iter().map(|name| (artifact_root.join(name), format!("artifacts/{name}"))).collect();
+            this.write_zip(&version, sources, true, 1, cancel, Self::SET_IDENTITY_KIND, None, None, true)
+        })
+        .await
+    }
+
+    /// Imports a set identifier run trained on another PC and makes it the current one. A same-named run on this PC
+    /// is kept as a dated backup. Returns the model version.
+    pub async fn import_set_bundle(&self, zip_path: &Path, cancel: &CancellationToken) -> Result<String> {
+        let zip_path = std::path::absolute(zip_path)?;
+        self.blocking(cancel, move |this, cancel| {
+            this.verify_now(&zip_path, cancel)?;
+            let mut archive = open_zip(&zip_path)?;
+            let metadata = read_entry_json(&mut archive, "metadata.json")?
+                .ok_or_else(|| anyhow!("Set bundle is missing metadata.json."))?;
+            if string(&metadata, "artifact_kind").as_deref() != Some(Self::SET_IDENTITY_KIND) {
+                bail!("ZIP is not a set identifier bundle.");
+            }
+            let model_version = string(&metadata, "model_version")
+                .filter(|version| is_safe_model_version(version))
+                .ok_or_else(|| anyhow!("Set bundle metadata has an invalid model_version."))?;
+            for name in SET_FILES {
+                if archive.index_for_name(&format!("artifacts/{name}")).is_none() {
+                    bail!("Set bundle is missing {name}.");
+                }
+            }
+            std::fs::create_dir_all(&this.paths.artifacts_root)?;
+            let artifact_root = this.paths.artifact_root(&model_version);
+            let staging =
+                this.paths.artifacts_root.join(format!(".import-{model_version}-{}", uuid::Uuid::new_v4().simple()));
+            let result = (|| {
+                extract_artifacts(&mut archive, &staging, "Set", cancel)?;
+                if artifact_root.is_dir() {
+                    let replaced = this
+                        .paths
+                        .artifacts_root
+                        .join(format!("{model_version}.replaced-{}", Utc::now().format("%Y%m%dT%H%M%S%3fZ")));
+                    std::fs::rename(&artifact_root, &replaced)?;
+                }
+                std::fs::rename(&staging, &artifact_root)?;
+                this.write_current_set_pointer(&model_version, Some(&zip_path))?;
+                Ok(model_version.clone())
+            })();
+            if staging.is_dir() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            result
+        })
+        .await
+    }
+
+    /// current-set.json: the set model Set Annotation's suggestions and evaluate-set use.
+    pub fn write_current_set_pointer(&self, model_version: &str, source_zip: Option<&Path>) -> Result<PathBuf> {
+        let pointer = serde_json::json!({
+            "pointer_schema_version": 1,
+            "kind": Self::SET_IDENTITY_KIND,
+            "model_version": model_version,
+            "artifact_root": self.paths.relative_to_data_root(self.paths.artifact_root(model_version)),
+            "updated_utc": round_trip_utc_now(),
+            "source_zip": source_zip.map(|zip| self.pointer_source_zip(zip)),
+        });
+        std::fs::create_dir_all(&self.paths.training_root)?;
+        let path = &self.paths.current_set_pointer_path;
+        let temporary = PathBuf::from(format!("{}.tmp", path.display()));
+        std::fs::write(&temporary, serde_json::to_string_pretty(&pointer)?)?;
+        std::fs::rename(&temporary, path)?;
+        Ok(path.clone())
+    }
+
+    /// current-set.json's model version (its files may be gone: see SetSuggestionService::current_model).
+    pub fn read_current_set_pointer(&self) -> Option<String> {
+        let root = read_json(&self.paths.current_set_pointer_path).ok()?;
+        string(&root, "model_version").filter(|version| is_safe_model_version(version))
+    }
+
     pub fn read_current_artwork_pointer(&self) -> Option<ArtworkModelPointer> {
         let root = read_json(&self.paths.current_artwork_pointer_path).ok()?;
         if root.get("pointer_schema_version")?.as_i64()?
@@ -637,6 +755,7 @@ impl TrainingResultExporter {
         let prefix = match artifact_kind {
             "card-extraction" => "deckino-extraction-results",
             TrainingResultExporter::EXTRACTION_HANDOFF_KIND => "deckino-extraction-handoff",
+            TrainingResultExporter::SET_IDENTITY_KIND => "deckino-set-results",
             _ => "deckino-results",
         };
         let zip_path = output_root.join(file_name.unwrap_or_else(|| {

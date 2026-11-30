@@ -12,6 +12,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (5, include_str!("../schema/005_artwork_identity.sql")),
     (6, include_str!("../schema/006_extraction_assets.sql")),
     (7, include_str!("../schema/007_card_images.sql")),
+    (8, include_str!("../schema/008_printing_images.sql")),
 ];
 
 #[derive(Clone, Debug)]

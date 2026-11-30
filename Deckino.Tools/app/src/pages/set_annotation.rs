@@ -1,0 +1,847 @@
+//! Set Annotation: picks the exact printing (set) of photos already identified on Identify Card, among the printings
+//! that share the card's artwork. Saves PrintingId and PrintingReviewedUtc in <photo>._identity.json, which syncs to
+//! the bucket like every label; only those photos teach the set identifier. A card whose artwork is on one printing
+//! only is set straight away. The set model's confidences show when this PC has one; without one the printing
+//! Identify Card saved is preselected.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use chrono::Utc;
+use deckino_core::camera_annotation::{CameraPhoto, CardIdentity, CardIdentityStatus, NormalizedPoint};
+use deckino_core::camera_annotation_store::{CameraAnnotationStore, order_by_queue_by};
+use deckino_core::card_catalogue_lookup::CataloguePrinting;
+use deckino_core::card_geometry::CardGeometryService;
+use deckino_core::n0;
+use deckino_core::services::Services;
+use deckino_core::set_suggestions::SetSuggestion;
+use tokio_util::sync::CancellationToken;
+use gpui_kit::component::{Disableable, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::shell::PageEntry;
+use crate::ui::{self, IconName};
+use crate::{events, images, rt, theme};
+
+const DISPLAY_NAME: &str = "Set Annotation";
+
+pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
+    let page = cx.new(|cx| SetAnnotationPage::new(services.clone(), cx));
+    let (opened, left) = (page.clone(), page.clone());
+    PageEntry {
+        key: "setAnnotation",
+        name: DISPLAY_NAME.into(),
+        icon: IconName::LibraryBig,
+        view: page.into(),
+        opened: Some(Rc::new(move |window, cx| {
+            opened.update(cx, |page, cx| {
+                page.visible = true;
+                page.focus.focus(window, cx);
+                if page.queue.is_empty() {
+                    page.refresh(cx);
+                } else {
+                    page.reload_model(cx);
+                    // A photo shown while the page was hidden never asked the model.
+                    if page.confidences.is_empty() && page.model.is_some() && !page.picked_by_hand {
+                        page.show(page.current.clone(), cx);
+                    }
+                    if page.order == QueueOrder::Weakest {
+                        page.score_queue(cx);
+                    }
+                }
+            })
+        })),
+        // The worker holds torch and the model: free it for training on the other pages.
+        left: Some(Rc::new(move |cx| {
+            left.update(cx, |page, _| {
+                page.visible = false;
+                page.rescore = false;
+                page.scoring_cancel.cancel();
+            });
+            let services = services.clone();
+            let _ = rt::spawn(async move {
+                services.set_suggestions.shutdown().await;
+                Ok(())
+            });
+        })),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueOrder {
+    Newest,
+    Oldest,
+    /// The set model's confidence in its best guess, lowest first.
+    Weakest,
+}
+
+struct QueueItem {
+    photo: CameraPhoto,
+    identity: CardIdentity,
+    corners: Vec<NormalizedPoint>,
+    /// The printings sharing the labelled printing's artwork, newest first; at least two.
+    candidates: Vec<CataloguePrinting>,
+}
+
+/// What a refresh found.
+struct Scan {
+    queue: Vec<QueueItem>,
+    /// Set straight away: their artwork is on one printing only.
+    auto_set: usize,
+    /// One printing of their art too, but another workspace operation held the lease: the next refresh sets them.
+    auto_waiting: usize,
+    /// Identified, but without drawn corners (Corner Annotator) or a picked printing (Identify Card).
+    not_ready: usize,
+    /// Their printing isn't a paper printing in the catalogue: nothing to save it as.
+    unknown_printing: usize,
+    /// This PC's set model (current-set.json), read with the scan: never from render.
+    model: Option<String>,
+}
+
+struct SetAnnotationPage {
+    services: Arc<Services>,
+    focus: FocusHandle,
+    queue: Vec<Rc<QueueItem>>,
+    current: Option<Rc<QueueItem>>,
+    crop: Option<Arc<RenderImage>>,
+    selected: Option<String>,
+    /// The model's confidence per printing for the photo on screen.
+    confidences: HashMap<String, f64>,
+    /// The model's confidence in its best guess per photo: the Weakest order.
+    top_confidence: HashMap<PathBuf, f64>,
+    picked_by_hand: bool,
+    generation: u64,
+    skipped: HashSet<PathBuf>,
+    benchmark: bool,
+    include_done: bool,
+    order: QueueOrder,
+    status: String,
+    is_busy: bool,
+    /// Weakest first is asking the model about the queue; saving goes on meanwhile.
+    scoring: bool,
+    /// Stops the scoring when the page is left or the library changes.
+    scoring_cancel: CancellationToken,
+    /// score_queue was asked for while a job ran.
+    rescore: bool,
+    /// On screen: the set worker is only asked while it is.
+    visible: bool,
+    model: Option<String>,
+}
+
+impl SetAnnotationPage {
+    fn new(services: Arc<Services>, cx: &mut Context<Self>) -> Self {
+        Self {
+            services,
+            focus: cx.focus_handle(),
+            queue: Vec::new(),
+            current: None,
+            crop: None,
+            selected: None,
+            confidences: HashMap::new(),
+            top_confidence: HashMap::new(),
+            picked_by_hand: false,
+            generation: 0,
+            skipped: HashSet::new(),
+            benchmark: false,
+            include_done: false,
+            order: QueueOrder::Newest,
+            status: "Refresh the queue to begin.".into(),
+            is_busy: false,
+            model: None,
+            scoring: false,
+            scoring_cancel: CancellationToken::new(),
+            rescore: false,
+            visible: false,
+        }
+    }
+
+    fn model(&self) -> Option<String> {
+        self.model.clone()
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        self.status = "Loading the identified photos…".into();
+        cx.notify();
+        let services = self.services.clone();
+        let (benchmark, include_done) = (self.benchmark, self.include_done);
+        let scan = rt::spawn(async move { scan(&services, benchmark, include_done).await });
+        cx.spawn(async move |this, cx| {
+            let result = scan.await;
+            let _ = this.update(cx, |page, cx| {
+                page.is_busy = false;
+                match result {
+                    Ok(scan) => {
+                        page.set_model(scan.model);
+                        page.queue = scan.queue.into_iter().map(Rc::new).collect();
+                        page.sort();
+                        let first = page.queue.iter().find(|item| !page.skipped.contains(&item.photo.image_path));
+                        page.show(first.or(page.queue.first()).cloned(), cx);
+                        let mut notes = vec![format!("{} photos to pick a printing for", n0(page.queue.len()))];
+                        if scan.auto_set > 0 {
+                            notes.push(format!("{} set straight away (one printing of their art)", n0(scan.auto_set)));
+                        }
+                        if scan.auto_waiting > 0 {
+                            notes.push(format!(
+                                "{} with one printing of their art wait for the running operation",
+                                n0(scan.auto_waiting)
+                            ));
+                        }
+                        if scan.unknown_printing > 0 {
+                            notes.push(format!(
+                                "{} have a printing the catalogue doesn't list on paper: pick another on Identify Card",
+                                n0(scan.unknown_printing)
+                            ));
+                        }
+                        if scan.not_ready > 0 {
+                            notes.push(format!(
+                                "{} need drawn corners or a printing on Identify Card first",
+                                n0(scan.not_ready)
+                            ));
+                        }
+                        page.status = format!("{}.", notes.join("; "));
+                        if page.order == QueueOrder::Weakest {
+                            page.score_queue(cx);
+                        }
+                    }
+                    Err(error) => {
+                        page.status = format!("Could not load the photos: {error:#}");
+                        events::report_error(cx, &page.services.log, "setAnnotation.refresh", &error);
+                        page.show(None, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sort(&mut self) {
+        order_by_queue_by(&mut self.queue, |item| &item.photo, self.order != QueueOrder::Oldest);
+        if self.order == QueueOrder::Weakest {
+            // Stable: unscored photos last, newest first among equals.
+            let scores = &self.top_confidence;
+            self.queue.sort_by(|a, b| {
+                let score = |item: &Rc<QueueItem>| scores.get(&item.photo.image_path).copied().unwrap_or(f64::INFINITY);
+                score(a).total_cmp(&score(b))
+            });
+        }
+    }
+
+    fn set_order(&mut self, order: QueueOrder, cx: &mut Context<Self>) {
+        if self.order == order {
+            return;
+        }
+        if order == QueueOrder::Weakest && self.model().is_none() {
+            self.status = "Weakest first needs a set model: train one on Set Identifier or pull one on Model Sync.".into();
+            cx.notify();
+            return;
+        }
+        self.order = order;
+        self.sort();
+        cx.notify();
+        if order == QueueOrder::Weakest {
+            self.score_queue(cx);
+        }
+    }
+
+    /// Asks the set model about every photo not scored yet, then puts the weakest first.
+    fn score_queue(&mut self, cx: &mut Context<Self>) {
+        let pending: Vec<Rc<QueueItem>> =
+            self.queue.iter().filter(|item| !self.top_confidence.contains_key(&item.photo.image_path)).cloned().collect();
+        if !self.visible {
+            return;
+        }
+        if self.scoring {
+            // A stopped job may still be finishing its last photo: it scores again when it ends.
+            self.rescore = true;
+            return;
+        }
+        if pending.is_empty() {
+            return;
+        }
+        self.scoring = true;
+        self.scoring_cancel = CancellationToken::new();
+        let cancel = self.scoring_cancel.clone();
+        let started_on = self.generation;
+        let requests: Vec<(PathBuf, Vec<NormalizedPoint>, Vec<String>)> = pending
+            .iter()
+            .map(|item| (item.photo.image_path.clone(), item.corners.clone(), candidate_ids(item)))
+            .collect();
+        let total = requests.len();
+        let services = self.services.clone();
+        let (tx, mut scored) = rt::channel::<(PathBuf, Option<f64>)>();
+        let job_cancel = cancel.clone();
+        let job = rt::spawn(async move {
+            for (path, corners, ids) in requests {
+                if job_cancel.is_cancelled() {
+                    break;
+                }
+                let top = match services.set_suggestions.suggest(&path, &corners, &ids).await {
+                    Ok(suggestion) => suggestion.candidates.first().map(|candidate| candidate.confidence),
+                    Err(_) => None,
+                };
+                let _ = tx.unbounded_send((path, top));
+            }
+            anyhow::Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            let (mut done, mut failed) = (0, 0);
+            while let Some((path, top)) = scored.next().await {
+                done += 1;
+                failed += usize::from(top.is_none());
+                let alive = this.update(cx, |page, cx| {
+                    // A stopped job's late answers may be another model's: the next job asks again.
+                    if !cancel.is_cancelled() {
+                        page.top_confidence.insert(path, top.unwrap_or(f64::INFINITY));
+                    }
+                    page.status = format!("Scoring the photos with the set model: {} of {}…", n0(done), n0(total));
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+            let result = job.await;
+            let _ = this.update(cx, |page, cx| {
+                page.scoring = false;
+                page.status = match result {
+                    Ok(()) if cancel.is_cancelled() => "Scoring paused: it goes on when you come back.".into(),
+                    Ok(()) if failed > 0 => {
+                        format!("Weakest guesses first; the set model could not rank {} photos (they're last).", n0(failed))
+                    }
+                    Ok(()) => "Weakest guesses first.".into(),
+                    Err(error) => format!("Scoring stopped: {error:#}"),
+                };
+                let again = std::mem::take(&mut page.rescore) || !cancel.is_cancelled();
+                if page.order == QueueOrder::Weakest && again {
+                    page.sort();
+                    // Only when nobody moved on or picked meanwhile: a photo being annotated stays on screen.
+                    if page.generation == started_on && !page.picked_by_hand {
+                        let first = page.queue.first().cloned();
+                        page.show(first, cx);
+                    }
+                    // Photos a refresh added while this ran.
+                    page.score_queue(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_library(&mut self, benchmark: bool, include_done: bool, cx: &mut Context<Self>) {
+        if self.is_busy || (benchmark, include_done) == (self.benchmark, self.include_done) {
+            return;
+        }
+        (self.benchmark, self.include_done) = (benchmark, include_done);
+        self.scoring_cancel.cancel();
+        self.queue.clear();
+        self.skipped.clear();
+        self.show(None, cx);
+        self.refresh(cx);
+    }
+
+    /// Another model's confidences don't order this one's queue.
+    fn set_model(&mut self, model: Option<String>) {
+        if self.model != model {
+            // The running job's answers are the old model's.
+            self.scoring_cancel.cancel();
+            self.top_confidence.clear();
+            self.model = model;
+        }
+    }
+
+    /// A set model trained or pulled while the queue was loaded.
+    fn reload_model(&mut self, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let model = rt::spawn(async move { Ok(services.set_suggestions.current_model()) });
+        cx.spawn(async move |this, cx| {
+            let Ok(model) = model.await else { return };
+            let _ = this.update(cx, |page, cx| {
+                if page.model != model {
+                    page.set_model(model);
+                    page.show(page.current.clone(), cx);
+                    if page.order == QueueOrder::Weakest {
+                        page.score_queue(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn show(&mut self, item: Option<Rc<QueueItem>>, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        images::release(self.crop.take(), cx);
+        self.confidences.clear();
+        self.picked_by_hand = false;
+        self.current = item.clone();
+        let Some(item) = item else {
+            self.selected = None;
+            cx.notify();
+            return;
+        };
+        // Without a model (or until it answers): the printing saved on Identify Card.
+        self.selected = item
+            .identity
+            .printing_id
+            .clone()
+            .filter(|id| item.candidates.iter().any(|candidate| candidate.printing_id.eq_ignore_ascii_case(id)))
+            .or_else(|| item.candidates.first().map(|candidate| candidate.printing_id.clone()));
+        cx.notify();
+
+        let (path, corners) = (item.photo.image_path.clone(), item.corners.clone());
+        let crop = rt::spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                let photo = image::ImageReader::open(&path)?.with_guessed_format()?.decode()?.to_rgba8();
+                CardGeometryService::create_perspective_preview(&photo, &corners)
+            })
+            .await?
+        });
+        let suggestion = self.model().filter(|_| self.visible).map(|_| {
+            let services = self.services.clone();
+            let (path, corners, ids) = (item.photo.image_path.clone(), item.corners.clone(), candidate_ids(&item));
+            rt::spawn(async move { services.set_suggestions.suggest(&path, &corners, &ids).await })
+        });
+        cx.spawn(async move |this, cx| {
+            let crop = crop.await.ok().map(images::from_rgba);
+            let shown = this.update(cx, |page, cx| {
+                if page.generation != generation {
+                    return false;
+                }
+                page.crop = crop;
+                cx.notify();
+                true
+            });
+            let (Ok(true), Some(suggestion)) = (shown, suggestion) else { return };
+            let result = suggestion.await;
+            let _ = this.update(cx, |page, cx| {
+                if page.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(suggestion) => page.apply_suggestion(&item, suggestion),
+                    Err(error) => page.status = format!("The set model could not rank this photo: {error:#}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_suggestion(&mut self, item: &QueueItem, suggestion: SetSuggestion) {
+        self.confidences =
+            suggestion.candidates.iter().map(|candidate| (candidate.printing_id.clone(), candidate.confidence)).collect();
+        if let Some(best) = suggestion.candidates.first() {
+            self.top_confidence.insert(item.photo.image_path.clone(), best.confidence);
+            if !self.picked_by_hand && item.identity.printing_reviewed_utc.is_none() {
+                self.selected = item
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.printing_id.eq_ignore_ascii_case(&best.printing_id))
+                    .map(|candidate| candidate.printing_id.clone());
+            }
+        }
+    }
+
+    fn pick(&mut self, printing_id: String, cx: &mut Context<Self>) {
+        self.selected = Some(printing_id);
+        self.picked_by_hand = true;
+        cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let (Some(item), Some(printing_id)) = (self.current.clone(), self.selected.clone()) else { return };
+        if self.is_busy {
+            return;
+        }
+        self.is_busy = true;
+        cx.notify();
+        let (expected, expected_printing) = (item.identity.oracle_id.clone(), item.identity.printing_id.clone());
+        let store = self.services.store_for(&item.photo.image_path).clone();
+        let coordinator = self.services.coordinator.clone();
+        let path = item.photo.image_path.clone();
+        let write = rt::spawn(async move {
+            let _operation = coordinator.acquire("save card identity")?;
+            tokio::task::spawn_blocking(move || {
+                // The label on disk, not the one the queue read: Identify Card may have changed it since.
+                let current = store.try_load_identity(&path).filter(|current| {
+                    current.oracle_id == expected && current.printing_id == expected_printing
+                });
+                let Some(current) = current else {
+                    bail!("The photo's card or printing changed on Identify Card since the queue loaded: refresh the queue.");
+                };
+                let identity =
+                    CardIdentity { printing_id: Some(printing_id), printing_reviewed_utc: Some(Utc::now()), ..current };
+                store.save_identity(&path, &identity)
+            })
+            .await?
+        });
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |page, cx| {
+                page.is_busy = false;
+                match result {
+                    Ok(()) => {
+                        // Moved on while it saved: stay on that photo and its pick.
+                        let on_saved = page.current.as_ref().is_some_and(|current| Rc::ptr_eq(current, &item));
+                        let next = page.neighbour(&item, 1);
+                        page.queue.retain(|other| !Rc::ptr_eq(other, &item));
+                        page.status = format!("Saved. {} photos left.", n0(page.queue.len()));
+                        if on_saved {
+                            page.show(next, cx);
+                        }
+                    }
+                    Err(error) => {
+                        page.status = format!("Could not save the printing: {error:#}");
+                        events::report_error(cx, &page.services.log, "setAnnotation.save", &error);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn neighbour(&self, item: &Rc<QueueItem>, offset: isize) -> Option<Rc<QueueItem>> {
+        let index = self.queue.iter().position(|other| Rc::ptr_eq(other, item))? as isize + offset;
+        let next = self.queue.get(usize::try_from(index).ok()?).cloned();
+        // Past the end after a save: the one before.
+        next.or_else(|| (offset > 0).then(|| self.queue.get((index - 2).max(0) as usize).cloned()).flatten())
+            .filter(|next| !Rc::ptr_eq(next, item))
+    }
+
+    fn move_by(&mut self, offset: isize, cx: &mut Context<Self>) {
+        let Some(current) = self.current.clone() else { return };
+        if offset > 0 {
+            self.skipped.insert(current.photo.image_path.clone());
+        }
+        let index = self.queue.iter().position(|other| Rc::ptr_eq(other, &current)).unwrap_or(0) as isize + offset;
+        if let Some(next) = usize::try_from(index).ok().and_then(|index| self.queue.get(index)).cloned() {
+            self.show(Some(next), cx);
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) || event.is_held {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        match key {
+            "enter" => self.save(cx),
+            "right" => self.move_by(1, cx),
+            "left" => self.move_by(-1, cx),
+            digit if digit.len() == 1 && ("1"..="9").contains(&digit) => {
+                let index = digit.parse::<usize>().unwrap_or(1) - 1;
+                let Some(printing) = self.current.as_ref().and_then(|item| item.candidates.get(index)) else { return };
+                let id = printing.printing_id.clone();
+                self.pick(id, cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn candidate_tile(&self, index: usize, printing: &CataloguePrinting, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.selected.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&printing.printing_id));
+        let confidence = self
+            .confidences
+            .iter()
+            .find(|(id, _)| id.eq_ignore_ascii_case(&printing.printing_id))
+            .map(|(_, confidence)| *confidence);
+        let saved = self.current.as_ref().and_then(|item| item.identity.printing_id.as_deref());
+        let saved = saved.is_some_and(|id| id.eq_ignore_ascii_case(&printing.printing_id));
+        let id = printing.printing_id.clone();
+        v_flex()
+            .id(("set-candidate", index))
+            .w(px(168.))
+            .gap(px(4.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .border_2()
+            .cursor_pointer()
+            .map(|el| {
+                if selected {
+                    el.border_color(theme::violet()).bg(theme::tint_strong())
+                } else {
+                    el.border_color(transparent_black()).hover(|el| el.bg(theme::color_alpha(0xFFFFFF0F)))
+                }
+            })
+            .on_click(cx.listener(move |page, _, _, cx| page.pick(id.clone(), cx)))
+            .child(
+                ui::image_well(printing.art_path.clone().map(ImageSource::from), &printing.set_code.to_uppercase())
+                    .h(px(224.)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
+                    .child(printing.set_name.clone().unwrap_or_else(|| printing.set_code.to_uppercase())),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(px(11.))
+                            .text_color(theme::text_muted())
+                            .child(format!(
+                                "{}{} · #{}",
+                                if index < 9 { format!("{} · ", index + 1) } else { String::new() },
+                                printing.set_code.to_uppercase(),
+                                printing.collector_number
+                            )),
+                    )
+                    .child(div().text_size(px(11.)).text_color(theme::text_dim()).child(match confidence {
+                        Some(confidence) => format!("{:.0}%", confidence * 100.),
+                        None if saved => "saved".into(),
+                        None => String::new(),
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
+/// The identified photos with drawn corners, each with the printings that share its artwork. Photos whose artwork has
+/// one printing get it saved straight away (under the workspace lease, like every label save).
+async fn scan(services: &Arc<Services>, benchmark: bool, include_done: bool) -> Result<Scan> {
+    let lookup = &services.card_catalogue_lookup;
+    if !lookup.has_all_printings()? {
+        bail!("Every paper printing isn't on this PC yet: use Sync printings on Set Identifier first.");
+    }
+    let store: Arc<CameraAnnotationStore> = services.photo_store(benchmark).clone();
+    let photos = tokio::task::spawn_blocking(move || -> Result<Vec<(CameraPhoto, CardIdentity, Option<Vec<NormalizedPoint>>)>> {
+        let (photos, _) = store.scan_photos()?;
+        Ok(photos
+            .into_iter()
+            .filter_map(|photo| {
+                let identity = store.try_load_identity(&photo.image_path)?;
+                let labelled = (identity.status == CardIdentityStatus::CONFIRMED
+                    || identity.status == CardIdentityStatus::CORRECTED)
+                    && identity.oracle_id.is_some();
+                if !labelled || (identity.printing_reviewed_utc.is_some() && !include_done) {
+                    return None;
+                }
+                let annotation = photo.is_annotated.then(|| store.try_load(&photo.annotation_path)).flatten();
+                let corners = annotation
+                    .filter(|annotation| annotation.card_present)
+                    .map(|annotation| annotation.points().into_iter().flatten().collect::<Vec<_>>())
+                    .filter(|corners| corners.len() == 4);
+                Some((photo, identity, corners))
+            })
+            .collect())
+    })
+    .await??;
+
+    let (mut queue, mut single, mut not_ready, mut unknown_printing) = (Vec::new(), Vec::new(), 0, 0);
+    for (photo, identity, corners) in photos {
+        let Some(printing_id) = identity.printing_id.clone() else {
+            not_ready += 1;
+            continue;
+        };
+        let mut candidates = lookup.shared_art_printings(&printing_id).await?;
+        // A printing the catalogue doesn't know (or no longer lists on paper, or Art Series): nothing to save it as.
+        if !candidates.iter().any(|candidate| candidate.printing_id.eq_ignore_ascii_case(&printing_id)) {
+            unknown_printing += 1;
+            continue;
+        }
+        match (candidates.len(), corners) {
+            (1, _) if identity.printing_reviewed_utc.is_none() => {
+                single.push((photo, identity, candidates.remove(0).printing_id))
+            }
+            (1, _) => {}
+            (_, Some(corners)) => queue.push(QueueItem { photo, identity, corners, candidates }),
+            (_, None) => not_ready += 1,
+        }
+    }
+    let model = services.set_suggestions.current_model();
+    let auto_set = single.len();
+    if auto_set == 0 {
+        return Ok(Scan { queue, auto_set, auto_waiting: 0, not_ready, unknown_printing, model });
+    }
+    // Another workspace operation (a sync, a training run) holds the lease: these wait for the next refresh.
+    let Ok(_lease) = services.coordinator.acquire("save card identity") else {
+        return Ok(Scan { queue, auto_set: 0, auto_waiting: auto_set, not_ready, unknown_printing, model });
+    };
+    let services = services.clone();
+    let auto_set = tokio::task::spawn_blocking(move || -> Result<usize> {
+        let mut saved = 0;
+        for (photo, identity, printing_id) in single {
+            let store = services.store_for(&photo.image_path);
+            // Under the lease, the label on disk: Identify Card may have saved this photo since the scan read it.
+            let Some(current) = store.try_load_identity(&photo.image_path).filter(|current| {
+                current.oracle_id == identity.oracle_id
+                    && current.printing_id == identity.printing_id
+                    && current.printing_reviewed_utc.is_none()
+            }) else {
+                continue;
+            };
+            let identity =
+                CardIdentity { printing_id: Some(printing_id), printing_reviewed_utc: Some(Utc::now()), ..current };
+            store.save_identity(&photo.image_path, &identity)?;
+            saved += 1;
+        }
+        Ok(saved)
+    })
+    .await??;
+    Ok(Scan { queue, auto_set, auto_waiting: 0, not_ready, unknown_printing, model })
+}
+
+fn candidate_ids(item: &QueueItem) -> Vec<String> {
+    item.candidates.iter().map(|candidate| candidate.printing_id.clone()).collect()
+}
+
+impl Render for SetAnnotationPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (benchmark, include_done) = (self.benchmark, self.include_done);
+        let segmented = |choices: Vec<(&'static str, bool, bool, bool)>, cx: &mut Context<Self>| {
+            ui::segmented(
+                choices
+                    .into_iter()
+                    .map(|(label, active, benchmark, include_done)| {
+                        (
+                            label,
+                            active,
+                            cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                page.set_library(benchmark, include_done, cx)
+                            }),
+                        )
+                    })
+                    .collect(),
+            )
+            .mr(px(8.))
+            .into_any_element()
+        };
+        let library = segmented(
+            vec![("Training", !benchmark, false, include_done), ("Benchmark", benchmark, true, include_done)],
+            cx,
+        );
+        let done = segmented(
+            vec![("To do", !include_done, benchmark, false), ("All", include_done, benchmark, true)],
+            cx,
+        );
+        let order = ui::segmented(
+            [("Newest", QueueOrder::Newest), ("Oldest", QueueOrder::Oldest), ("Weakest first", QueueOrder::Weakest)]
+                .into_iter()
+                .map(|(label, order)| {
+                    (
+                        label,
+                        order == self.order,
+                        cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            page.set_order(order, cx)
+                        }),
+                    )
+                })
+                .collect(),
+        )
+        .mr(px(8.))
+        .into_any_element();
+        let refresh = ui::secondary_button("set-refresh", "Refresh queue", Some(IconName::RefreshCw))
+            .disabled(self.is_busy)
+            .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
+            .into_any_element();
+        let header = ui::page_header(
+            DISPLAY_NAME,
+            "Pick the exact printing of each identified photo, among the printings that share its artwork.",
+            None,
+            vec![library, done, order, refresh],
+        );
+
+        let current = self.current.clone();
+        let model = self.model();
+        let info = h_flex()
+            .flex_none()
+            .gap(px(18.))
+            .py(px(10.))
+            .px(px(16.))
+            .rounded(px(14.))
+            .bg(theme::glass())
+            .border_1()
+            .border_color(theme::hairline())
+            .child(ui::file_name_link(
+                current.as_ref().map_or_else(|| "No photos to annotate".into(), |item| {
+                    item.photo.image_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
+                }),
+                current.as_ref().map(|item| item.photo.image_path.clone()),
+            ))
+            .child(ui::muted(self.status.clone()).flex_1().min_w_0().truncate())
+            .child(ui::dim(match &model {
+                Some(model) => format!("Set model {model}"),
+                None => "No set model yet: the saved printing is preselected".into(),
+            }));
+
+        let crop = ui::image_well(self.crop.clone().map(ImageSource::from), "The photo's card shows here")
+            .w(px(340.))
+            .h(px(476.))
+            .flex_none();
+        let tiles: Vec<AnyElement> = current
+            .as_ref()
+            .map(|item| {
+                item.candidates.iter().enumerate().map(|(index, printing)| self.candidate_tile(index, printing, cx)).collect()
+            })
+            .unwrap_or_default();
+        let actions = h_flex()
+            .gap(px(8.))
+            .child(
+                ui::primary_button("set-save", "Save printing", Some(IconName::Check))
+                    .tooltip("Enter")
+                    .disabled(self.is_busy || self.selected.is_none() || current.is_none())
+                    .on_click(cx.listener(|page, _, _, cx| page.save(cx))),
+            )
+            .child(
+                ui::secondary_button("set-previous", "Previous", Some(IconName::ChevronLeft))
+                    .disabled(current.is_none())
+                    .on_click(cx.listener(|page, _, _, cx| page.move_by(-1, cx))),
+            )
+            .child(
+                ui::secondary_button("set-skip", "Skip", Some(IconName::ChevronRight))
+                    .disabled(current.is_none())
+                    .on_click(cx.listener(|page, _, _, cx| page.move_by(1, cx))),
+            )
+            .child(ui::dim("1–9 picks a printing, Enter saves, ← → move"));
+        let candidates = v_flex()
+            .id("set-candidates")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .gap(px(12.))
+            .overflow_y_scroll()
+            .child(actions)
+            .child(h_flex().flex_wrap().items_start().gap(px(8.)).children(tiles));
+
+        ui::page("set-annotation", false)
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(header)
+            .child(info)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .gap(px(16.))
+                    .child(crop)
+                    .when(current.is_none(), |el| {
+                        el.child(ui::empty_state(
+                            IconName::LibraryBig,
+                            "Nothing to annotate",
+                            Some("Identify photos on Identify Card and draw their corners first."),
+                        ))
+                    })
+                    .when(current.is_some(), |el| el.child(candidates)),
+            )
+    }
+}

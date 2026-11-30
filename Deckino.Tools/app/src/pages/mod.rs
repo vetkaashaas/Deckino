@@ -16,6 +16,8 @@ mod model_benchmarks;
 mod model_sync;
 mod photo_library;
 mod runner;
+mod set_annotation;
+mod set_training;
 mod sync;
 
 /// The sidebar's order (grouped in shell.rs).
@@ -27,8 +29,10 @@ pub fn build(services: Arc<Services>, window: &mut Window, cx: &mut App) -> Vec<
         model_benchmarks::entry(services.clone(), window, cx),
         annotator::entry(services.clone(), window, cx),
         card_identification::entry(services.clone(), window, cx),
+        set_annotation::entry(services.clone(), window, cx),
         photo_library::entry(services.clone(), window, cx),
         extraction_training::entry(services.clone(), window, cx),
-        runner::entry(services, window, cx),
+        runner::entry(services.clone(), window, cx),
+        set_training::entry(services, window, cx),
     ]
 }

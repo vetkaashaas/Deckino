@@ -67,17 +67,18 @@ The set model:
 
 ## Phases
 
-- [ ] **1. Catalogue.** Download every paper printing's Scryfall image; know which printings share each artwork
+- [x] **1. Catalogue.** (2026-11-30) Download every paper printing's Scryfall image; know which printings share each artwork
       (illustration id + face). Count how many labelled photos have shared art (the size of the annotation queue).
 - [ ] **2. Models section: Set Identifier page.** Training stage on Scryfall images only → first base model. Run
       bundle to the bucket (`training-runs/set/...`) like extraction/artwork runs, Model Sync pull on other PCs,
-      `current-set.json` pointer.
-- [ ] **3. Annotator section: Set annotation page.** Loads only photos identified on the Identify Card page. Shows
+      `current-set.json` pointer. Built 2026-11-30; the first base model still has to train on the NVIDIA laptop.
+- [x] **3. Annotator section: Set annotation page.** (2026-11-30) Loads only photos identified on the Identify Card page. Shows
       the artwork's candidate printings, the set model's confidence per candidate, preselects its best guess.
       Single-printing photos auto-saved (decision 1). Sort/filter buttons (decision 3). Saves to `._identity.json`,
       syncs to S3.
 - [ ] **4. Retrain with real photos.** Set training uses Scryfall + checked set labels. Add a printing score to
-      `score-benchmark` and the Model Benchmarks page.
+      `score-benchmark` and the Model Benchmarks page. Training on checked labels built 2026-11-30 (set-evaluation.json
+      scores held-out and benchmark photos); the score-benchmark / Model Benchmarks printing score is still to do.
 - [ ] **5. App.** `printing.onnx` as step 2 of `identify()`, candidate embeddings from `printingsByArtwork`; only
       once the benchmark says it's good enough.
 

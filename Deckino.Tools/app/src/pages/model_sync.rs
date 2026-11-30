@@ -66,6 +66,7 @@ pub struct ModelSyncPage {
     // What Publish would send: this PC's current model of each kind, if it has one.
     current_extractor: Option<String>,
     current_artwork: Option<String>,
+    current_set: Option<String>,
     // The publish's bar: which model is publishing, and how much of its files have uploaded (None while the script
     // makes them, which says nothing of how far it is).
     publishing_kind: Option<&'static str>,
@@ -87,6 +88,7 @@ impl ModelSyncPage {
             pull_percent: None,
             current_extractor: None,
             current_artwork: None,
+            current_set: None,
             publishing_kind: None,
             publish_percent: None,
             published_kinds: Vec::new(),
@@ -108,7 +110,7 @@ impl ModelSyncPage {
             let services = this.read_with(cx, |page, _| page.services.clone())?;
             let versions = rt::spawn(async move { anyhow::Ok(current_versions(&services)) }).await?;
             this.update(cx, |page, cx| {
-                (page.current_artwork, page.current_extractor) = versions;
+                (page.current_artwork, page.current_extractor, page.current_set) = versions;
                 cx.notify();
             })?;
             if load {
@@ -221,7 +223,8 @@ impl ModelSyncPage {
             // it, and Publish sends it without making them. Only a Toolbox that finds the repository's scripts can; a
             // failure leaves the pull done, and the benchmark page says the files are missing.
             let mut phone_files = None;
-            if services.model_publish.can_make_phone_files() {
+            // The set identifier isn't on the phone yet: it has no phone files.
+            if services.model_publish.can_make_phone_files() && target.kind != TrainingRunSyncService::SET_KIND {
                 report(PHONE_FILES);
                 let kind = if target.kind == TrainingRunSyncService::ARTWORK_KIND { "artwork" } else { "extractor" };
                 let made = services
@@ -287,18 +290,19 @@ impl ModelSyncPage {
     fn show_runs(
         &mut self,
         runs: Vec<(BucketTrainingRun, bool)>,
-        (artwork, extractor): (Option<String>, Option<String>),
+        (artwork, extractor, set): (Option<String>, Option<String>, Option<String>),
     ) {
         self.current_artwork = artwork;
         self.current_extractor = extractor;
+        self.current_set = set;
         let selected = self.selected_run.and_then(|index| self.runs.get(index)).map(|item| item.run.clone());
         self.runs = runs
             .into_iter()
             .map(|(run, in_bucket)| {
-                let current = if run.kind == TrainingRunSyncService::ARTWORK_KIND {
-                    &self.current_artwork
-                } else {
-                    &self.current_extractor
+                let current = match run.kind.as_str() {
+                    TrainingRunSyncService::ARTWORK_KIND => &self.current_artwork,
+                    TrainingRunSyncService::SET_KIND => &self.current_set,
+                    _ => &self.current_extractor,
                 };
                 let current = current.as_deref() == Some(run.model_version.as_str());
                 let detail = format!(
@@ -661,11 +665,12 @@ impl Render for ModelSyncPage {
     }
 }
 
-/// This PC's current (artwork, extraction) model versions.
-fn current_versions(services: &Services) -> (Option<String>, Option<String>) {
+/// This PC's current (artwork, extraction, set) model versions.
+fn current_versions(services: &Services) -> (Option<String>, Option<String>, Option<String>) {
     (
         services.training_run_sync.current_version(TrainingRunSyncService::ARTWORK_KIND),
         services.training_run_sync.current_version(TrainingRunSyncService::EXTRACTION_KIND),
+        services.training_run_sync.current_version(TrainingRunSyncService::SET_KIND),
     )
 }
 

@@ -19,6 +19,9 @@ pub const HEADLESS_FLAGS: &[&str] = &[
     "--import-artwork",
     "--pack-artwork",
     "--pack-extraction-handoff",
+    "--sync-printings",
+    "--import-set",
+    "--pack-set",
 ];
 
 pub fn is_headless(args: &[String]) -> bool {
@@ -110,6 +113,58 @@ async fn run_command(services: &Services, arguments: &[String]) -> Result<i32> {
         let zip_path = Path::new(&zip_path).display();
         println!("packed {zip_path}");
         log.information("headless-handoff", &format!("Packed {zip_path}."));
+        return Ok(0);
+    }
+
+    // Every paper printing (and, without --no-images, their images): what Set Annotation and Set Identifier need.
+    if has_option(arguments, "--sync-printings") {
+        let on_line = |line: &str, _: Option<&serde_json::Value>| println!("{} {line}", Utc::now().format("%H:%M:%S"));
+        let detail = if has_option(arguments, "--no-images") {
+            let last = std::sync::Mutex::new(String::new());
+            let report = |status: BulkSyncStatus| {
+                let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+                if *last != status.stage {
+                    println!("{} {}", Utc::now().format("%H:%M:%S"), status.stage);
+                    *last = status.stage;
+                }
+            };
+            services.bulk_data_sync.sync_all(&report, &cancel).await?;
+            let printings = services.bulk_data_sync.sync_printings(&report, &cancel).await?;
+            format!(
+                "{} artworks on more than one paper printing, {} printing images listed",
+                n0(printings.shared_artworks),
+                n0(printings.printing_images)
+            )
+        } else {
+            services.set_workflow.sync_printings(&on_line, &cancel).await?
+        };
+        println!("done: {detail}");
+        return Ok(0);
+    }
+
+    if has_option(arguments, "--import-set") {
+        let zip = option_value(arguments, "--import-set")
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("Pass a ZIP path after --import-set."))?;
+        let version = exporter.import_set_bundle(Path::new(&zip), &cancel).await?;
+        println!("imported {version}: this PC's current set model");
+        return Ok(0);
+    }
+
+    if has_option(arguments, "--pack-set") {
+        let version = option_value(arguments, "--pack-set")
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| {
+                crate::training_result_exporter::is_safe_model_version(&value)
+                    .then_some(value)
+                    .ok_or_else(|| anyhow!("Not a set run's name."))
+            })
+            .transpose()?
+            .or_else(|| exporter.resolve_packable_set_model())
+            .ok_or_else(|| anyhow!("No finished set identifier run on this PC."))?;
+        let zip = exporter.export_set_identity(&version, &cancel).await?;
+        exporter.verify(&zip, &cancel).await?;
+        println!("packed {}", zip.display());
         return Ok(0);
     }
 

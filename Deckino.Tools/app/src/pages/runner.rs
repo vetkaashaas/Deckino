@@ -308,7 +308,16 @@ impl RunnerPage {
                 drop(lease);
                 let shared = match (&snapshot.outcome, &snapshot.export_path) {
                     (ProductionWorkflowOutcome::Passed | ProductionWorkflowOutcome::Warning, Some(export_path)) => {
-                        share_run(&services, &feed, &snapshot.model_version, export_path, &cancel).await
+                        share_run(
+                            &services,
+                            TrainingRunSyncService::ARTWORK_KIND,
+                            &snapshot.model_version,
+                            export_path,
+                            &|status| feed.send(Update::Status(status)),
+                            &|line| feed.line(line, None),
+                            &cancel,
+                        )
+                        .await
                     }
                     _ => String::new(),
                 };
@@ -1008,30 +1017,32 @@ fn incomplete_paper_images(services: &Services) -> Result<i64> {
 
 /// A finished run goes to the bucket for the other PCs. The run itself succeeded either way, so a missing connection
 /// or a failed upload is only a note; the next start uploads it (TrainingRunSyncService::upload_missing).
-async fn share_run(
+pub(super) async fn share_run(
     services: &Services,
-    feed: &Feed,
+    kind: &str,
     model_version: &str,
     zip_path: &std::path::Path,
+    status: &(dyn Fn(String) + Send + Sync),
+    line: &(dyn Fn(&str) + Send + Sync),
     cancel: &CancellationToken,
 ) -> String {
     let runs = &services.training_run_sync;
     if !runs.is_configured() {
         return " Not uploaded: connect the bucket on Dataset Sync; the next start uploads it.".into();
     }
-    feed.send(Update::Status(format!("Uploading {model_version} to the bucket…")));
-    match runs.upload(TrainingRunSyncService::ARTWORK_KIND, model_version, zip_path, cancel).await {
+    status(format!("Uploading {model_version} to the bucket…"));
+    match runs.upload(kind, model_version, zip_path, cancel).await {
         Ok(()) => {
-            feed.line(&format!("Uploaded {model_version} to the bucket."), None);
+            line(&format!("Uploaded {model_version} to the bucket."));
             " Uploaded it to the bucket for the other PCs.".into()
         }
         // Training finished; cancelling only stopped the upload.
         Err(error) if is_cancelled(&error) => {
-            feed.line("Upload to the bucket cancelled; the next start uploads it.", None);
+            line("Upload to the bucket cancelled; the next start uploads it.");
             " The upload was cancelled; the next start uploads it.".into()
         }
         Err(error) => {
-            feed.line(&format!("Upload to the bucket failed: {error:#}"), None);
+            line(&format!("Upload to the bucket failed: {error:#}"));
             format!(" The upload to the bucket failed ({error:#}); the next start tries again.")
         }
     }

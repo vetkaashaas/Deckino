@@ -176,15 +176,6 @@ impl SetTrainingPage {
     }
 
     /// Every paper printing and its images, no GPU needed: Set Annotation works on any PC.
-    fn sync_printings(&mut self, cx: &mut Context<Self>) {
-        self.start("Syncing every paper printing from Scryfall…", cx, |services, feed, cancel| async move {
-            let _lease = services.coordinator.wait(&cancel, || feed.send(Update::Status(QUEUED_STATUS.into()))).await?;
-            let line_feed = feed.clone();
-            let on_line = move |line: &str, parsed: Option<&Value>| line_feed.line(line, parsed);
-            services.set_workflow.sync_printings(&on_line, &cancel).await
-        });
-    }
-
     /// One job at a time; its result becomes the status line.
     fn start<Fut>(
         &mut self,
@@ -291,11 +282,6 @@ impl Render for SetTrainingPage {
         let actions = vec![
             ui::icon_button("set-open-folder", IconName::FolderOpen, "Open the training folder")
                 .on_click(cx.listener(|page, _, _, _| events::open_folder(&page.services.paths.artifacts_root)))
-                .into_any_element(),
-            ui::secondary_button("set-sync", "Sync printings", Some(IconName::Download))
-                .tooltip("Every paper printing and its images from Scryfall (several GB). No GPU needed: Set Annotation uses them.")
-                .disabled(self.is_busy)
-                .on_click(cx.listener(|page, _, _, cx| page.sync_printings(cx)))
                 .into_any_element(),
             ui::secondary_button("set-check", "Check requirements", Some(IconName::Stethoscope))
                 .disabled(self.is_busy)

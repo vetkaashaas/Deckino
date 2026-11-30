@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 use deckino_core::bulk_data_sync::{BulkSyncPhase, BulkSyncStatus, round_trip_utc};
-use deckino_core::card_images::{CardImageCacheStatus, CardImageProgress, CardImageReconcileStatus};
+use deckino_core::card_images::{CardImageCacheStatus, CardImageProgress, CardImageReconcileStatus, CardImageService};
 use deckino_core::error::{check, is_cancelled};
 use deckino_core::services::Services;
 use futures::StreamExt;
@@ -26,7 +26,7 @@ use crate::ui::{self, IconName, LogView, Tone};
 
 const DISPLAY_NAME: &str = "Scryfall Sync";
 const DESCRIPTION: &str =
-    "Keeps the local Scryfall catalogue current and caches the full-card image of every paper face.";
+    "Keeps the local Scryfall catalogue current, every paper printing included, and caches the full-card image of every paper face and printing.";
 const MAXIMUM_LOG_LINES: usize = 400;
 // Failures logged by name per run; a lost connection fails thousands, which the run summary counts instead.
 const LOGGED_FAILURES: i64 = 100;
@@ -44,6 +44,9 @@ const DOWNLOAD: usize = 1;
 const IMPORT: usize = 2;
 const RECONCILE: usize = 3;
 const IMAGES: usize = 4;
+// Every paper printing of an artwork printed more than once (printing_images): Set Annotation and the set identifier.
+const PRINTING_RECONCILE: usize = 5;
+const PRINTING_IMAGES: usize = 6;
 
 pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
     let view = cx.new(|cx| SyncPage::new(services, cx));
@@ -123,7 +126,7 @@ impl SyncStage {
 
 pub struct SyncPage {
     services: Arc<Services>,
-    stages: [SyncStage; 5],
+    stages: [SyncStage; 7],
     log: Entity<LogView>,
     busy: bool,
     active_run: Option<CancellationToken>,
@@ -166,6 +169,8 @@ impl SyncPage {
                 SyncStage::new("Import catalogue"),
                 SyncStage::new("Prepare image cache"),
                 SyncStage::new("Download card images"),
+                SyncStage::new("Prepare printing images"),
+                SyncStage::new("Download printing images"),
             ],
             log: cx.new(|_| LogView::new("Activity log", Some(logs_root)).bounded(MAXIMUM_LOG_LINES)),
             busy: false,
@@ -338,7 +343,8 @@ impl SyncPage {
                 cx.notify();
             })?;
         }
-        summary.push(Self::run_images(this, cx, &services, retry_failed, cancel).await?);
+        summary.push(Self::run_images(this, cx, &services, false, retry_failed, cancel).await?);
+        summary.push(Self::run_images(this, cx, &services, true, retry_failed, cancel).await?);
         Ok(())
     }
 
@@ -361,11 +367,15 @@ impl SyncPage {
                 let report = move |status: BulkSyncStatus| {
                     let _ = sender.unbounded_send(status);
                 };
-                sync.bulk_data_sync.sync_all(&report, &token).await
+                let result = sync.bulk_data_sync.sync_all(&report, &token).await?;
+                // Every paper printing (default_cards), after the oracles it names.
+                let printings = sync.bulk_data_sync.sync_printings(&report, &token).await?;
+                anyhow::Ok((result, printings))
             },
             |page, status, _| page.show_bulk_status(status),
         )
         .await?;
+        let (result, printings) = result;
         let after = count_catalogue(services).await?;
 
         let text = this.update(cx, |page, cx| {
@@ -374,13 +384,21 @@ impl SyncPage {
             }
             let everything_current = result.cards_imported == 0
                 && result.oracle_cards_imported == 0
-                && result.paper_printings_added == 0;
+                && result.paper_printings_added == 0
+                && printings.printings_imported.is_none();
             page.stages[DOWNLOAD].finish(
                 PASSED,
                 if everything_current {
                     "Skipped, nothing new on Scryfall".to_string()
                 } else {
-                    format!("Downloaded {}", plural(2 - result.skipped_up_to_date.len() as i64, "bulk file"))
+                    format!(
+                        "Downloaded {}",
+                        plural(
+                            2 - result.skipped_up_to_date.len() as i64
+                                + i64::from(printings.printings_imported.is_some()),
+                            "bulk file"
+                        )
+                    )
                 },
             );
             let changes = format!(
@@ -413,6 +431,15 @@ impl SyncPage {
                 true,
                 cx,
             );
+            page.append_log(
+                format!(
+                    "{} artworks are on more than one paper printing ({} printing faces).",
+                    n0(printings.shared_artworks),
+                    n0(printings.printing_images)
+                ),
+                true,
+                cx,
+            );
             cx.notify();
             if everything_current { "Catalogue up to date.".to_string() } else { format!("Catalogue: {changes}.") }
         })?;
@@ -424,11 +451,14 @@ impl SyncPage {
         this: &WeakEntity<Self>,
         cx: &mut AsyncApp,
         services: &Arc<Services>,
+        printings: bool,
         retry_failed: bool,
         cancel: &CancellationToken,
     ) -> Result<String> {
+        let (reconcile, images_stage, kind) =
+            if printings { (PRINTING_RECONCILE, PRINTING_IMAGES, "printing") } else { (RECONCILE, IMAGES, "card") };
         this.update(cx, |page, cx| {
-            page.stages[RECONCILE].start("Checking cached images against the catalogue…");
+            page.stages[reconcile].start("Checking cached images against the catalogue…");
             cx.notify();
         })?;
         let (images, token) = (services.clone(), cancel.clone());
@@ -439,13 +469,12 @@ impl SyncPage {
                 let report = move |status: CardImageReconcileStatus| {
                     let _ = sender.unbounded_send(status);
                 };
-                images
-                    .card_images
+                image_service(&images, printings)
                     .prepare(retry_failed, Some(&report as &(dyn Fn(CardImageReconcileStatus) + Send + Sync)), &token)
                     .await
             },
             |page, status, _| {
-                let stage = &mut page.stages[RECONCILE];
+                let stage = &mut page.stages[reconcile];
                 stage.detail = format!(
                     "Checked {} / {} queued files on disk · {} already present",
                     n0(status.scanned),
@@ -485,7 +514,7 @@ impl SyncPage {
                     if retry_failed { "failed or missing" } else { "missing" }
                 ));
             }
-            page.stages[RECONCILE].finish(
+            page.stages[reconcile].finish(
                 PASSED,
                 if notes.is_empty() {
                     "Cache matches the catalogue".to_string()
@@ -498,26 +527,26 @@ impl SyncPage {
         Self::refresh_counts(this, cx).await?;
 
         let (inspector, token) = (services.clone(), cancel.clone());
-        let cache = rt::spawn(async move { inspector.card_images.inspect(&token).await }).await?;
+        let cache = rt::spawn(async move { image_service(&inspector, printings).inspect(&token).await }).await?;
         if cache.pending == 0 {
             return this.update(cx, |page, cx| {
                 cx.notify();
                 if cache.failed > 0 {
                     let failed = format!(
-                        "{} card images cached, {} failed earlier (Retry failed asks again)",
+                        "{} {kind} images cached, {} failed earlier (Retry failed asks again)",
                         n0(cache.downloaded),
                         n0(cache.failed)
                     );
-                    page.stages[IMAGES].finish(WARNING, failed.clone());
+                    page.stages[images_stage].finish(WARNING, failed.clone());
                     return failed + ".";
                 }
-                page.stages[IMAGES].finish(PASSED, format!("All {} card images cached", n0(cache.downloaded)));
-                "Card images complete.".to_string()
+                page.stages[images_stage].finish(PASSED, format!("All {} {kind} images cached", n0(cache.downloaded)));
+                format!("{} images complete.", capitalize(kind))
             });
         }
         let queued = cache.pending;
         this.update(cx, |page, cx| {
-            page.stages[IMAGES].start(format!("{} images queued", n0(queued)));
+            page.stages[images_stage].start(format!("{} images queued", n0(queued)));
             page.failures_logged = 0;
             cx.notify();
         })?;
@@ -530,23 +559,22 @@ impl SyncPage {
                 let report = move |status: CardImageProgress| {
                     let _ = sender.unbounded_send(status);
                 };
-                downloader
-                    .card_images
+                image_service(&downloader, printings)
                     .download_pending(None, Some(&report as &(dyn Fn(CardImageProgress) + Send + Sync)), &token)
                     .await
             },
-            move |page, status, cx| page.show_download(status, queued, clock.elapsed(), cache, cx),
+            move |page, status, cx| page.show_download(images_stage, status, queued, clock.elapsed(), cache, cx),
         )
         .await?;
         check(cancel)?;
         this.update(cx, |page, cx| {
             let detail = format!(
-                "Downloaded {} images{} · {}",
+                "Downloaded {} {kind} images{} · {}",
                 n0(result.downloaded),
                 if result.failed > 0 { format!(", {} failed", n0(result.failed)) } else { String::new() },
                 rate(result.downloaded + result.failed, clock.elapsed())
             );
-            page.stages[IMAGES].finish(if result.failed > 0 { WARNING } else { PASSED }, detail.clone());
+            page.stages[images_stage].finish(if result.failed > 0 { WARNING } else { PASSED }, detail.clone());
             if result.failed > page.failures_logged {
                 page.append_log(
                     format!(
@@ -599,6 +627,7 @@ impl SyncPage {
 
     fn show_download(
         &mut self,
+        index: usize,
         status: CardImageProgress,
         queued: i64,
         elapsed: Duration,
@@ -613,7 +642,7 @@ impl SyncPage {
         } else {
             "estimating".to_string()
         };
-        let stage = &mut self.stages[IMAGES];
+        let stage = &mut self.stages[index];
         stage.detail = format!(
             "{} / {} · {} failed · {per_second:.1} images/s · {eta} left",
             n0(finished),
@@ -621,14 +650,17 @@ impl SyncPage {
             n0(status.failed)
         );
         stage.progress_percent = if queued == 0 { 0. } else { finished as f64 * 100.0 / queued as f64 };
-        self.images_cached = n0(start.downloaded + status.downloaded);
-        self.images_percent = if start.total == 0 {
-            0.
-        } else {
-            (start.downloaded + status.downloaded) as f64 * 100.0 / start.total as f64
-        };
-        self.images_caption = format!("of {} faces · {:.1}%", n0(start.total), self.images_percent);
-        self.images_failed = n0(start.failed + status.failed);
+        // The tiles count the card images; printing images show on their stage only.
+        if index == IMAGES {
+            self.images_cached = n0(start.downloaded + status.downloaded);
+            self.images_percent = if start.total == 0 {
+                0.
+            } else {
+                (start.downloaded + status.downloaded) as f64 * 100.0 / start.total as f64
+            };
+            self.images_caption = format!("of {} faces · {:.1}%", n0(start.total), self.images_percent);
+            self.images_failed = n0(start.failed + status.failed);
+        }
         for failure in status.failures {
             if self.failures_logged >= LOGGED_FAILURES {
                 break;
@@ -672,7 +704,8 @@ impl SyncPage {
                     newest = Some(newest.map_or(age, |newest| newest.min(age)));
                 }
             }
-            let never = files.is_empty() || files.iter().any(|file| file.local_updated_at.is_none());
+            // A PC synced before every printing joined the sync isn't "never synced": it has newer data to get.
+            let never = files.iter().all(|file| file.local_updated_at.is_none());
             let up_to_date = files.iter().all(|file| file.up_to_date());
             anyhow::Ok((never, up_to_date, newest))
         })
@@ -702,9 +735,8 @@ impl SyncPage {
             let connection = services.database.open()?;
             let synced = if want_synced {
                 Some(connection.query_row(
-                    "SELECT MAX(synced_at), (julianday('now') - julianday(MAX(synced_at))) * 86400.0 FROM sync_state WHERE bulk_type <> ?1",
-                    // Sync printings (Set Identifier) has its own row: this page's age is the oracle and artwork data.
-                    ["default_cards"],
+                    "SELECT MAX(synced_at), (julianday('now') - julianday(MAX(synced_at))) * 86400.0 FROM sync_state",
+                    [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?)
             } else {
@@ -935,6 +967,10 @@ async fn count_catalogue(services: &Arc<Services>) -> Result<(i64, i64, i64)> {
 const AGE_SQL: &str = "SELECT (julianday('now') - julianday(?1)) * 86400.0";
 
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+fn image_service(services: &Services, printings: bool) -> &Arc<CardImageService> {
+    if printings { &services.printing_images } else { &services.card_images }
+}
 
 fn format_duration(value: Duration) -> String {
     let seconds = value.as_secs();

@@ -547,8 +547,8 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
     known = {face.key: face for face in load_printing_faces(data_root)[0]}
     faces = [known[item["key"]] for item in saved if item["key"] in known]
     if not faces:
-        raise ValueError("None of this run's printings are in the catalogue's downloaded images: run Sync printings "
-                         "and the images stage again")
+        raise ValueError("None of this run's printings are in the catalogue's downloaded images: run Scryfall Sync "
+                         "again")
     references = _embed(model, _CleanScans(data_root, faces), device, batch_size, workers)
     np.save(artifact_root / "printing-embeddings.npy", references.numpy().astype(np.float16))
     _write_json(artifact_root / "printing-embeddings.json", {
@@ -666,7 +666,7 @@ def run_set_worker(training_root: Path, model_version: str | None = None) -> int
             unknown = [printing for printing in request["printing_ids"] if printing.lower() not in by_printing]
             if unknown:
                 raise ValueError(f"{version} has no reference for {len(unknown)} of this photo's "
-                                 f"{len(request['printing_ids'])} printings: train a run after Sync printings")
+                                 f"{len(request['printing_ids'])} printings: train a run after Scryfall Sync")
             with Image.open(request["image_path"]) as source:
                 card = photo_card(source.convert("RGB"), corners)
             embedding = session.run(["embedding"], {"card": TF.to_tensor(card).unsqueeze(0).numpy()})[0][0]

@@ -478,7 +478,7 @@ impl BulkDataSyncService {
             .collect::<rusqlite::Result<HashMap<_, _>>>()?;
         Ok(entries
             .into_iter()
-            .filter(|entry| entry.r#type == "oracle_cards" || entry.r#type == "unique_artwork")
+            .filter(|entry| ["oracle_cards", "unique_artwork", "default_cards"].contains(&entry.r#type.as_str()))
             .map(|entry| {
                 let row = local.get(&entry.r#type);
                 BulkFreshness {

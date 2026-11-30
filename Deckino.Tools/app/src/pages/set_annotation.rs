@@ -620,7 +620,7 @@ impl SetAnnotationPage {
 async fn scan(services: &Arc<Services>, benchmark: bool, include_done: bool) -> Result<Scan> {
     let lookup = &services.card_catalogue_lookup;
     if !lookup.has_all_printings()? {
-        bail!("Every paper printing isn't on this PC yet: use Sync printings on Set Identifier first.");
+        bail!("Every paper printing isn't on this PC yet: run Scryfall Sync first.");
     }
     let store: Arc<CameraAnnotationStore> = services.photo_store(benchmark).clone();
     let photos = tokio::task::spawn_blocking(move || -> Result<Vec<(CameraPhoto, CardIdentity, Option<Vec<NormalizedPoint>>)>> {

@@ -26,6 +26,7 @@ use gpui_kit::component::{Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::pages::card_identification::recognition_badge;
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
@@ -884,6 +885,18 @@ impl Render for SetAnnotationPage {
                 }),
                 current.as_ref().map(|item| item.photo.image_path.clone()),
             ))
+            // How the card was found: OCR and the artwork model name the card, never its printing.
+            .when_some(current.as_ref(), |el, item| {
+                let identity = &item.identity;
+                let title = identity
+                    .title_text
+                    .as_deref()
+                    .filter(|_| identity.recognition_method.as_deref().is_some_and(|method| method.starts_with("ocr")))
+                    .map(|text| format!("title \"{text}\""));
+                let corrected = (identity.status == CardIdentityStatus::CORRECTED).then(|| "card corrected by hand".to_string());
+                let notes = [title, corrected].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                el.child(recognition_badge(Some(identity))).when(!notes.is_empty(), |el| el.child(ui::dim(notes)))
+            })
             .child(ui::muted(self.status.clone()).flex_1().min_w_0().truncate())
             .when_some(current.as_ref(), |el, item| el.child(ui::dim(format!("Card {:.0} px wide", item.card_width))))
             .child(ui::dim(match &model {

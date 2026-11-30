@@ -154,6 +154,8 @@ pub struct SyncPage {
 struct Counts {
     catalogue: (i64, i64, i64),
     cache: CardImageCacheStatus,
+    /// Printing images that failed: Retry failed asks for them too.
+    printing_failed: i64,
     /// The newest sync_state.synced_at and its age in seconds, when asked for.
     synced: Option<(Option<String>, Option<f64>)>,
 }
@@ -370,12 +372,13 @@ impl SyncPage {
                 let result = sync.bulk_data_sync.sync_all(&report, &token).await?;
                 // Every paper printing (default_cards), after the oracles it names.
                 let printings = sync.bulk_data_sync.sync_printings(&report, &token).await?;
-                anyhow::Ok((result, printings))
+                let symbols = sync.bulk_data_sync.sync_set_icons(&report, &token).await?;
+                anyhow::Ok((result, printings, symbols))
             },
             |page, status, _| page.show_bulk_status(status),
         )
         .await?;
-        let (result, printings) = result;
+        let (result, printings, (symbols_downloaded, symbols_failed)) = result;
         let after = count_catalogue(services).await?;
 
         let text = this.update(cx, |page, cx| {
@@ -440,6 +443,16 @@ impl SyncPage {
                 true,
                 cx,
             );
+            if symbols_downloaded > 0 {
+                page.append_log(format!("Downloaded {} set symbols.", n0(symbols_downloaded)), true, cx);
+            }
+            if symbols_failed > 0 {
+                page.append_log(
+                    format!("{} set symbols could not download: the next sync tries again.", n0(symbols_failed)),
+                    false,
+                    cx,
+                );
+            }
             cx.notify();
             if everything_current { "Catalogue up to date.".to_string() } else { format!("Catalogue: {changes}.") }
         })?;
@@ -732,6 +745,7 @@ impl SyncPage {
         let counts = rt::spawn(async move {
             let catalogue = count_catalogue(&services).await?;
             let cache = services.card_images.inspect(&CancellationToken::new()).await?;
+            let printing_failed = services.printing_images.inspect(&CancellationToken::new()).await?.failed;
             let connection = services.database.open()?;
             let synced = if want_synced {
                 Some(connection.query_row(
@@ -742,11 +756,11 @@ impl SyncPage {
             } else {
                 None
             };
-            anyhow::Ok(Counts { catalogue, cache, synced })
+            anyhow::Ok(Counts { catalogue, cache, printing_failed, synced })
         })
         .await?;
         this.update(cx, |page, cx| {
-            let Counts { catalogue, cache, synced } = counts;
+            let Counts { catalogue, cache, printing_failed, synced } = counts;
             page.printings = n0(catalogue.0);
             page.oracle_cards = n0(catalogue.1);
             page.sets = n0(catalogue.2);
@@ -757,9 +771,9 @@ impl SyncPage {
             } else {
                 format!("of {} faces · {:.1}%", n0(cache.total), cache.percent())
             };
-            page.images_failed = n0(cache.failed);
+            page.images_failed = n0(cache.failed + printing_failed);
             page.disk_used = format_bytes(cache.downloaded_bytes);
-            page.has_failures = cache.failed > 0;
+            page.has_failures = cache.failed + printing_failed > 0;
             if let Some((synced, age)) = synced
                 && !page.checked_freshness
                 && page.freshness_text == "Not checked"

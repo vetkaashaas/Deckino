@@ -97,6 +97,9 @@ struct ImageRow {
     illustration_id: Option<String>,
 }
 
+/// Scryfall's official set symbols, `<data root>/set-icons/<set code>.svg`.
+pub const SET_ICONS_FOLDER: &str = "set-icons";
+
 /// Per set: its name, release date and how many printings the file listed.
 type SetCounts = HashMap<String, (String, Option<String>, i64)>;
 
@@ -126,6 +129,7 @@ impl BulkDataSyncService {
         let mut no_art = 0;
         let mut oracle_imported = 0;
         let card_image_catalog_empty = self.is_card_image_catalog_empty()?;
+        let mut artwork_imported = false;
 
         // Import oracle rows first so printing rows can safely reference them.
         let oracle_cards = entries.iter().find(|e| e.r#type == "oracle_cards");
@@ -163,13 +167,15 @@ impl BulkDataSyncService {
                 run_blocking(|| self.import_unique_artwork(&file, progress, cancel))?;
             std::fs::remove_file(&file)?;
             self.mark_synced("unique_artwork", &unique_artwork.updated_at)?;
+            artwork_imported = true;
         } else if let Some(unique_artwork) = unique_artwork {
             skipped.push(unique_artwork.r#type.clone());
         }
 
-        // Every sync, not only after an import: it is a few dozen searches, and it fills in a catalogue imported
-        // before this check existed.
-        let paper_printings_added = self.add_paper_printings_of_online_art(progress, cancel).await?;
+        // Only after unique_artwork was imported: its online-only printings are what the searches look for, and
+        // they take minutes (Scryfall allows two searches a second).
+        let paper_printings_added =
+            if artwork_imported { self.add_paper_printings_of_online_art(progress, cancel).await? } else { 0 };
 
         Ok(BulkSyncResult {
             cards_imported,
@@ -410,6 +416,73 @@ impl BulkDataSyncService {
             Ok(())
         })?;
         Ok(added)
+    }
+
+    /// Scryfall's official symbol of every set, for Set Annotation to show under each printing. Only the missing
+    /// ones download: a re-run asks Scryfall for its set list and nothing more. Returns (downloaded, failed); a
+    /// symbol that fails is tried again on the next sync.
+    pub async fn sync_set_icons(
+        &self,
+        progress: &(dyn Fn(BulkSyncStatus) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<(usize, usize)> {
+        use futures::StreamExt;
+        #[derive(Deserialize)]
+        struct SetList {
+            data: Vec<SetDto>,
+        }
+        #[derive(Deserialize)]
+        struct SetDto {
+            code: String,
+            icon_svg_uri: Option<String>,
+        }
+        let folder = self.options.data_root.join(SET_ICONS_FOLDER);
+        std::fs::create_dir_all(&folder)?;
+        progress(BulkSyncStatus::new("checking set symbols", 0, None, BulkSyncPhase::Checking));
+        let url = Url::parse("https://api.scryfall.com/sets")?;
+        let response = ensure_success_status_code(self.client.get(&url, cancel).await?)?;
+        let sets: SetList = serde_json::from_slice(&read_body(response, cancel).await?)?;
+        // Many sets share a symbol (promos, tokens): each SVG downloads once and is written for every set using it.
+        let mut missing: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        for set in sets.data {
+            let path = folder.join(format!("{}.svg", Self::sanitize_file_name(&set.code.to_lowercase())));
+            if let Some(uri) = set.icon_svg_uri
+                && !path.exists()
+            {
+                missing.entry(uri).or_default().push(path);
+            }
+        }
+        let total = missing.len();
+        let (mut done, mut downloaded, mut failed) = (0, 0, 0);
+        let mut downloads = futures::stream::iter(missing)
+            .map(|(uri, paths)| async move {
+                let bytes = async {
+                    let response = ensure_success_status_code(self.client.get(&Url::parse(&uri)?, cancel).await?)?;
+                    read_body(response, cancel).await
+                }
+                .await;
+                (paths, bytes)
+            })
+            .buffer_unordered(16);
+        while let Some((paths, bytes)) = downloads.next().await {
+            check(cancel)?;
+            done += 1;
+            progress(BulkSyncStatus::new(
+                "downloading set symbols",
+                done as i64,
+                Some(total as i64),
+                BulkSyncPhase::Downloading,
+            ));
+            let Ok(bytes) = bytes else {
+                failed += paths.len();
+                continue;
+            };
+            for path in paths {
+                std::fs::write(&path, &bytes)?;
+                downloaded += 1;
+            }
+        }
+        Ok((downloaded, failed))
     }
 
     /// Scryfall allows its search two requests a second, a fifth of the rest of its API: each search waits its turn,

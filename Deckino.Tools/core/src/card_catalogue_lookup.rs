@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, named_params};
 use serde_json::Value;
 
-use crate::bulk_data_sync::run_blocking;
+use crate::bulk_data_sync::{SET_ICONS_FOLDER, run_blocking};
 use crate::card_images::CardImageService;
 use crate::db::Database;
 use crate::paths::TrainingPaths;
@@ -27,6 +27,8 @@ pub struct CataloguePrinting {
     pub set_name: Option<String>,
     pub collector_number: String,
     pub art_path: Option<PathBuf>,
+    /// Scryfall's symbol of the set, when Scryfall Sync downloaded it.
+    pub symbol_path: Option<PathBuf>,
 }
 
 /// A model's prototypes in order: the printing and face each one was built from.
@@ -220,9 +222,12 @@ impl CardCatalogueLookup {
     ) -> Result<Vec<CataloguePrinting>> {
         let printings = statement
             .query_map(params, |row| {
+                let set_code: String = row.get(1)?;
+                let symbol = self.paths.data_root.join(SET_ICONS_FOLDER).join(format!("{}.svg", set_code.to_lowercase()));
                 Ok(CataloguePrinting {
                     printing_id: row.get(0)?,
-                    set_code: row.get(1)?,
+                    symbol_path: symbol.exists().then_some(symbol),
+                    set_code,
                     set_name: row.get(2)?,
                     collector_number: row.get(3)?,
                     art_path: row.get::<_, Option<String>>(4)?.map(|path| self.absolute(&path)),

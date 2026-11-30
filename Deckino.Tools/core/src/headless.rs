@@ -130,10 +130,13 @@ async fn run_command(services: &Services, arguments: &[String]) -> Result<i32> {
             };
             services.bulk_data_sync.sync_all(&report, &cancel).await?;
             let printings = services.bulk_data_sync.sync_printings(&report, &cancel).await?;
+            let (symbols, failed) = services.bulk_data_sync.sync_set_icons(&report, &cancel).await?;
             format!(
-                "{} artworks on more than one paper printing, {} printing images listed",
+                "{} artworks on more than one paper printing, {} printing images listed, {} set symbols downloaded ({} failed)",
                 n0(printings.shared_artworks),
-                n0(printings.printing_images)
+                n0(printings.printing_images),
+                n0(symbols),
+                n0(failed)
             )
         } else {
             services.set_workflow.sync_printings(&on_line, &cancel).await?

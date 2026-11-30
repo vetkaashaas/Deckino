@@ -582,6 +582,21 @@ impl SetAnnotationPage {
                 ui::image_well(printing.art_path.clone().map(ImageSource::from), &printing.set_code.to_uppercase())
                     .h(px(224.)),
             )
+            // Scryfall's set symbol, big: printings of one artwork often differ only there.
+            .child(
+                h_flex()
+                    .h(px(72.))
+                    .justify_center()
+                    .items_center()
+                    .rounded(px(10.))
+                    .bg(theme::color_alpha(0x00000059))
+                    .map(|el| match &printing.symbol_path {
+                        Some(path) => el.child(
+                            svg().external_path(path.to_string_lossy().into_owned()).size(px(56.)).text_color(theme::text()),
+                        ),
+                        None => el.child(ui::dim("No symbol: run Scryfall Sync")),
+                    }),
+            )
             .child(
                 div()
                     .text_size(px(12.))
@@ -794,6 +809,7 @@ impl Render for SetAnnotationPage {
             })
             .unwrap_or_default();
         let actions = h_flex()
+            .flex_none()
             .gap(px(8.))
             .child(
                 ui::primary_button("set-save", "Save printing", Some(IconName::Check))
@@ -816,11 +832,12 @@ impl Render for SetAnnotationPage {
             .id("set-candidates")
             .flex_1()
             .min_w_0()
+            .h_full()
             .min_h_0()
             .gap(px(12.))
             .overflow_y_scroll()
             .child(actions)
-            .child(h_flex().flex_wrap().items_start().gap(px(8.)).children(tiles));
+            .child(h_flex().flex_none().flex_wrap().items_start().gap(px(8.)).children(tiles));
 
         ui::page("set-annotation", false)
             .track_focus(&self.focus)

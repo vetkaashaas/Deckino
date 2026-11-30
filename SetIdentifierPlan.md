@@ -41,6 +41,12 @@ The set model:
 - Limit to measure: in the 480x640 frame the set symbol is ~10-15 px. Frame/border/language differences show; two
   reprints that differ only by symbol may need a sharper crop (full-res still or a higher-res cut). Decide from the
   benchmark. Truly identical printings report "unsure".
+- Measured 2026-11-30 (10 random queue photos): most cards are 150-210 px wide in the photo, symbol ~9-12 px. AI
+  upscalers (Real-ESRGAN, BSRGAN, SwinIR) only sharpen readable symbols and invent shapes on unreadable ones; OCR of
+  the collector line read the set only on cards 335+ px wide, and pre-M15 frames print no set code. Neither is built.
+- Sharper input (with phase 5): when a card locks, also take a full-resolution still, cut the card out with the
+  corners (mapped from the preview, then refined) at a fixed 630x880, and upload it beside the 480x640 frame (one per
+  card, ~250 KB). The 480x640 frame stays: the finder, corner and artwork models train on what they see live.
 
 ## Data
 
@@ -59,7 +65,10 @@ The set model:
 2. **Storage:** in the existing `._identity.json` (already synced via S3 / Dataset Sync). Add a marker that the set
    was checked, e.g. `PrintingReviewedUtc`. Training trusts only checked or single-printing labels, never the
    preselected default. Saving on Identify Card must not clear a checked set unless the card itself changes.
-3. **Ordering:** filter/sort buttons like the other annotator pages (newest first, weakest first, etc.).
+3. **Ordering:** filter/sort buttons like the other annotator pages (newest first, weakest first, etc.). Largest card
+   first by default: a symbol is only readable on the bigger cards. "Can't tell" (`PrintingUnreadableUtc`) takes a
+   photo whose symbol blur or glare hides out of the queue; it is never a set label. On the phone, glare is beaten by
+   scoring a few frames per locked card.
 4. **Benchmark:** benchmark photos get set labels too (Benchmark switch), never trained on, only scored. Real
    training photos split for validation per photo, like the extractor.
 5. **Before a model exists:** the page still works, listing candidates with the API's default printing preselected

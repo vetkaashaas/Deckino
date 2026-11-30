@@ -69,18 +69,23 @@ impl CardGeometryService {
         points: &[NormalizedPoint],
         max_width: u32,
     ) -> Result<RgbaImage> {
-        let (width, height) = (image.width() as f64, image.height() as f64);
-        let length = |a: &NormalizedPoint, b: &NormalizedPoint| ((a.x - b.x) * width).hypot((a.y - b.y) * height);
-        let card_width = if points.len() == 4 {
-            let across = length(&points[0], &points[1]).max(length(&points[3], &points[2]));
-            let down = length(&points[0], &points[3]).max(length(&points[1], &points[2]));
-            across.max(down * Self::PREVIEW_WIDTH as f64 / Self::PREVIEW_HEIGHT as f64)
-        } else {
-            0.0
-        };
+        let card_width = Self::card_width(image.width(), image.height(), points);
         let crop_width = (card_width.round() as u32).clamp(Self::PREVIEW_WIDTH, max_width.max(Self::PREVIEW_WIDTH));
         let crop_height = crop_width * Self::PREVIEW_HEIGHT / Self::PREVIEW_WIDTH;
         Self::create_perspective_crop(image, points, crop_width, crop_height)
+    }
+
+    /// The card's width in a `width` x `height` photo, in pixels (its height counts too, at the card's aspect ratio):
+    /// how much detail the photo holds of it. 0 without four corners.
+    pub fn card_width(width: u32, height: u32, points: &[NormalizedPoint]) -> f64 {
+        let (width, height) = (width as f64, height as f64);
+        let length = |a: &NormalizedPoint, b: &NormalizedPoint| ((a.x - b.x) * width).hypot((a.y - b.y) * height);
+        if points.len() != 4 {
+            return 0.0;
+        }
+        let across = length(&points[0], &points[1]).max(length(&points[3], &points[2]));
+        let down = length(&points[0], &points[3]).max(length(&points[1], &points[2]));
+        across.max(down * Self::PREVIEW_WIDTH as f64 / Self::PREVIEW_HEIGHT as f64)
     }
 
     fn create_perspective_crop(

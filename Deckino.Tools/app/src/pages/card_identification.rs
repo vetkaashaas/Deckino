@@ -756,13 +756,17 @@ impl CardIdentificationPage {
         let write = rt::spawn(async move {
             let _operation = coordinator.acquire("save card identity")?;
             tokio::task::spawn_blocking(move || -> Result<()> {
-                // A set picked on Set Annotation stays picked while the card and printing do.
-                let printing_reviewed_utc = store
+                // A set picked (or "Can't tell") on Set Annotation stays while the card and printing do.
+                let saved = store
                     .try_load_identity(&photo.image_path)
                     .filter(|saved| same_id(&saved.oracle_id, &identity.oracle_id)
-                        && same_id(&saved.printing_id, &identity.printing_id))
-                    .and_then(|saved| saved.printing_reviewed_utc);
-                store.save_identity(&photo.image_path, &CardIdentity { printing_reviewed_utc, ..identity })?;
+                        && same_id(&saved.printing_id, &identity.printing_id));
+                let printing_reviewed_utc = saved.as_ref().and_then(|saved| saved.printing_reviewed_utc);
+                let printing_unreadable_utc = saved.and_then(|saved| saved.printing_unreadable_utc);
+                store.save_identity(
+                    &photo.image_path,
+                    &CardIdentity { printing_reviewed_utc, printing_unreadable_utc, ..identity },
+                )?;
                 if status == CardIdentityStatus::NOT_A_CARD {
                     save_no_card_annotation(&store, &photo)?;
                 }

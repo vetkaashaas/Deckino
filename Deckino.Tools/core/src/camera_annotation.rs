@@ -132,6 +132,9 @@ pub struct CardIdentity {
     /// When someone picked PrintingId on the Set Annotation page (or it was the artwork's only printing). Only then
     /// is PrintingId a set label: Identify Card fills it with a default printing.
     pub printing_reviewed_utc: Option<DateTime<Utc>>,
+    /// When someone pressed "Can't tell" on Set Annotation: blur or glare hides the printing, so the photo leaves the
+    /// queue and is no set label. Picking a printing there later clears it.
+    pub printing_unreadable_utc: Option<DateTime<Utc>>,
 }
 
 fn source_toolbox() -> String {
@@ -164,6 +167,7 @@ impl CardIdentity {
             printing_id: None,
             reviewed_utc: None,
             printing_reviewed_utc: None,
+            printing_unreadable_utc: None,
         }
     }
 
@@ -177,6 +181,7 @@ impl CardIdentity {
             printing_id: None,
             reviewed_utc: None,
             printing_reviewed_utc: None,
+            printing_unreadable_utc: None,
             ..self
         }
     }

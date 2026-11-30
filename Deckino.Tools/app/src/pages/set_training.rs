@@ -254,6 +254,14 @@ fn training_status(event: &Value) -> Option<String> {
         "set_epoch_completed" => {
             format!("Epoch {} / {} · loss {:.3}", int("epoch"), int("epochs"), event["loss"].as_f64().unwrap_or(0.))
         }
+        "set_training_progress" => format!(
+            "Epoch {} / {} · batch {} / {} · loss {:.3}",
+            int("epoch"),
+            int("epochs"),
+            n0(int("batch")),
+            n0(int("batches")),
+            event["loss"].as_f64().unwrap_or(0.)
+        ),
         "set_references_embedded" => format!("Embedded {} printing faces", n0(int("faces"))),
         _ => return None,
     })

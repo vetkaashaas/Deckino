@@ -397,6 +397,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
 
     for epoch in range(start_epoch + 1, epochs + 1):
         started, total, batches = time.monotonic(), 0.0, 0
+        reported = started
         model.train()
         head.train()
         for first, second, labels in loader:
@@ -424,6 +425,11 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             scaler.update()
             total += float(loss.detach())
             batches += 1
+            # An epoch is thousands of batches (the first also caches every reference image): say it's moving.
+            if time.monotonic() - reported >= 10:
+                reported = time.monotonic()
+                emit("set_training_progress", epoch=epoch, epochs=epochs, batch=batches, batches=len(loader),
+                     loss=total / batches)
         scheduler.step()
         epoch_loss = total / max(1, batches)
         if not math.isfinite(epoch_loss):

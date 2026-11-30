@@ -59,6 +59,36 @@ impl CardGeometryService {
     /// The card rectified to PREVIEW_WIDTH x PREVIEW_HEIGHT, bilinear-sampled. Fails with the validation message
     /// when the corners are not a valid outline.
     pub fn create_perspective_preview(image: &RgbaImage, points: &[NormalizedPoint]) -> Result<RgbaImage> {
+        Self::create_perspective_crop(image, points, Self::PREVIEW_WIDTH, Self::PREVIEW_HEIGHT)
+    }
+
+    /// The card rectified at about the photo's own resolution (at least the preview's, at most `max_width` wide):
+    /// for looking closely, where the preview's size would blur.
+    pub fn create_full_perspective_crop(
+        image: &RgbaImage,
+        points: &[NormalizedPoint],
+        max_width: u32,
+    ) -> Result<RgbaImage> {
+        let (width, height) = (image.width() as f64, image.height() as f64);
+        let length = |a: &NormalizedPoint, b: &NormalizedPoint| ((a.x - b.x) * width).hypot((a.y - b.y) * height);
+        let card_width = if points.len() == 4 {
+            let across = length(&points[0], &points[1]).max(length(&points[3], &points[2]));
+            let down = length(&points[0], &points[3]).max(length(&points[1], &points[2]));
+            across.max(down * Self::PREVIEW_WIDTH as f64 / Self::PREVIEW_HEIGHT as f64)
+        } else {
+            0.0
+        };
+        let crop_width = (card_width.round() as u32).clamp(Self::PREVIEW_WIDTH, max_width.max(Self::PREVIEW_WIDTH));
+        let crop_height = crop_width * Self::PREVIEW_HEIGHT / Self::PREVIEW_WIDTH;
+        Self::create_perspective_crop(image, points, crop_width, crop_height)
+    }
+
+    fn create_perspective_crop(
+        image: &RgbaImage,
+        points: &[NormalizedPoint],
+        crop_width: u32,
+        crop_height: u32,
+    ) -> Result<RgbaImage> {
         let validation = Self::validate(points);
         if !validation.is_valid {
             bail!(validation.message);
@@ -69,7 +99,7 @@ impl CardGeometryService {
             .iter()
             .map(|point| NormalizedPoint::new(point.x * (width - 1) as f64, point.y * (height - 1) as f64))
             .collect();
-        let (right, bottom) = ((Self::PREVIEW_WIDTH - 1) as f64, (Self::PREVIEW_HEIGHT - 1) as f64);
+        let (right, bottom) = ((crop_width - 1) as f64, (crop_height - 1) as f64);
         let destination_corners = [
             NormalizedPoint::new(0.0, 0.0),
             NormalizedPoint::new(right, 0.0),
@@ -77,7 +107,7 @@ impl CardGeometryService {
             NormalizedPoint::new(0.0, bottom),
         ];
         let h = Self::solve_homography(&destination_corners, &pixel_corners)?;
-        Ok(RgbaImage::from_fn(Self::PREVIEW_WIDTH, Self::PREVIEW_HEIGHT, |x, y| {
+        Ok(RgbaImage::from_fn(crop_width, crop_height, |x, y| {
             let (x, y) = (x as f64, y as f64);
             let denominator = h[6] * x + h[7] * y + 1.0;
             let source_x = (h[0] * x + h[1] * y + h[2]) / denominator;

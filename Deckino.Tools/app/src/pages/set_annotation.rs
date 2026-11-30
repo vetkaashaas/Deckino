@@ -4,6 +4,7 @@
 //! only is set straight away. The set model's confidences show when this PC has one; without one the printing
 //! Identify Card saved is preselected.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -28,6 +29,9 @@ use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
 const DISPLAY_NAME: &str = "Set Annotation";
+const CROP_WIDTH: f32 = 340.;
+const CROP_HEIGHT: f32 = 476.;
+const MAX_ZOOM: f32 = 24.;
 
 pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
     let page = cx.new(|cx| SetAnnotationPage::new(services.clone(), cx));
@@ -108,6 +112,11 @@ struct SetAnnotationPage {
     queue: Vec<Rc<QueueItem>>,
     current: Option<Rc<QueueItem>>,
     crop: Option<Arc<RenderImage>>,
+    /// The mouse wheel zooms the photo around the pointer: how far, and the zoomed image's top-left offset (px).
+    zoom: f32,
+    zoom_offset: Point<f32>,
+    /// Where the photo well was last drawn: the pointer's place in it.
+    crop_bounds: Rc<Cell<Bounds<Pixels>>>,
     selected: Option<String>,
     /// The model's confidence per printing for the photo on screen.
     confidences: HashMap<String, f64>,
@@ -140,6 +149,9 @@ impl SetAnnotationPage {
             queue: Vec::new(),
             current: None,
             crop: None,
+            zoom: 1.,
+            zoom_offset: point(0., 0.),
+            crop_bounds: Rc::new(Cell::new(Bounds::default())),
             selected: None,
             confidences: HashMap::new(),
             top_confidence: HashMap::new(),
@@ -383,6 +395,7 @@ impl SetAnnotationPage {
         self.generation += 1;
         let generation = self.generation;
         images::release(self.crop.take(), cx);
+        (self.zoom, self.zoom_offset) = (1., point(0., 0.));
         self.confidences.clear();
         self.picked_by_hand = false;
         self.current = item.clone();
@@ -404,7 +417,8 @@ impl SetAnnotationPage {
         let crop = rt::spawn(async move {
             tokio::task::spawn_blocking(move || {
                 let photo = image::ImageReader::open(&path)?.with_guessed_format()?.decode()?.to_rgba8();
-                CardGeometryService::create_perspective_preview(&photo, &corners)
+                // Full resolution: zoomed in, the set symbol stays sharp.
+                CardGeometryService::create_full_perspective_crop(&photo, &corners, 2400)
             })
             .await?
         });
@@ -452,6 +466,29 @@ impl SetAnnotationPage {
                     .map(|candidate| candidate.printing_id.clone());
             }
         }
+    }
+
+    /// Zooms the photo in or out around the pointer, keeping the point under it in place.
+    fn zoom_at(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.crop.is_none() {
+            return;
+        }
+        let lines = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y) / 40.,
+        };
+        let zoom = (self.zoom * 1.3f32.powf(lines)).clamp(1., MAX_ZOOM);
+        let origin = self.crop_bounds.get().origin;
+        let pointer = point(f32::from(event.position.x - origin.x), f32::from(event.position.y - origin.y));
+        let scale = zoom / self.zoom;
+        let place = |offset: f32, at: f32, size: f32| ((offset + at) * scale - at).clamp(0., size * (zoom - 1.));
+        self.zoom_offset = point(
+            place(self.zoom_offset.x, pointer.x, CROP_WIDTH),
+            place(self.zoom_offset.y, pointer.y, CROP_HEIGHT),
+        );
+        self.zoom = zoom;
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn pick(&mut self, printing_id: String, cx: &mut Context<Self>) {
@@ -798,10 +835,26 @@ impl Render for SetAnnotationPage {
                 None => "No set model yet: the saved printing is preselected".into(),
             }));
 
-        let crop = ui::image_well(self.crop.clone().map(ImageSource::from), "The photo's card shows here")
-            .w(px(340.))
-            .h(px(476.))
-            .flex_none();
+        let bounds = self.crop_bounds.clone();
+        let (zoom, offset) = (self.zoom, self.zoom_offset);
+        let crop = ui::image_well(None, if self.crop.is_some() { "" } else { "The photo's card shows here" })
+            .id("set-photo")
+            .w(px(CROP_WIDTH))
+            .h(px(CROP_HEIGHT))
+            .flex_none()
+            .child(canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {}).absolute().size_full())
+            .when_some(self.crop.clone(), |el, image| {
+                el.child(
+                    img(image)
+                        .absolute()
+                        .left(px(-offset.x))
+                        .top(px(-offset.y))
+                        .w(px(CROP_WIDTH * zoom))
+                        .h(px(CROP_HEIGHT * zoom))
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .on_scroll(cx.listener(|page, event: &ScrollEvent, _, cx| page.zoom_at(event, cx)));
         let tiles: Vec<AnyElement> = current
             .as_ref()
             .map(|item| {
@@ -827,7 +880,7 @@ impl Render for SetAnnotationPage {
                     .disabled(current.is_none())
                     .on_click(cx.listener(|page, _, _, cx| page.move_by(1, cx))),
             )
-            .child(ui::dim("1–9 picks a printing, Enter saves, ← → move"));
+            .child(ui::dim("1–9 picks a printing, Enter saves, ← → move, the mouse wheel zooms the photo"));
         let candidates = v_flex()
             .id("set-candidates")
             .flex_1()

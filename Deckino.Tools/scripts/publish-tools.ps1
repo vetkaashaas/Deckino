@@ -5,22 +5,26 @@
 .DESCRIPTION
   Installed copies (from Setup.exe) offer the new release on their sidebar's update button at their next start, or
   within a minute if open (app/src/updates.rs). The pack id, main exe name and prefix are the C# Toolbox's, so its
-  installs update into this one. The C runtime is linked statically (.cargo/config.toml) because updates never install
-  prerequisites. The upload uses the bucket connection saved on this PC's Dataset Sync page. The release, Setup.exe
-  included, is also left in publish\releases.
+  installs update into this one. Updates never install prerequisites, so the VC++ runtime ships beside the exe. The
+  upload uses the bucket connection saved on this PC's Dataset Sync page. The release, Setup.exe included, is also
+  left in publish\releases.
 
 .PARAMETER SkipUpload
-  Pack the release without uploading it.
+  Pack the release without uploading it, into publish\releases-local: a release the bucket never got must not be the
+  base of the next uploaded delta (installs would patch the wrong version and loop on the update, as 2026.1201.736 did).
+
+.PARAMETER NoDelta
+  Pack no delta, so every install downloads the full package (after a bad delta went out).
 #>
 [CmdletBinding()]
-param([switch]$SkipUpload)
+param([switch]$SkipUpload, [switch]$NoDelta)
 
 $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $codeRoot = Split-Path -Parent $projectRoot
 $trainingRoot = Join-Path $projectRoot "training"
 $publishRoot = Join-Path $projectRoot "publish\Deckino.Toolbox-win-x64"
-$releasesRoot = Join-Path $projectRoot "publish\releases"
+$releasesRoot = Join-Path $projectRoot $(if ($SkipUpload) { "publish\releases-local" } else { "publish\releases" })
 
 # SemVer without leading zeros, rising with time: 2026.1019.930 is 19 October 2026 at 09:30 (UTC).
 $now = (Get-Date).ToUniversalTime()
@@ -81,7 +85,8 @@ try {
         --packDir $publishRoot `
         --mainExe Deckino.Toolbox.exe `
         --icon (Join-Path $projectRoot "app\assets\deckino.ico") `
-        --outputDir $releasesRoot
+        --outputDir $releasesRoot `
+        --delta $(if ($NoDelta) { "None" } else { "BestSpeed" })
     if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
 
     if (-not $SkipUpload) {

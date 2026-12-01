@@ -94,6 +94,15 @@ enum QueueOrder {
     Weakest,
 }
 
+/// Which identified photos the queue holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    ToDo,
+    All,
+    /// Only the photos already saved (a printing or "Can't tell"): to check them again.
+    Saved,
+}
+
 /// Who suggests the printing for the photo on screen.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SuggestBy {
@@ -199,7 +208,7 @@ struct SetAnnotationPage {
     generation: u64,
     skipped: HashSet<PathBuf>,
     benchmark: bool,
-    include_done: bool,
+    shown: Shown,
     order: QueueOrder,
     status: String,
     is_busy: bool,
@@ -235,7 +244,7 @@ impl SetAnnotationPage {
             generation: 0,
             skipped: HashSet::new(),
             benchmark: false,
-            include_done: false,
+            shown: Shown::ToDo,
             order: QueueOrder::Largest,
             status: "Refresh the queue to begin.".into(),
             is_busy: false,
@@ -259,8 +268,8 @@ impl SetAnnotationPage {
         self.status = "Loading the identified photos…".into();
         cx.notify();
         let services = self.services.clone();
-        let (benchmark, include_done) = (self.benchmark, self.include_done);
-        let scan = rt::spawn(async move { scan(&services, benchmark, include_done).await });
+        let (benchmark, shown) = (self.benchmark, self.shown);
+        let scan = rt::spawn(async move { scan(&services, benchmark, shown).await });
         cx.spawn(async move |this, cx| {
             let result = scan.await;
             let _ = this.update(cx, |page, cx| {
@@ -272,7 +281,10 @@ impl SetAnnotationPage {
                         page.sort();
                         let first = page.queue.iter().find(|item| !page.skipped.contains(&item.photo.image_path));
                         page.show(first.or(page.queue.first()).cloned(), cx);
-                        let mut notes = vec![format!("{} photos to pick a printing for", n0(page.queue.len()))];
+                        let mut notes = vec![match page.shown {
+                            Shown::Saved => format!("{} saved photos to check again", n0(page.queue.len())),
+                            _ => format!("{} photos to pick a printing for", n0(page.queue.len())),
+                        }];
                         if scan.auto_set > 0 {
                             notes.push(format!("{} set straight away (one printing of their art)", n0(scan.auto_set)));
                         }
@@ -430,11 +442,11 @@ impl SetAnnotationPage {
         .detach();
     }
 
-    fn set_library(&mut self, benchmark: bool, include_done: bool, cx: &mut Context<Self>) {
-        if self.is_busy || (benchmark, include_done) == (self.benchmark, self.include_done) {
+    fn set_library(&mut self, benchmark: bool, shown: Shown, cx: &mut Context<Self>) {
+        if self.is_busy || (benchmark, shown) == (self.benchmark, self.shown) {
             return;
         }
-        (self.benchmark, self.include_done) = (benchmark, include_done);
+        (self.benchmark, self.shown) = (benchmark, shown);
         self.scoring_cancel.cancel();
         self.queue.clear();
         self.skipped.clear();
@@ -869,7 +881,7 @@ impl SetAnnotationPage {
 
 /// The identified photos with drawn corners, each with the printings that share its artwork. Photos whose artwork has
 /// one printing get it saved straight away (under the workspace lease, like every label save).
-async fn scan(services: &Arc<Services>, benchmark: bool, include_done: bool) -> Result<Scan> {
+async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result<Scan> {
     let lookup = &services.card_catalogue_lookup;
     if !lookup.has_all_printings()? {
         bail!("Every paper printing isn't on this PC yet: run Scryfall Sync first.");
@@ -885,7 +897,12 @@ async fn scan(services: &Arc<Services>, benchmark: bool, include_done: bool) -> 
                     || identity.status == CardIdentityStatus::CORRECTED)
                     && identity.oracle_id.is_some();
                 let done = identity.printing_reviewed_utc.is_some() || identity.printing_unreadable_utc.is_some();
-                if !labelled || (done && !include_done) {
+                let wanted = match shown {
+                    Shown::ToDo => !done,
+                    Shown::All => true,
+                    Shown::Saved => done,
+                };
+                if !labelled || !wanted {
                     return None;
                 }
                 let annotation = photo.is_annotated.then(|| store.try_load(&photo.annotation_path)).flatten();
@@ -962,17 +979,17 @@ fn candidate_ids(item: &QueueItem) -> Vec<String> {
 
 impl Render for SetAnnotationPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (benchmark, include_done) = (self.benchmark, self.include_done);
-        let segmented = |choices: Vec<(&'static str, bool, bool, bool)>, cx: &mut Context<Self>| {
+        let (benchmark, shown) = (self.benchmark, self.shown);
+        let segmented = |choices: Vec<(&'static str, bool, bool, Shown)>, cx: &mut Context<Self>| {
             ui::segmented(
                 choices
                     .into_iter()
-                    .map(|(label, active, benchmark, include_done)| {
+                    .map(|(label, active, benchmark, shown)| {
                         (
                             label,
                             active,
                             cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                page.set_library(benchmark, include_done, cx)
+                                page.set_library(benchmark, shown, cx)
                             }),
                         )
                     })
@@ -982,11 +999,11 @@ impl Render for SetAnnotationPage {
             .into_any_element()
         };
         let library = segmented(
-            vec![("Training", !benchmark, false, include_done), ("Benchmark", benchmark, true, include_done)],
+            vec![("Training", !benchmark, false, shown), ("Benchmark", benchmark, true, shown)],
             cx,
         );
         let done = segmented(
-            vec![("To do", !include_done, benchmark, false), ("All", include_done, benchmark, true)],
+            vec![("To do", shown == Shown::ToDo, benchmark, Shown::ToDo), ("All", shown == Shown::All, benchmark, Shown::All)],
             cx,
         );
         let order = ui::segmented(
@@ -1009,11 +1026,16 @@ impl Render for SetAnnotationPage {
             .disabled(self.is_busy)
             .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
             .into_any_element();
+        // Back out with To do or All.
+        let recheck = ui::secondary_button("set-recheck", "Re-check saved", Some(IconName::ListChecks))
+            .disabled(self.is_busy || shown == Shown::Saved)
+            .on_click(cx.listener(move |page, _, _, cx| page.set_library(benchmark, Shown::Saved, cx)))
+            .into_any_element();
         let header = ui::page_header(
             DISPLAY_NAME,
             "Pick the exact printing of each identified photo, among the printings that share its artwork.",
             None,
-            vec![library, done, order, refresh],
+            vec![library, done, order, refresh, recheck],
         );
 
         let current = self.current.clone();

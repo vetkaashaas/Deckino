@@ -100,7 +100,7 @@ enum SuggestBy {
     /// The printing the photo came in with (the phone's, or Identify Card's).
     Capture,
     Model,
-    /// The collector line's number and set code, read by Windows OCR.
+    /// The collector line's number and set code, read by OCR.
     Ocr,
 }
 
@@ -117,7 +117,7 @@ impl SuggestBy {
 /// What OCR read on a photo's collector line, and how it matches the candidates.
 struct OcrRead {
     text: String,
-    /// Each candidate's match, 0-1: number 2, set code 1, of 3.
+    /// Each candidate's match, 0-1 (collector_line_score / 3).
     scores: HashMap<String, f64>,
     /// The single best match, if one is.
     pick: Option<String>,
@@ -125,7 +125,7 @@ struct OcrRead {
 
 impl OcrRead {
     fn new(item: &QueueItem, text: String) -> Self {
-        let scores: Vec<(String, u32)> = item
+        let scores: Vec<(String, f64)> = item
             .candidates
             .iter()
             .map(|candidate| {
@@ -133,13 +133,14 @@ impl OcrRead {
                 (candidate.printing_id.clone(), score)
             })
             .collect();
-        let best = scores.iter().map(|(_, score)| *score).max().unwrap_or(0);
+        let best = scores.iter().map(|(_, score)| *score).fold(0., f64::max);
         let mut winners = scores.iter().filter(|(_, score)| *score == best);
         let pick = match (winners.next(), winners.next()) {
-            (Some((id, _)), None) if best > 0 => Some(id.clone()),
+            // A set code alone, or one digit off, is too weak to pick on.
+            (Some((id, _)), None) if best >= 1. => Some(id.clone()),
             _ => None,
         };
-        let scores = scores.into_iter().map(|(id, score)| (id, score as f64 / 3.)).collect();
+        let scores = scores.into_iter().map(|(id, score)| (id, score / 3.)).collect();
         Self { text, scores, pick }
     }
 

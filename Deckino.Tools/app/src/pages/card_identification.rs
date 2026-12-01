@@ -1866,7 +1866,7 @@ fn local_short_date_time(utc: &str) -> Option<String> {
     }
     const DATE_SHORTDATE: u32 = 1;
     const TIME_NOSECONDS: u32 = 2;
-    let parts: Vec<u16> = utc.split(' ').map(|part| part.parse().ok()).collect::<Option<_>>()?;
+    let parts: Vec<u16> = utc.split(' ').map(|part| part.parse::<u16>().ok()).collect::<Option<_>>()?;
     let [year, month, day, hour, minute, second] = parts[..] else {
         return None;
     };

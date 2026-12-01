@@ -37,6 +37,13 @@ if (Test-Path -LiteralPath $publishRoot) { Remove-Item -LiteralPath $publishRoot
 New-Item -ItemType Directory -Force $publishRoot | Out-Null
 # Named as the C# Toolbox's exe: its installs launch the app by that name.
 Copy-Item (Join-Path $projectRoot "target\release\deckino-tools.exe") (Join-Path $publishRoot "Deckino.Toolbox.exe")
+# The exe loads these at start. ONNX Runtime (Set Annotation's OCR) links DirectML and the dynamic VC++ runtime, and
+# Velopack updates never install prerequisites, so the runtime ships beside the exe (app-local).
+Copy-Item (Join-Path $projectRoot "target\release\DirectML.dll") $publishRoot
+$crt = Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT" -Directory |
+    Sort-Object { [version]$_.Parent.Parent.Name } | Select-Object -Last 1
+if (-not $crt) { throw "No VC++ redist folder found under Visual Studio." }
+foreach ($dll in "msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll") { Copy-Item (Join-Path $crt.FullName $dll) $publishRoot }
 
 # The training package beside the exe (TrainingPaths::bundled_project_root): sources, requirements, tools.
 $training = Join-Path $publishRoot "training"
@@ -53,6 +60,8 @@ Get-ChildItem (Join-Path $trainingRoot "src") -Recurse -Filter *.py |
 
 $requiredFiles = @(
     "Deckino.Toolbox.exe",
+    "DirectML.dll",
+    "vcruntime140_1.dll",
     "training\src\deckino_training\cli.py",
     "training\src\deckino_training\extraction_suggestion.py",
     "training\requirements-cuda.txt",

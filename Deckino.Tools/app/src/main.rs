@@ -38,6 +38,9 @@ impl AssetSource for AppAssets {
 
 /// Velopack first (it may install an update and exit), then either a headless command or the window.
 fn main() {
+    // Set Annotation's OCR models download here (oar-ocr reads only this variable). Set first, while this is the
+    // only thread.
+    unsafe { std::env::set_var("OAR_HOME", deckino_core::paths::resolve_data_root().join("ocr-models")) };
     velopack::VelopackApp::build().run();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The services start inside tokio: the dataset sync keeps a handle to it for its background work.

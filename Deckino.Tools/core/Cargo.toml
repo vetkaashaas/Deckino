@@ -14,6 +14,7 @@ futures = "0.3"
 hex = "0.4"
 image = "0.25"
 md-5 = "0.10"
+oar-ocr = { version = "0.11", features = ["auto-download"] }
 regex = "1"
 velopack = { version = "1.2", features = ["public-utils"] } # public-utils: a custom UpdateSource names bundle::Manifest
 windows-registry = "0.6"
@@ -28,4 +29,4 @@ tokio-util = "0.7"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 zip = "9"
-windows = { version = "0.62", features = ["Globalization", "Graphics_Imaging", "Media_Ocr", "Security_Cryptography", "Storage_Streams", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_Power"] }
+windows = { version = "0.62", features = ["Graphics_Imaging", "Storage_Streams", "Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_Power"] }

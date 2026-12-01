@@ -1866,7 +1866,7 @@ fn prepare(
             None => None,
         };
         tokio::task::spawn_blocking(move || -> Result<Prepared> {
-            let bitmap = image::ImageReader::open(&photo.image_path)?.with_guessed_format()?.decode()?.into_rgba8();
+            let bitmap = deckino_core::camera_annotation_store::decode_photo(&photo.image_path)?.into_rgba8();
             let saved = if reviewing { store.try_load(&photo.annotation_path) } else { None };
             let shown = images::from_rgba(bitmap.clone());
             Ok(Prepared { photo, bitmap: Arc::new(bitmap), shown, saved, card_name })

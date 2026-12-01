@@ -88,7 +88,8 @@ impl CardGeometryService {
         across.max(down * Self::PREVIEW_WIDTH as f64 / Self::PREVIEW_HEIGHT as f64)
     }
 
-    fn create_perspective_crop(
+    /// The card rectified to `crop_width` x `crop_height`, bilinear-sampled.
+    pub fn create_perspective_crop(
         image: &RgbaImage,
         points: &[NormalizedPoint],
         crop_width: u32,

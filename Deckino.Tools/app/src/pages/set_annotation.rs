@@ -2,7 +2,9 @@
 //! that share the card's artwork. Saves PrintingId and PrintingReviewedUtc in <photo>._identity.json, which syncs to
 //! the bucket like every label; only those photos teach the set identifier. A card whose artwork is on one printing
 //! only is set straight away. The set model's confidences show when this PC has one; without one the printing
-//! Identify Card saved is preselected. "Can't tell" (PrintingUnreadableUtc) takes a photo whose symbol blur or glare
+//! Identify Card saved is preselected. The Suggest menu picks who ranks them: the capture's own printing, the set model,
+//! or OCR of the collector line (deckino_core::collector_ocr); OCR without a match falls back to the model, and an
+//! unsure model to OCR. "Can't tell" (PrintingUnreadableUtc) takes a photo whose symbol blur or glare
 //! hides out of the queue without making it a label. Largest card first by default: the more pixels the card has in
 //! the photo, the more readable its set symbol.
 
@@ -18,10 +20,12 @@ use deckino_core::camera_annotation::{CameraPhoto, CardIdentity, CardIdentitySta
 use deckino_core::camera_annotation_store::{CameraAnnotationStore, order_by_queue_by};
 use deckino_core::card_catalogue_lookup::CataloguePrinting;
 use deckino_core::card_geometry::CardGeometryService;
+use deckino_core::collector_ocr;
 use deckino_core::n0;
 use deckino_core::services::Services;
 use deckino_core::set_suggestions::SetSuggestion;
 use tokio_util::sync::CancellationToken;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -35,6 +39,8 @@ const DISPLAY_NAME: &str = "Set Annotation";
 const CROP_WIDTH: f32 = 340.;
 const CROP_HEIGHT: f32 = 476.;
 const MAX_ZOOM: f32 = 24.;
+/// The set model's confidence it counts as sure (its evaluation's "confident" share); below it OCR may pick instead.
+const CONFIDENT: f64 = 0.9;
 
 pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
     let page = cx.new(|cx| SetAnnotationPage::new(services.clone(), cx));
@@ -88,6 +94,60 @@ enum QueueOrder {
     Weakest,
 }
 
+/// Who suggests the printing for the photo on screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SuggestBy {
+    /// The printing the photo came in with (the phone's, or Identify Card's).
+    Capture,
+    Model,
+    /// The collector line's number and set code, read by Windows OCR.
+    Ocr,
+}
+
+impl SuggestBy {
+    fn label(self) -> &'static str {
+        match self {
+            SuggestBy::Capture => "Use capture default",
+            SuggestBy::Model => "Suggest via model",
+            SuggestBy::Ocr => "Suggest via OCR",
+        }
+    }
+}
+
+/// What OCR read on a photo's collector line, and how it matches the candidates.
+struct OcrRead {
+    text: String,
+    /// Each candidate's match, 0-1: number 2, set code 1, of 3.
+    scores: HashMap<String, f64>,
+    /// The single best match, if one is.
+    pick: Option<String>,
+}
+
+impl OcrRead {
+    fn new(item: &QueueItem, text: String) -> Self {
+        let scores: Vec<(String, u32)> = item
+            .candidates
+            .iter()
+            .map(|candidate| {
+                let score = collector_ocr::collector_line_score(&text, &candidate.set_code, &candidate.collector_number);
+                (candidate.printing_id.clone(), score)
+            })
+            .collect();
+        let best = scores.iter().map(|(_, score)| *score).max().unwrap_or(0);
+        let mut winners = scores.iter().filter(|(_, score)| *score == best);
+        let pick = match (winners.next(), winners.next()) {
+            (Some((id, _)), None) if best > 0 => Some(id.clone()),
+            _ => None,
+        };
+        let scores = scores.into_iter().map(|(id, score)| (id, score as f64 / 3.)).collect();
+        Self { text, scores, pick }
+    }
+
+    fn quoted(&self) -> String {
+        format!("\"{}\"", self.text.chars().take(40).collect::<String>())
+    }
+}
+
 struct QueueItem {
     photo: CameraPhoto,
     identity: CardIdentity,
@@ -127,8 +187,11 @@ struct SetAnnotationPage {
     /// A right-button drag moves the zoomed photo: where the pointer was at the last move.
     pan_from: Option<Point<Pixels>>,
     selected: Option<String>,
-    /// The model's confidence per printing for the photo on screen.
+    /// The model's confidence (or the OCR's match, 0-1) per printing for the photo on screen.
     confidences: HashMap<String, f64>,
+    suggest_by: SuggestBy,
+    /// Who suggested the printing on screen, and what OCR read: the info bar's last line.
+    suggestion_note: String,
     /// The model's confidence in its best guess per photo: the Weakest order.
     top_confidence: HashMap<PathBuf, f64>,
     picked_by_hand: bool,
@@ -164,6 +227,8 @@ impl SetAnnotationPage {
             pan_from: None,
             selected: None,
             confidences: HashMap::new(),
+            suggest_by: SuggestBy::Model,
+            suggestion_note: String::new(),
             top_confidence: HashMap::new(),
             picked_by_hand: false,
             generation: 0,
@@ -418,7 +483,13 @@ impl SetAnnotationPage {
             cx.notify();
             return;
         };
-        // Without a model (or until it answers): the printing saved on Identify Card.
+        self.suggestion_note = match (self.suggest_by, self.model()) {
+            (SuggestBy::Capture, _) => "The capture's printing is preselected".into(),
+            (SuggestBy::Ocr, _) => "Reading the collector line…".into(),
+            (SuggestBy::Model, Some(model)) => format!("Set model {model}"),
+            (SuggestBy::Model, None) => "No set model yet: OCR only".into(),
+        };
+        // Until a suggester answers: the printing saved on Identify Card.
         self.selected = item
             .identity
             .printing_id
@@ -428,57 +499,133 @@ impl SetAnnotationPage {
         cx.notify();
 
         let (path, corners) = (item.photo.image_path.clone(), item.corners.clone());
+        // Both suggesters read the collector line: each one rescues the other.
+        let suggesting = self.suggest_by != SuggestBy::Capture;
         let crop = rt::spawn(async move {
             tokio::task::spawn_blocking(move || {
-                let photo = image::ImageReader::open(&path)?.with_guessed_format()?.decode()?.to_rgba8();
+                let photo = deckino_core::camera_annotation_store::decode_photo(&path)?.to_rgba8();
+                let read = suggesting.then(|| collector_ocr::read_collector_line(&photo, &corners));
                 // Full resolution: zoomed in, the set symbol stays sharp.
-                CardGeometryService::create_full_perspective_crop(&photo, &corners, 2400)
+                anyhow::Ok((CardGeometryService::create_full_perspective_crop(&photo, &corners, 2400)?, read))
             })
             .await?
         });
-        let suggestion = self.model().filter(|_| self.visible).map(|_| {
+        let suggestion = self.model().filter(|_| self.visible && suggesting).map(|_| {
             let services = self.services.clone();
             let (path, corners, ids) = (item.photo.image_path.clone(), item.corners.clone(), candidate_ids(&item));
             rt::spawn(async move { services.set_suggestions.suggest(&path, &corners, &ids).await })
         });
         cx.spawn(async move |this, cx| {
-            let crop = crop.await.ok().map(images::from_rgba);
-            let shown = this.update(cx, |page, cx| {
+            let (crop, read) = match crop.await {
+                Ok((crop, read)) => (Some(images::from_rgba(crop)), read),
+                Err(error) => (None, Some(Err(error))),
+            };
+            let ocr = match read {
+                Some(Ok(text)) => Some(OcrRead::new(&item, text)),
+                Some(Err(error)) => {
+                    let _ = this.update(cx, |page, _| page.status = format!("OCR could not read this photo: {error:#}"));
+                    None
+                }
+                None => None,
+            };
+            let ask_model = this.update(cx, |page, cx| {
                 if page.generation != generation {
                     return false;
                 }
                 page.crop = crop;
                 cx.notify();
-                true
+                match (page.suggest_by, &ocr) {
+                    (SuggestBy::Capture, _) => false,
+                    (SuggestBy::Ocr, Some(read)) if read.pick.is_some() => {
+                        page.apply(&item, read.scores.clone(), read.pick.clone(), format!("OCR read {}", read.quoted()));
+                        false
+                    }
+                    _ => true,
+                }
             });
-            let (Ok(true), Some(suggestion)) = (shown, suggestion) else { return };
-            let result = suggestion.await;
+            if !matches!(ask_model, Ok(true)) {
+                return;
+            }
+            let model = match suggestion {
+                Some(suggestion) => Some(suggestion.await),
+                None => None,
+            };
             let _ = this.update(cx, |page, cx| {
-                if page.generation != generation {
-                    return;
+                if page.generation == generation {
+                    page.fall_back(&item, ocr, model);
+                    cx.notify();
                 }
-                match result {
-                    Ok(suggestion) => page.apply_suggestion(&item, suggestion),
-                    Err(error) => page.status = format!("The set model could not rank this photo: {error:#}"),
-                }
-                cx.notify();
             });
         })
         .detach();
     }
 
-    fn apply_suggestion(&mut self, item: &QueueItem, suggestion: SetSuggestion) {
-        self.confidences =
-            suggestion.candidates.iter().map(|candidate| (candidate.printing_id.clone(), candidate.confidence)).collect();
-        if let Some(best) = suggestion.candidates.first() {
-            self.top_confidence.insert(item.photo.image_path.clone(), best.confidence);
-            if !self.picked_by_hand && item.identity.printing_reviewed_utc.is_none() {
-                self.selected = item
-                    .candidates
-                    .iter()
-                    .find(|candidate| candidate.printing_id.eq_ignore_ascii_case(&best.printing_id))
-                    .map(|candidate| candidate.printing_id.clone());
+    /// After OCR found no single printing (Suggest via OCR), or with the model's answer (Suggest via model): the
+    /// model's guess unless it is unsure and OCR names one printing.
+    fn fall_back(&mut self, item: &QueueItem, ocr: Option<OcrRead>, model: Option<Result<SetSuggestion>>) {
+        let top = match &model {
+            Some(Ok(suggestion)) => suggestion.candidates.first().map(|best| best.confidence),
+            _ => None,
+        };
+        if let Some(top) = top {
+            self.top_confidence.insert(item.photo.image_path.clone(), top);
+        }
+        let read = ocr.as_ref().map_or_else(|| "OCR read nothing".to_string(), |read| format!("OCR read {}", read.quoted()));
+        let ocr_pick = ocr.filter(|read| read.pick.is_some());
+        match (self.suggest_by, model, ocr_pick) {
+            (SuggestBy::Ocr, Some(Ok(suggestion)), _) => {
+                let note = format!("{read}, no match: the set model's guess");
+                self.apply_suggestion(item, suggestion, note)
             }
+            (SuggestBy::Model, Some(Ok(suggestion)), _) if top.is_some_and(|top| top >= CONFIDENT) => {
+                let note = format!("Set model {}", suggestion.model_version);
+                self.apply_suggestion(item, suggestion, note)
+            }
+            (SuggestBy::Model, _, Some(read)) => {
+                let unsure = top.map_or_else(|| "No set model answer".to_string(), |top| format!("Set model unsure ({:.0}%)", top * 100.));
+                let note = format!("{unsure}: OCR read {}", read.quoted());
+                self.apply(item, read.scores, read.pick, note)
+            }
+            (SuggestBy::Model, Some(Ok(suggestion)), None) => {
+                let note = format!("Set model unsure; {read}, no match");
+                self.apply_suggestion(item, suggestion, note)
+            }
+            (_, Some(Err(error)), _) => {
+                self.status = format!("The set model could not rank this photo: {error:#}");
+                self.suggestion_note = format!("{read}, no match");
+            }
+            (_, _, _) => self.suggestion_note = format!("{read}, no match"),
+        }
+    }
+
+    fn apply_suggestion(&mut self, item: &QueueItem, suggestion: SetSuggestion, note: String) {
+        let confidences =
+            suggestion.candidates.iter().map(|candidate| (candidate.printing_id.clone(), candidate.confidence)).collect();
+        let best = suggestion.candidates.first().map(|best| best.printing_id.clone());
+        self.apply(item, confidences, best, note);
+    }
+
+    /// Shows a suggester's confidences and preselects its pick, unless someone picked by hand or the printing was
+    /// already reviewed.
+    fn apply(&mut self, item: &QueueItem, confidences: HashMap<String, f64>, pick: Option<String>, note: String) {
+        self.confidences = confidences;
+        if let Some(pick) = pick
+            && !self.picked_by_hand
+            && item.identity.printing_reviewed_utc.is_none()
+        {
+            self.selected = item
+                .candidates
+                .iter()
+                .find(|candidate| candidate.printing_id.eq_ignore_ascii_case(&pick))
+                .map(|candidate| candidate.printing_id.clone());
+        }
+        self.suggestion_note = note;
+    }
+
+    fn set_suggest_by(&mut self, suggest_by: SuggestBy, cx: &mut Context<Self>) {
+        if self.suggest_by != suggest_by {
+            self.suggest_by = suggest_by;
+            self.show(self.current.clone(), cx);
         }
     }
 
@@ -869,7 +1016,6 @@ impl Render for SetAnnotationPage {
         );
 
         let current = self.current.clone();
-        let model = self.model();
         let info = h_flex()
             .flex_none()
             .gap(px(18.))
@@ -899,10 +1045,7 @@ impl Render for SetAnnotationPage {
             })
             .child(ui::muted(self.status.clone()).flex_1().min_w_0().truncate())
             .when_some(current.as_ref(), |el, item| el.child(ui::dim(format!("Card {:.0} px wide", item.card_width))))
-            .child(ui::dim(match &model {
-                Some(model) => format!("Set model {model}"),
-                None => "No set model yet: the saved printing is preselected".into(),
-            }));
+            .child(ui::dim(self.suggestion_note.clone()));
 
         let bounds = self.crop_bounds.clone();
         let (zoom, offset) = (self.zoom, self.zoom_offset);
@@ -963,6 +1106,22 @@ impl Render for SetAnnotationPage {
                     .disabled(current.is_none())
                     .on_click(cx.listener(|page, _, _, cx| page.move_by(1, cx))),
             )
+            .child({
+                let page = cx.entity().downgrade();
+                let current_choice = self.suggest_by;
+                ui::secondary_button("set-suggest-by", current_choice.label(), Some(IconName::Sparkles))
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        [SuggestBy::Capture, SuggestBy::Model, SuggestBy::Ocr].into_iter().fold(menu, |menu, choice| {
+                            let page = page.clone();
+                            menu.item(PopupMenuItem::new(choice.label()).checked(choice == current_choice).on_click(
+                                move |_, _, cx| {
+                                    let _ = page.update(cx, |page, cx| page.set_suggest_by(choice, cx));
+                                },
+                            ))
+                        })
+                    })
+            })
             .child(ui::dim("1–9 picks a printing, Enter saves, X can't tell, ← → move, the mouse wheel zooms the photo and a right-drag moves it"));
         // The buttons stay put; only the printings scroll.
         let candidates = v_flex()

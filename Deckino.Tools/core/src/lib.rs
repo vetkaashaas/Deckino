@@ -22,6 +22,7 @@ pub mod camera_dataset_sync_service;
 pub mod camera_image_import;
 pub mod card_catalogue_lookup;
 pub mod card_geometry;
+pub mod collector_ocr;
 pub mod card_identity_suggestions;
 pub mod card_images;
 pub mod extraction_corner_suggestions;

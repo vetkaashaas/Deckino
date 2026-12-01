@@ -1787,7 +1787,7 @@ fn save_no_card_annotation(store: &CameraAnnotationStore, photo: &CameraPhoto) -
 async fn crop_card(path: PathBuf, points: Vec<NormalizedPoint>) -> Option<image::RgbaImage> {
     rt::spawn(async move {
         tokio::task::spawn_blocking(move || {
-            let photo = image::ImageReader::open(&path)?.with_guessed_format()?.decode()?.to_rgba8();
+            let photo = deckino_core::camera_annotation_store::decode_photo(&path)?.to_rgba8();
             CardGeometryService::create_perspective_preview(&photo, &points)
         })
         .await?

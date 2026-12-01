@@ -2,7 +2,7 @@
 //! thumbnail cache.
 
 use std::collections::HashMap;
-use std::io::{self, BufReader, Cursor};
+use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -105,8 +105,7 @@ impl CameraAnnotationStore {
 
         // Rust opens files sharing delete, so the photo itself can be deleted or moved while its thumbnail is being
         // made (not its folder: Windows won't move a folder with a file open in it).
-        let file = std::fs::File::open(image_path)?;
-        let source = ImageReader::new(BufReader::new(file)).with_guessed_format()?.decode()?;
+        let source = decode_photo(image_path)?;
         let scale = (max_size as f64 / source.width().max(source.height()) as f64).min(1.0);
         let width = ((source.width() as f64 * scale).round_ties_even() as u32).max(1);
         let height = ((source.height() as f64 * scale).round_ties_even() as u32).max(1);
@@ -565,6 +564,60 @@ pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut text = path.as_os_str().to_owned();
     text.push(suffix);
     PathBuf::from(text)
+}
+
+/// A photo, decoded as stored (EXIF orientation ignored). A baseline JPEG that keeps each colour in its own scan
+/// (non-interleaved: 8 old imports) goes to Windows' decoder: zune-jpeg 0.5.15 makes it green stripes.
+pub fn decode_photo(image_path: &Path) -> Result<image::DynamicImage> {
+    let bytes = std::fs::read(image_path)?;
+    if is_non_interleaved_jpeg(&bytes) {
+        return decode_with_windows(&bytes);
+    }
+    Ok(ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.decode()?)
+}
+
+/// Whether the first scan of a baseline JPEG carries fewer colours than the frame.
+fn is_non_interleaved_jpeg(bytes: &[u8]) -> bool {
+    let (mut at, mut components) = (2, 0);
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    while let (Some(0xFF), Some(&marker), Some(length)) = (bytes.get(at), bytes.get(at + 1), bytes.get(at + 2..at + 4)) {
+        match marker {
+            0xC0 | 0xC1 => components = bytes.get(at + 9).copied().unwrap_or(0),
+            0xDA => return bytes.get(at + 4).is_some_and(|&scan| scan < components),
+            _ => {}
+        }
+        at += 2 + u16::from_be_bytes([length[0], length[1]]) as usize;
+    }
+    false
+}
+
+fn decode_with_windows(bytes: &[u8]) -> Result<image::DynamicImage> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode,
+    };
+    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(bytes)?;
+    writer.StoreAsync()?.join()?;
+    writer.DetachStream()?;
+    stream.Seek(0)?;
+    let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
+    let pixels = decoder
+        .GetPixelDataTransformedAsync(
+            BitmapPixelFormat::Rgba8,
+            BitmapAlphaMode::Straight,
+            &BitmapTransform::new()?,
+            ExifOrientationMode::IgnoreExifOrientation,
+            ColorManagementMode::DoNotColorManage,
+        )?
+        .join()?
+        .DetachPixelData()?;
+    let image = image::RgbaImage::from_raw(decoder.PixelWidth()?, decoder.PixelHeight()?, pixels.to_vec())
+        .context("Windows decoded the photo to the wrong size.")?;
+    Ok(image::DynamicImage::ImageRgba8(image))
 }
 
 /// Path.GetFullPath.

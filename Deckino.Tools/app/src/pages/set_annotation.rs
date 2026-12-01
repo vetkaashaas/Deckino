@@ -830,6 +830,8 @@ impl SetAnnotationPage {
             .map(|(_, confidence)| *confidence);
         let saved = self.current.as_ref().and_then(|item| item.identity.printing_id.as_deref());
         let saved = saved.is_some_and(|id| id.eq_ignore_ascii_case(&printing.printing_id));
+        // The pick saved earlier (Re-check saved, All): to compare with what the model suggests now.
+        let reviewed = saved && self.current.as_ref().is_some_and(|item| item.identity.printing_reviewed_utc.is_some());
         let id = printing.printing_id.clone();
         v_flex()
             .id(("set-candidate", index))
@@ -849,7 +851,10 @@ impl SetAnnotationPage {
             .on_click(cx.listener(move |page, _, _, cx| page.pick(id.clone(), cx)))
             .child(
                 ui::image_well(printing.art_path.clone().map(ImageSource::from), &printing.set_code.to_uppercase())
-                    .h(px(224.)),
+                    .h(px(224.))
+                    .when(reviewed, |el| {
+                        el.child(div().absolute().top(px(8.)).left(px(8.)).child(ui::status_pill(ui::Tone::Success, "Saved")))
+                    }),
             )
             // Scryfall's set symbol, big: printings of one artwork often differ only there.
             .child(

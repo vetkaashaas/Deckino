@@ -215,6 +215,11 @@ impl CameraDatasetSyncCatalog {
         Ok(keys)
     }
 
+    /// object key → sha256 both sides last agreed on, so a sync can skip rewriting rows that haven't changed.
+    pub fn synchronized_hashes(&self) -> Result<HashMap<String, String>> {
+        self.read_all("SELECT object_key, sha256 FROM objects;", |row| row.get(1))
+    }
+
     pub fn set_synchronized(&self, key: &str, sha256: &str) -> Result<()> {
         set_object_core(&self.gate(), key, sha256)
     }

@@ -478,6 +478,9 @@ impl CameraDatasetSyncService {
             .into_iter()
             .map(|path| Ok((self.object_key(&self.relative_path(&path)?), path)))
             .collect::<Result<Vec<_>>>()?;
+        // Each set_synchronized is its own commit (an fsync), so rewriting every unchanged file's row was most of
+        // this phase's time.
+        let synchronized = self.catalog.synchronized_hashes()?;
         let total = remote_files.len();
         for (index, remote_info) in remote_files.values().enumerate() {
             check(cancel)?;
@@ -491,7 +494,9 @@ impl CameraDatasetSyncService {
                 {
                     let existing = self.local_sha256(&local_path, &mut local_hashes, cancel)?;
                     if existing.eq_ignore_ascii_case(advertised) {
-                        self.catalog.set_synchronized(&remote_info.key, &existing)?;
+                        if synchronized.get(&remote_info.key) != Some(&existing) {
+                            self.catalog.set_synchronized(&remote_info.key, &existing)?;
+                        }
                         return Ok(Reconciled::Unchanged);
                     }
                 }

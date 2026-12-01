@@ -135,6 +135,9 @@ pub struct CardIdentity {
     /// When someone pressed "Can't tell" on Set Annotation: blur or glare hides the printing, so the photo leaves the
     /// queue and is no set label. Picking a printing there later clears it.
     pub printing_unreadable_utc: Option<DateTime<Utc>>,
+    /// When someone pressed "Proxy" on Set Annotation: not a real printing, so like "Can't tell" the photo leaves the
+    /// queue and is no set label. Picking a printing there later clears it.
+    pub printing_proxy_utc: Option<DateTime<Utc>>,
 }
 
 fn source_toolbox() -> String {
@@ -168,6 +171,7 @@ impl CardIdentity {
             reviewed_utc: None,
             printing_reviewed_utc: None,
             printing_unreadable_utc: None,
+            printing_proxy_utc: None,
         }
     }
 
@@ -182,6 +186,7 @@ impl CardIdentity {
             reviewed_utc: None,
             printing_reviewed_utc: None,
             printing_unreadable_utc: None,
+            printing_proxy_utc: None,
             ..self
         }
     }

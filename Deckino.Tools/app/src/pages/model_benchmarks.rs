@@ -1,6 +1,7 @@
 //! Model Benchmarks: every card extractor and artwork recognizer on this PC, scored on the benchmark's photos
 //! (camera/benchmark, which no trainer ever reads) through the phone's own pipeline. Compares two models of each kind
-//! (by default the latest two) photo by photo, and charts every version so a regression stands out.
+//! (by default the latest two) photo by photo, and charts every version so a regression stands out. Set models are
+//! scored on their own, on the benchmark photos whose printing was checked on Set Annotation.
 
 use deckino_core::n0;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -9,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use deckino_core::camera_annotation_store::DEFAULT_THUMBNAIL_SIZE;
-use deckino_core::model_benchmark::{self, BenchmarkRow, BenchmarkScore};
+use deckino_core::model_benchmark::{self, BenchmarkRow, BenchmarkScore, ScoredRow, SetBenchmarkScore};
 use deckino_core::services::Services;
 use futures::StreamExt;
 use gpui_kit::component::chart::LineChart;
@@ -24,8 +25,8 @@ use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
 const DISPLAY_NAME: &str = "Model Benchmarks";
-const DESCRIPTION: &str = "Score every card extractor and artwork recognizer on the benchmark's photos, which no \
-                           model ever trains on, the way the phone runs them.";
+const DESCRIPTION: &str = "Score every card extractor, artwork recognizer and set model on the benchmark's photos, \
+                           which no model ever trains on, the way the phone runs them.";
 /// A corner shift of a quarter percent of the card's size (about a pixel in the phone's frame) or less is a tie.
 const NEGLIGIBLE_CORNER_ERROR: f64 = 0.0025;
 /// A recognizer margin change this small is a tie: it changes no decision the app makes.
@@ -34,15 +35,32 @@ const NEGLIGIBLE_MARGIN: f64 = 0.02;
 const CHANGES_SHOWN: usize = 12;
 
 type Scores = HashMap<(String, String), Arc<BenchmarkScore>>;
+type SetScores = HashMap<String, Arc<SetBenchmarkScore>>;
 
 /// The benchmark's labels as they are now, and the scores already made under them. Blocking.
-fn load_scores(services: &Services, cancel: &CancellationToken) -> anyhow::Result<(String, Scores)> {
+fn load_scores(services: &Services, cancel: &CancellationToken) -> anyhow::Result<(String, Scores, SetScores)> {
     let fingerprint = model_benchmark::fingerprint(&services.paths, cancel)?;
     let scores = model_benchmark::cached_scores(&services.paths, &fingerprint)
         .into_iter()
         .map(|(pair, score)| (pair, Arc::new(score)))
         .collect();
-    Ok((fingerprint, scores))
+    let set_scores = model_benchmark::cached_set_scores(&services.paths, &fingerprint)
+        .into_iter()
+        .map(|(version, score)| (version, Arc::new(score)))
+        .collect();
+    Ok((fingerprint, scores, set_scores))
+}
+
+/// One scoring run: an extractor with a recognizer, or a set model on its own.
+#[derive(Clone, PartialEq)]
+enum Job {
+    Pair(String, String),
+    Set(String),
+}
+
+enum Scored {
+    Pair(BenchmarkScore),
+    Set(SetBenchmarkScore),
 }
 
 pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
@@ -62,10 +80,16 @@ pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> Pag
 const A: usize = 0;
 const B: usize = 1;
 
+/// The model kinds, as the versions columns.
+const EXTRACTOR: usize = 0;
+const ARTWORK: usize = 1;
+const SET: usize = 2;
+
 struct ModelBenchmarksPage {
     services: Arc<Services>,
     extractors: Vec<String>,
     artworks: Vec<String>,
+    sets: Vec<String>,
     /// Runs on this PC without phone files yet, so they can't be scored: [extractor, artwork].
     without_phone_files: [Vec<String>; 2],
     /// The run whose phone files are being made.
@@ -73,8 +97,10 @@ struct ModelBenchmarksPage {
     /// The picked versions, as indices into `extractors` / `artworks`: [A, B].
     extractor: [Option<usize>; 2],
     artwork: [Option<usize>; 2],
+    set: [Option<usize>; 2],
     /// Arc: every render compares A and B, and must not copy their rows to do it.
     scores: Scores,
+    set_scores: SetScores,
     status: String,
     /// (done, total) photos of the pair being scored.
     progress: Option<(usize, usize)>,
@@ -92,11 +118,14 @@ impl ModelBenchmarksPage {
             services,
             extractors: Vec::new(),
             artworks: Vec::new(),
+            sets: Vec::new(),
             without_phone_files: [Vec::new(), Vec::new()],
             making_phone_files: None,
             extractor: [None; 2],
             artwork: [None; 2],
+            set: [None; 2],
             scores: HashMap::new(),
+            set_scores: HashMap::new(),
             status: "Score the models to compare them.".into(),
             progress: None,
             busy: false,
@@ -119,12 +148,16 @@ impl ModelBenchmarksPage {
             let loaded = rt::spawn(async move {
                 // The models are listed even when the benchmark can't be read (a photo deleted mid-walk).
                 tokio::task::spawn_blocking(move || {
-                    let scores = load_scores(&services, &CancellationToken::new()).map(|(_, scores)| scores);
+                    let scores = load_scores(&services, &CancellationToken::new())
+                        .map(|(_, scores, set_scores)| (scores, set_scores));
                     let without = ["extractor", "artwork"]
                         .map(|kind| model_benchmark::versions_without_phone_files(&services.paths, kind));
                     (
-                        model_benchmark::model_versions(&services.paths, "extractor"),
-                        model_benchmark::model_versions(&services.paths, "artwork"),
+                        [
+                            model_benchmark::model_versions(&services.paths, "extractor"),
+                            model_benchmark::model_versions(&services.paths, "artwork"),
+                            model_benchmark::set_versions(&services.paths),
+                        ],
                         scores,
                         without,
                     )
@@ -135,18 +168,21 @@ impl ModelBenchmarksPage {
             .await;
             let _ = this.update(cx, |page, cx| {
                 page.busy = false;
-                let (extractors, artworks, scores, without) = match loaded {
+                let ([extractors, artworks, sets], scores, without) = match loaded {
                     Ok(loaded) => loaded,
-                    Err(error) => (Vec::new(), Vec::new(), Err(error), [Vec::new(), Vec::new()]),
+                    Err(error) => (Default::default(), Err(error), [Vec::new(), Vec::new()]),
                 };
                 page.without_phone_files = without;
                 page.extractor = keep_picks(&page.extractors, page.extractor, &extractors);
                 page.artwork = keep_picks(&page.artworks, page.artwork, &artworks);
+                page.set = keep_picks(&page.sets, page.set, &sets);
                 page.extractors = extractors;
                 page.artworks = artworks;
+                page.sets = sets;
                 match scores {
-                    Ok(scores) => {
+                    Ok((scores, set_scores)) => {
                         page.scores = scores;
+                        page.set_scores = set_scores;
                         // Photos may have been replaced by a sync: load them again, and retry any that failed.
                         images::release(page.thumbnails.drain().filter_map(|(_, image)| image).collect::<Vec<_>>(), cx);
                         page.loading.clear();
@@ -156,6 +192,7 @@ impl ModelBenchmarksPage {
                     Err(error) => {
                         events::report_error(cx, &page.services.log, "modelBenchmarks.reload", &error);
                         page.scores.clear();
+                        page.set_scores.clear();
                         page.status = format!("Could not read the benchmark: {error:#}");
                     }
                 }
@@ -173,16 +210,33 @@ impl ModelBenchmarksPage {
         self.scores.get(&self.pair(side)?)
     }
 
-    /// A and B, then every extractor with B's recognizer and every recognizer with B's extractor (the charts).
-    fn pairs_to_score(&self) -> Vec<(String, String)> {
+    fn set_score_of(&self, side: usize) -> Option<&Arc<SetBenchmarkScore>> {
+        self.set_scores.get(self.sets.get(self.set[side]?)?)
+    }
+
+    /// A and B, then every extractor with B's recognizer and every recognizer with B's extractor (the charts); then
+    /// the set models A and B and every other set model.
+    fn jobs_to_score(&self) -> Vec<Job> {
         let mut pairs: Vec<(String, String)> = [A, B].iter().filter_map(|&side| self.pair(side)).collect();
         if let Some((extractor, artwork)) = self.pair(B) {
             pairs.extend(self.extractors.iter().rev().map(|version| (version.clone(), artwork.clone())));
             pairs.extend(self.artworks.iter().rev().map(|version| (extractor.clone(), version.clone())));
         }
-        let mut seen = HashSet::new();
-        pairs.retain(|pair| !self.scores.contains_key(pair) && seen.insert(pair.clone()));
-        pairs
+        pairs.retain(|pair| !self.scores.contains_key(pair));
+        let sets = [A, B]
+            .iter()
+            .filter_map(|&side| self.sets.get(self.set[side]?))
+            .chain(self.sets.iter().rev())
+            .filter(|version| !self.set_scores.contains_key(*version));
+        let mut jobs: Vec<Job> = pairs.into_iter().map(|(e, a)| Job::Pair(e, a)).collect();
+        jobs.extend(sets.map(|version| Job::Set(version.clone())));
+        let mut unique = Vec::new();
+        for job in jobs {
+            if !unique.contains(&job) {
+                unique.push(job);
+            }
+        }
+        unique
     }
 
     fn score_models(&mut self, cx: &mut Context<Self>) {
@@ -201,11 +255,12 @@ impl ModelBenchmarksPage {
             let fingerprint =
                 rt::spawn(async move { tokio::task::spawn_blocking(move || load_scores(&reader, &token)).await? })
                     .await;
-            let pairs = this.update(cx, |page, cx| match fingerprint {
-                Ok((fingerprint, scores)) => {
+            let jobs = this.update(cx, |page, cx| match fingerprint {
+                Ok((fingerprint, scores, set_scores)) => {
                     page.scores = scores;
+                    page.set_scores = set_scores;
                     cx.notify();
-                    Some((fingerprint, page.pairs_to_score()))
+                    Some((fingerprint, page.jobs_to_score()))
                 }
                 Err(_) if cancel.is_cancelled() => {
                     page.status = "Scoring cancelled.".into();
@@ -219,18 +274,24 @@ impl ModelBenchmarksPage {
             let mut failures = Vec::new();
             let mut labels_changed = false;
             // False: the labels could not be read, and the status already says so.
-            let started = matches!(pairs, Ok(Some(_)));
-            if let Ok(Some((fingerprint, pairs))) = pairs {
-                for (index, (extractor, artwork)) in pairs.iter().enumerate() {
+            let started = matches!(jobs, Ok(Some(_)));
+            if let Ok(Some((fingerprint, jobs))) = jobs {
+                for (index, job) in jobs.iter().enumerate() {
                     if cancel.is_cancelled() {
                         break;
                     }
                     let label = format!(
-                        "Scoring {} of {}: extractor {} with recognizer {}…",
+                        "Scoring {} of {}: {}…",
                         index + 1,
-                        pairs.len(),
-                        short_label(extractor),
-                        short_label(artwork)
+                        jobs.len(),
+                        match job {
+                            Job::Pair(extractor, artwork) => format!(
+                                "extractor {} with recognizer {}",
+                                short_label(extractor),
+                                short_label(artwork)
+                            ),
+                            Job::Set(version) => format!("set model {}", short_label(version)),
+                        }
                     );
                     let _ = this.update(cx, |page, cx| {
                         page.status = label.clone();
@@ -239,22 +300,37 @@ impl ModelBenchmarksPage {
                     });
                     let (progress, mut reports) = rt::channel::<(usize, usize)>();
                     let (scorer, token, fingerprint) = (services.clone(), cancel.clone(), fingerprint.clone());
-                    let (extractor, artwork) = (extractor.clone(), artwork.clone());
+                    let job = job.clone();
                     let run = rt::spawn(async move {
                         let on_progress = move |done: usize, total: usize| {
                             let _ = progress.unbounded_send((done, total));
                         };
-                        model_benchmark::score(
-                            &scorer.python_runner,
-                            &scorer.paths,
-                            scorer.database.path(),
-                            &fingerprint,
-                            &extractor,
-                            &artwork,
-                            &on_progress,
-                            &token,
-                        )
-                        .await
+                        Ok(match job {
+                            Job::Pair(extractor, artwork) => Scored::Pair(
+                                model_benchmark::score(
+                                    &scorer.python_runner,
+                                    &scorer.paths,
+                                    scorer.database.path(),
+                                    &fingerprint,
+                                    &extractor,
+                                    &artwork,
+                                    &on_progress,
+                                    &token,
+                                )
+                                .await?,
+                            ),
+                            Job::Set(version) => Scored::Set(
+                                model_benchmark::score_set(
+                                    &scorer.python_runner,
+                                    &scorer.paths,
+                                    &fingerprint,
+                                    &version,
+                                    &on_progress,
+                                    &token,
+                                )
+                                .await?,
+                            ),
+                        })
                     });
                     while let Some(report) = reports.next().await {
                         let _ = this.update(cx, |page, cx| {
@@ -263,12 +339,17 @@ impl ModelBenchmarksPage {
                         });
                     }
                     match run.await {
-                        Ok(score) => {
+                        Ok(scored) => {
                             let _ = this.update(cx, |page, cx| {
-                                page.scores.insert(
-                                    (score.extractor_version.clone(), score.artwork_version.clone()),
-                                    Arc::new(score),
-                                );
+                                match scored {
+                                    Scored::Pair(score) => {
+                                        let pair = (score.extractor_version.clone(), score.artwork_version.clone());
+                                        page.scores.insert(pair, Arc::new(score));
+                                    }
+                                    Scored::Set(score) => {
+                                        page.set_scores.insert(score.set_version.clone(), Arc::new(score));
+                                    }
+                                }
                                 cx.notify();
                             });
                         }
@@ -278,7 +359,7 @@ impl ModelBenchmarksPage {
                             break;
                         }
                         Err(error) => {
-                            services.log.error("ui", "Scoring a model pair failed.", Some(&error));
+                            services.log.error("ui", "Scoring a model failed.", Some(&error));
                             failures.push(format!("{error:#}"));
                         }
                     }
@@ -291,12 +372,13 @@ impl ModelBenchmarksPage {
                     } else if labels_changed {
                         // The scores shown were made on the labels as they were.
                         page.scores.clear();
+                        page.set_scores.clear();
                         "The benchmark's photos or labels changed while scoring: choose Score models again.".into()
                     } else if failures.is_empty() {
                         // Pairs left only when A or B was picked again while the run went on.
                         page.scoring_status()
                     } else {
-                        format!("{} pairs could not be scored: {}", n0(failures.len()), failures[0])
+                        format!("{} models could not be scored: {}", n0(failures.len()), failures[0])
                     };
                 }
                 page.busy = false;
@@ -374,11 +456,11 @@ impl ModelBenchmarksPage {
         }
     }
 
-    fn pick(&mut self, artwork: bool, side: usize, index: usize, cx: &mut Context<Self>) {
-        if artwork {
-            self.artwork[side] = Some(index);
-        } else {
-            self.extractor[side] = Some(index);
+    fn pick(&mut self, kind: usize, side: usize, index: usize, cx: &mut Context<Self>) {
+        match kind {
+            EXTRACTOR => self.extractor[side] = Some(index),
+            ARTWORK => self.artwork[side] = Some(index),
+            _ => self.set[side] = Some(index),
         }
         if !self.busy {
             self.status = self.scoring_status();
@@ -388,14 +470,19 @@ impl ModelBenchmarksPage {
 
     /// What is left to score for the models and A/B picks on screen.
     fn scoring_status(&self) -> String {
-        let missing = self.pairs_to_score().len();
-        if self.extractors.is_empty() || self.artworks.is_empty() {
+        let missing = self.jobs_to_score().len();
+        if self.nothing_to_score() {
             "No phone models on this PC yet: they appear once a model is published from here.".into()
         } else if missing == 0 {
             "Every model is scored on the benchmark's current labels.".into()
         } else {
-            format!("{} model pairs to score on the benchmark's current labels.", n0(missing))
+            format!("{} models to score on the benchmark's current labels.", n0(missing))
         }
+    }
+
+    /// No extractor-recognizer pair and no set model.
+    fn nothing_to_score(&self) -> bool {
+        (self.extractors.is_empty() || self.artworks.is_empty()) && self.sets.is_empty()
     }
 
     /// A photo's thumbnail from the benchmark's library, loaded off the UI thread.
@@ -446,7 +533,7 @@ impl ModelBenchmarksPage {
                 ),
             );
         }
-        let comparison = model_benchmark::compare(a, b);
+        let comparison = model_benchmark::compare(&a.rows, &b.rows);
         let (fixed, broken) = (comparison.fixed.len(), comparison.broken.len());
         let end_to_end = if fixed + broken == 0 {
             verdict_row(
@@ -476,7 +563,13 @@ impl ModelBenchmarksPage {
         // Each model on its own measure, photo by photo; only when A and B use different versions of it.
         let extractor = (a.extractor_version != b.extractor_version)
             .then(|| {
-                model_benchmark::compare_paired(a, b, |row| row.extractor.capped_error, false, NEGLIGIBLE_CORNER_ERROR)
+                model_benchmark::compare_paired(
+                    &a.rows,
+                    &b.rows,
+                    |row| row.extractor.capped_error,
+                    false,
+                    NEGLIGIBLE_CORNER_ERROR,
+                )
             })
             .flatten()
             .map(|change| {
@@ -492,7 +585,15 @@ impl ModelBenchmarksPage {
                 )
             });
         let artwork = (a.artwork_version != b.artwork_version)
-            .then(|| model_benchmark::compare_paired(a, b, |row| row.artwork.as_ref()?.margin, true, NEGLIGIBLE_MARGIN))
+            .then(|| {
+                model_benchmark::compare_paired(
+                    &a.rows,
+                    &b.rows,
+                    |row| row.artwork.as_ref()?.margin,
+                    true,
+                    NEGLIGIBLE_MARGIN,
+                )
+            })
             .flatten()
             .map(|change| {
                 paired_row(
@@ -632,35 +733,45 @@ impl ModelBenchmarksPage {
     }
 
     /// One kind's versions: a chart of its own metric across every version, and the list to pick A and B from.
-    fn render_versions(&self, artwork: bool, cx: &mut Context<Self>) -> Div {
-        let versions = if artwork { &self.artworks } else { &self.extractors };
-        let picks = if artwork { self.artwork } else { self.extractor };
+    fn render_versions(&self, kind: usize, cx: &mut Context<Self>) -> Div {
+        let (versions, picks) = match kind {
+            EXTRACTOR => (&self.extractors, self.extractor),
+            ARTWORK => (&self.artworks, self.artwork),
+            _ => (&self.sets, self.set),
+        };
         // The metric that depends on this kind alone, from any pair that scored the version. Some(None): scored, but
         // nothing to measure (no labelled card photos yet).
         let metric = |version: &String| -> Option<Option<f64>> {
-            self.scores
-                .values()
-                .find(
-                    |score| {
-                        if artwork { &score.artwork_version == version } else { &score.extractor_version == version }
-                    },
-                )
-                .map(
-                    |score| {
-                        if artwork { score.summary.artwork_margin_mean } else { score.summary.corner_error_capped_mean }
-                    },
-                )
+            match kind {
+                EXTRACTOR => self
+                    .scores
+                    .values()
+                    .find(|score| &score.extractor_version == version)
+                    .map(|score| score.summary.corner_error_capped_mean),
+                ARTWORK => self
+                    .scores
+                    .values()
+                    .find(|score| &score.artwork_version == version)
+                    .map(|score| score.summary.artwork_margin_mean),
+                _ => self.set_scores.get(version).map(|score| score.summary.top1),
+            }
         };
-        let format = move |value: f64| if artwork { margin(Some(value)) } else { corner_error(Some(value)) };
+        let format = move |value: f64| match kind {
+            EXTRACTOR => corner_error(Some(value)),
+            ARTWORK => margin(Some(value)),
+            _ => percent(value),
+        };
         let points: Vec<(String, f64)> =
             versions.iter().filter_map(|version| Some((short_label(version), metric(version).flatten()?))).collect();
-        let (title, metric_name) = if artwork {
-            (
+        let (title, metric_name) = match kind {
+            EXTRACTOR => {
+                ("Card extractor", "Mean corner error, of the card's size (a miss counts as 10%): lower is better")
+            }
+            ARTWORK => (
                 "Artwork recognizer",
                 "Mean margin of the right card over the best wrong one (drawn corners): higher is surer",
-            )
-        } else {
-            ("Card extractor", "Mean corner error, of the card's size (a miss counts as 10%): lower is better")
+            ),
+            _ => ("Set model", "Right printing first, among the printings that share the card's artwork"),
         };
         let chart: AnyElement = if points.len() >= 2 {
             div()
@@ -669,7 +780,7 @@ impl ModelBenchmarksPage {
                     LineChart::new(points)
                         // Both charts are built on this line: without their own ids they share one hover state, and
                         // hovering one flickers between them.
-                        .id(if artwork { "artwork-chart" } else { "extractor-chart" })
+                        .id(["extractor-chart", "artwork-chart", "set-chart"][kind])
                         .x(|point: &(String, f64)| point.0.clone())
                         .y(|point: &(String, f64)| point.1)
                         .stroke(theme::violet())
@@ -688,7 +799,7 @@ impl ModelBenchmarksPage {
             let chip = |side: usize, label: &'static str, cx: &mut Context<Self>| {
                 let active = picks[side] == Some(index);
                 div()
-                    .id((if artwork { "art-pick" } else { "ext-pick" }, index * 2 + side))
+                    .id((["ext-pick", "art-pick", "set-pick"][kind], index * 2 + side))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -707,7 +818,7 @@ impl ModelBenchmarksPage {
                                 .hover(|el| el.text_color(theme::text()))
                         }
                     })
-                    .on_click(cx.listener(move |page, _, _, cx| page.pick(artwork, side, index, cx)))
+                    .on_click(cx.listener(move |page, _, _, cx| page.pick(kind, side, index, cx)))
                     .child(label)
             };
             h_flex()
@@ -735,7 +846,12 @@ impl ModelBenchmarksPage {
         let rows: Vec<_> = rows.collect();
         let can_make = self.services.model_publish.can_make_phone_files();
         let busy = self.busy;
-        let unscorable: Vec<AnyElement> = self.without_phone_files[artwork as usize]
+        // Set runs are scored from their own files: none needs phone files.
+        let artwork = kind == ARTWORK;
+        let unscorable: Vec<AnyElement> = self
+            .without_phone_files
+            .get(kind)
+            .map_or(&[][..], Vec::as_slice)
             .iter()
             .enumerate()
             .rev()
@@ -799,7 +915,7 @@ impl ModelBenchmarksPage {
 
     fn render_changes(&mut self, cx: &mut Context<Self>) -> Option<Div> {
         let (a, b) = (self.score_of(A)?.clone(), self.score_of(B)?.clone());
-        let comparison = model_benchmark::compare(&a, &b);
+        let comparison = model_benchmark::compare(&a.rows, &b.rows);
         if comparison.fixed.is_empty() && comparison.broken.is_empty() {
             return None;
         }
@@ -930,6 +1046,94 @@ impl ModelBenchmarksPage {
                 .children(rows.collect::<Vec<_>>()),
         )
     }
+
+    /// Set model A against B on the photos whose printing was checked, on drawn corners: the set model alone.
+    fn render_set(&self) -> Option<Div> {
+        let b = self.set_score_of(B)?;
+        let a = self.set_score_of(A);
+        let section = ui::section(
+            Some("Set model"),
+            Some("Benchmark photos whose printing was checked, ranked among the printings that share their artwork."),
+            vec![],
+        );
+        if b.counts.photos == 0 {
+            return Some(section.child(ui::muted(format!(
+                "No checked printings yet: check {} photos on Set Annotation's Benchmark list, then score again.",
+                n0(b.counts.to_check)
+            ))));
+        }
+        let verdict = a.filter(|a| a.set_version != b.set_version).map(|a| {
+            let comparison = model_benchmark::compare(&a.rows, &b.rows);
+            let (fixed, broken) = (comparison.fixed.len(), comparison.broken.len());
+            let right = if fixed + broken == 0 {
+                verdict_row(
+                    None,
+                    "Right printing: same results on every photo",
+                    "A and B get the same photos right.".into(),
+                )
+            } else {
+                verdict_row(
+                    (comparison.p_value < 0.05).then_some(fixed > broken),
+                    if comparison.p_value >= 0.05 {
+                        "Right printing: no real difference"
+                    } else if fixed > broken {
+                        "Right printing: B is better"
+                    } else {
+                        "Right printing: B is worse, a regression"
+                    },
+                    format!(
+                        "{} photos fixed, {} broken (net {:+}). {}",
+                        n0(fixed),
+                        n0(broken),
+                        fixed as i64 - broken as i64,
+                        luck(comparison.p_value)
+                    ),
+                )
+            };
+            let sure = model_benchmark::compare_paired(&a.rows, &b.rows, |row| row.margin, true, NEGLIGIBLE_MARGIN)
+                .map(|change| {
+                    paired_row(
+                        "Margin",
+                        &change,
+                        ("is surer of the right printing", "less sure"),
+                        format!("Mean margin {} → {}.", margin(a.summary.margin_mean), margin(b.summary.margin_mean)),
+                    )
+                });
+            v_flex().gap(px(12.)).child(right).children(sure)
+        });
+        let summary = |score: &SetBenchmarkScore| {
+            let s = &score.summary;
+            format!(
+                "{}: right printing {} · sure on {} ({} of those right, {} sure and wrong) · mean margin {}",
+                short_label(&score.set_version),
+                percent_of(s.top1),
+                percent_of(s.confident_share),
+                percent_of(s.confident_precision),
+                n0(s.confident_wrong),
+                margin(s.margin_mean)
+            )
+        };
+        Some(
+            section.children(verdict).child(
+                v_flex()
+                    .mt(px(10.))
+                    .gap(px(4.))
+                    .children(
+                        a.filter(|a| a.set_version != b.set_version).map(|a| ui::muted(format!("A {}", summary(a)))),
+                    )
+                    .child(ui::muted(format!("B {}", summary(b))))
+                    .child(ui::dim(format!(
+                        "{} photos scored. Sure means 90% or more: what the app would take without asking.{}",
+                        n0(b.counts.photos),
+                        if b.counts.to_check > 0 {
+                            format!(" {} more to check on Set Annotation's Benchmark list.", n0(b.counts.to_check))
+                        } else {
+                            String::new()
+                        }
+                    ))),
+            ),
+        )
+    }
 }
 
 impl Render for ModelBenchmarksPage {
@@ -945,7 +1149,7 @@ impl Render for ModelBenchmarksPage {
                 self.cancel.is_some(),
                 IconName::Play,
                 "Score models",
-                busy || self.extractors.is_empty() || self.artworks.is_empty(),
+                busy || self.nothing_to_score(),
                 false,
                 cx.listener(|page, _, _, cx| page.score_models(cx)),
                 cx.listener(|page, _, _, _| page.cancel()),
@@ -971,14 +1175,14 @@ impl Render for ModelBenchmarksPage {
         let progress = self.progress.map(|(done, total)| {
             Progress::new("benchmark-progress").value((done * 100 / total.max(1)) as f32).into_any_element()
         });
-        let empty = (self.extractors.is_empty() || self.artworks.is_empty()).then(|| {
+        let empty = self.nothing_to_score().then(|| {
             ui::empty_state(
                 IconName::ChartLine,
                 "No models to score yet",
                 Some("Each published model leaves its phone files on this PC; those are what the benchmark runs."),
             )
         });
-        let unscored = (self.score_of(B).is_none() && empty.is_none()).then(|| {
+        let unscored = (self.score_of(B).is_none() && self.set_score_of(B).is_none() && empty.is_none()).then(|| {
             ui::empty_state(
                 IconName::ChartLine,
                 "B isn't scored yet",
@@ -996,9 +1200,11 @@ impl Render for ModelBenchmarksPage {
                 .items_start()
                 .flex_wrap()
                 .gap(px(16.))
-                .child(self.render_versions(false, cx))
-                .child(self.render_versions(true, cx))
+                .child(self.render_versions(EXTRACTOR, cx))
+                .child(self.render_versions(ARTWORK, cx))
+                .when(!self.sets.is_empty(), |el| el.child(self.render_versions(SET, cx)))
         });
+        let set = self.render_set();
         let changes = self.render_changes(cx);
         let sessions = self.render_sessions();
         ui::page("model-benchmarks", true)
@@ -1010,6 +1216,7 @@ impl Render for ModelBenchmarksPage {
             .children(verdict)
             .children(tiles)
             .children(versions)
+            .children(set)
             .children(changes)
             .children(sessions)
     }

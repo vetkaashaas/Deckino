@@ -1,13 +1,15 @@
 //! The model benchmark: scores card extractor and artwork recognizer versions on the benchmark's photos
 //! (camera/benchmark, which no trainer reads) with the training CLI's `score-benchmark`, which replays the phone's
-//! pipeline. A pair's score is cached under the benchmark's current labels, so fixing a label or adding photos
-//! scores every model again on the same answers.
+//! pipeline, and set identifier versions with `score-set-benchmark` on the photos whose printing was checked. A score
+//! is cached under the benchmark's current labels, so fixing a label or adding photos scores every model again on the
+//! same answers.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -96,11 +98,84 @@ pub struct RowOutcome {
     pub method: Option<String>,
 }
 
-impl BenchmarkRow {
-    pub fn is_right(&self) -> bool {
-        self.end_to_end.outcome == "right"
+/// One set identifier version on the benchmark's photos of cards with several printings whose printing was checked.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SetBenchmarkScore {
+    pub set_version: String,
+    pub counts: SetBenchmarkCounts,
+    pub summary: SetBenchmarkSummary,
+    pub rows: Vec<SetBenchmarkRow>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SetBenchmarkCounts {
+    pub photos: usize,
+    /// Photos of a card with several printings that Set Annotation's Benchmark queue still holds: not scored.
+    pub to_check: usize,
+}
+
+/// On the drawn corners, among the printings that share the card's artwork. Fractions of the scored photos.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SetBenchmarkSummary {
+    pub top1: Option<f64>,
+    /// Sure: the app's 90% confidence.
+    pub confident_share: Option<f64>,
+    pub confident_precision: Option<f64>,
+    /// Sure and wrong: the answer the app would show without asking.
+    pub confident_wrong: usize,
+    /// The right printing's score minus the best wrong one's, averaged.
+    pub margin_mean: Option<f64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SetBenchmarkRow {
+    pub photo: String,
+    pub card_name: Option<String>,
+    /// "SOC #330".
+    pub printing: Option<String>,
+    pub predicted_printing: Option<String>,
+    pub confidence: Option<f64>,
+    pub correct: bool,
+    pub margin: Option<f64>,
+}
+
+/// A photo's row in either kind of score: what the comparisons read.
+pub trait ScoredRow {
+    fn photo(&self) -> &str;
+    fn is_right(&self) -> bool;
+}
+
+impl ScoredRow for BenchmarkRow {
+    fn photo(&self) -> &str {
+        &self.photo
     }
 
+    fn is_right(&self) -> bool {
+        self.end_to_end.outcome == "right"
+    }
+}
+
+impl ScoredRow for SetBenchmarkRow {
+    fn photo(&self) -> &str {
+        &self.photo
+    }
+
+    fn is_right(&self) -> bool {
+        self.correct
+    }
+}
+
+impl SetBenchmarkRow {
+    /// What the set model said, in a few words.
+    pub fn answer(&self) -> String {
+        match (&self.predicted_printing, self.confidence) {
+            (Some(printing), Some(confidence)) => format!("said {printing} ({:.0}%)", confidence * 100.),
+            _ => "no answer (printings missing)".into(),
+        }
+    }
+}
+
+impl BenchmarkRow {
     /// What the phone made of the photo, in a few words.
     pub fn answer(&self) -> String {
         match (self.end_to_end.outcome.as_str(), self.card_present, self.extractor.found) {
@@ -149,6 +224,26 @@ pub fn versions_without_phone_files(paths: &TrainingPaths, kind: &str) -> Vec<St
                 && !name.ends_with("-learning")
         })
         .filter(|name| !listed.contains(name))
+        .collect();
+    versions.sort_by(|a, b| a.rsplit('-').next().cmp(&b.rsplit('-').next()).then_with(|| a.cmp(b)));
+    versions
+}
+
+/// The set identifier runs on this PC (data/training/artifacts) with what the app gets from one: printing.onnx and
+/// its reference embeddings. Oldest first.
+pub fn set_versions(paths: &TrainingPaths) -> Vec<String> {
+    let mut versions: Vec<String> = std::fs::read_dir(&paths.artifacts_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            ["printing.onnx", "printing-embeddings.npy", "printing-embeddings.json"]
+                .iter()
+                .all(|file| entry.path().join(file).is_file())
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        // Not the backups an import keeps (….replaced-…).
+        .filter(|name| name.starts_with("set-run-") && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
         .collect();
     versions.sort_by(|a, b| a.rsplit('-').next().cmp(&b.rsplit('-').next()).then_with(|| a.cmp(b)));
     versions
@@ -210,6 +305,24 @@ pub fn cached_scores(paths: &TrainingPaths, fingerprint: &str) -> HashMap<(Strin
         .collect()
 }
 
+/// Set scores live beside the pairs', in a folder named for what score-set-benchmark measures: bumped when it measures
+/// more, so the scores made before are made again.
+fn set_cache_path(paths: &TrainingPaths, fingerprint: &str, version: &str) -> PathBuf {
+    paths.training_root.join("benchmark-scores").join(fingerprint).join("set-1").join(format!("{version}.json"))
+}
+
+/// The set scores already made under `fingerprint`, by version.
+pub fn cached_set_scores(paths: &TrainingPaths, fingerprint: &str) -> HashMap<String, SetBenchmarkScore> {
+    std::fs::read_dir(set_cache_path(paths, fingerprint, "").parent().unwrap_or(Path::new("")))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().contains(".partial"))
+        .filter_map(|entry| serde_json::from_slice::<SetBenchmarkScore>(&std::fs::read(entry.path()).ok()?).ok())
+        .map(|score| (score.set_version.clone(), score))
+        .collect()
+}
+
 /// Scores one pair on the phone's pipeline (10–20 s on the CPU); the page reads cached scores itself. `on_progress(done, total)`.
 pub async fn score(
     runner: &PythonProcessRunner,
@@ -221,7 +334,41 @@ pub async fn score(
     on_progress: &(dyn Fn(usize, usize) + Send + Sync),
     cancel: &CancellationToken,
 ) -> Result<BenchmarkScore> {
+    let arguments =
+        ["score-benchmark", "--database", &database.to_string_lossy(), "--extractor", extractor, "--artwork", artwork]
+            .map(str::to_string);
     let output = cache_path(paths, fingerprint, extractor, artwork);
+    let what = format!("{extractor} with {artwork}");
+    run_scorer(runner, paths, fingerprint, &output, &arguments, &what, on_progress, cancel).await
+}
+
+/// Scores one set identifier version on the benchmark photos whose printing was checked (seconds on the CPU).
+pub async fn score_set(
+    runner: &PythonProcessRunner,
+    paths: &TrainingPaths,
+    fingerprint: &str,
+    version: &str,
+    on_progress: &(dyn Fn(usize, usize) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Result<SetBenchmarkScore> {
+    let arguments = ["score-set-benchmark", "--set", version].map(str::to_string);
+    let output = set_cache_path(paths, fingerprint, version);
+    run_scorer(runner, paths, fingerprint, &output, &arguments, version, on_progress, cancel).await
+}
+
+/// Runs a scoring command (its name and own arguments in `command`) into `output`, kept only if the labels didn't
+/// change meanwhile.
+#[allow(clippy::too_many_arguments)]
+async fn run_scorer<T: DeserializeOwned>(
+    runner: &PythonProcessRunner,
+    paths: &TrainingPaths,
+    fingerprint: &str,
+    output: &Path,
+    command: &[String],
+    what: &str,
+    on_progress: &(dyn Fn(usize, usize) + Send + Sync),
+    cancel: &CancellationToken,
+) -> Result<T> {
     let python = paths.virtual_environment_python();
     if !python.is_file() {
         bail!("The Deckino training runtime is not installed; prepare it on the Runner page first.");
@@ -231,23 +378,16 @@ pub async fn score(
     std::fs::create_dir_all(&paths.camera_benchmark_root)?;
     // Written beside, then moved into place: a cancelled run must not leave half a score in the cache.
     let partial = output.with_extension("partial.json");
-    let arguments: Vec<String> = vec![
-        "-m".into(),
-        "deckino_training".into(),
-        "score-benchmark".into(),
+    let mut arguments: Vec<String> = vec!["-m".into(), "deckino_training".into()];
+    arguments.extend(command.iter().cloned());
+    arguments.extend([
         "--training-root".into(),
         paths.training_root.to_string_lossy().into_owned(),
-        "--database".into(),
-        database.to_string_lossy().into_owned(),
-        "--extractor".into(),
-        extractor.into(),
-        "--artwork".into(),
-        artwork.into(),
         "--output".into(),
         partial.to_string_lossy().into_owned(),
         "--benchmark-root".into(),
         paths.camera_benchmark_root.to_string_lossy().into_owned(),
-    ];
+    ]);
     let on_line = |_: &str, event: Option<&Value>| {
         if let Some(event) = event.filter(|event| event["event"] == "benchmark_progress") {
             let count = |key: &str| event[key].as_u64().unwrap_or(0) as usize;
@@ -262,7 +402,7 @@ pub async fn score(
             .rev()
             .find_map(|event| (event["event"] == "error").then(|| event["message"].as_str()).flatten())
             .map_or_else(|| format!("see {}", result.log_path.display()), str::to_string);
-        bail!("Scoring {extractor} with {artwork} failed: {message}");
+        bail!("Scoring {what} failed: {message}");
     }
     // A label saved or a sync finished during the run: the score may mix old and new answers, so it isn't kept.
     let changed = match self::fingerprint(paths, cancel) {
@@ -285,7 +425,7 @@ pub async fn score(
     }
     let score = serde_json::from_slice(&std::fs::read(&partial)?)
         .with_context(|| format!("The score could not be read; see {}.", result.log_path.display()))?;
-    move_file(&partial, &output, true)?;
+    move_file(&partial, output, true)?;
     Ok(score)
 }
 
@@ -301,21 +441,22 @@ impl std::fmt::Display for LabelsChanged {
 
 impl std::error::Error for LabelsChanged {}
 
-/// Photo by photo, end to end: what B got right that A didn't, and the reverse.
-pub struct Comparison<'a> {
+/// Photo by photo: what B got right that A didn't, and the reverse.
+pub struct Comparison<'a, R> {
     /// (B's row, A's row).
-    pub fixed: Vec<(&'a BenchmarkRow, &'a BenchmarkRow)>,
-    pub broken: Vec<(&'a BenchmarkRow, &'a BenchmarkRow)>,
+    pub fixed: Vec<(&'a R, &'a R)>,
+    pub broken: Vec<(&'a R, &'a R)>,
     /// McNemar's exact test on the photos that changed: the chance of a split this lopsided if A and B were equally
     /// good. Below 0.05 the difference is real; above it, it could be luck.
     pub p_value: f64,
 }
 
-pub fn compare<'a>(a: &'a BenchmarkScore, b: &'a BenchmarkScore) -> Comparison<'a> {
-    let by_photo: HashMap<&str, &BenchmarkRow> = a.rows.iter().map(|row| (row.photo.as_str(), row)).collect();
+/// A's and B's rows.
+pub fn compare<'a, R: ScoredRow>(a: &'a [R], b: &'a [R]) -> Comparison<'a, R> {
+    let by_photo: HashMap<&str, &R> = a.iter().map(|row| (row.photo(), row)).collect();
     let (mut fixed, mut broken) = (Vec::new(), Vec::new());
-    for row in &b.rows {
-        if let Some(&before) = by_photo.get(row.photo.as_str()) {
+    for row in b {
+        if let Some(&before) = by_photo.get(row.photo()) {
             match (before.is_right(), row.is_right()) {
                 (false, true) => fixed.push((row, before)),
                 (true, false) => broken.push((row, before)),
@@ -352,16 +493,16 @@ pub struct PairedChange {
 
 /// None when no photo has the measure on both sides. `negligible`: the change too small to matter, in the measure's
 /// units.
-pub fn compare_paired(
-    a: &BenchmarkScore,
-    b: &BenchmarkScore,
-    measure: impl Fn(&BenchmarkRow) -> Option<f64>,
+pub fn compare_paired<R: ScoredRow>(
+    a: &[R],
+    b: &[R],
+    measure: impl Fn(&R) -> Option<f64>,
     higher_is_better: bool,
     negligible: f64,
 ) -> Option<PairedChange> {
-    let by_photo: HashMap<&str, &BenchmarkRow> = a.rows.iter().map(|row| (row.photo.as_str(), row)).collect();
+    let by_photo: HashMap<&str, &R> = a.iter().map(|row| (row.photo(), row)).collect();
     let changes: Vec<f64> =
-        b.rows.iter().filter_map(|row| Some(measure(row)? - measure(by_photo.get(row.photo.as_str())?)?)).collect();
+        b.iter().filter_map(|row| Some(measure(row)? - measure(by_photo.get(row.photo())?)?)).collect();
     if changes.is_empty() {
         return None;
     }

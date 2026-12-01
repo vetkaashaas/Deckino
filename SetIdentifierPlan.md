@@ -68,7 +68,8 @@ The set model:
    preselected default. Saving on Identify Card must not clear a checked set unless the card itself changes.
 3. **Ordering:** filter/sort buttons like the other annotator pages (newest first, weakest first, etc.). Largest card
    first by default: a symbol is only readable on the bigger cards. "Can't tell" (`PrintingUnreadableUtc`) takes a
-   photo whose symbol blur or glare hides out of the queue; it is never a set label. On the phone, glare is beaten by
+   photo whose symbol blur or glare hides out of the queue, and "Proxy" (`PrintingProxyUtc`) one that is no real
+   printing; neither is ever a set label. On the phone, glare is beaten by
    scoring a few frames per locked card.
 4. **Benchmark:** benchmark photos get set labels too (Benchmark switch), never trained on, only scored. Real
    training photos split for validation per photo, like the extractor.
@@ -88,7 +89,8 @@ The set model:
       syncs to S3.
 - [ ] **4. Retrain with real photos.** Set training uses Scryfall + checked set labels. Add a printing score to
       `score-benchmark` and the Model Benchmarks page. Training on checked labels built 2026-11-30 (set-evaluation.json
-      scores held-out and benchmark photos); the score-benchmark / Model Benchmarks printing score is still to do.
+      scores held-out and benchmark photos); `score-set-benchmark` and the Model Benchmarks set section (A/B,
+      chart per run) built 2026-12-01. Still to do: a retrained run on the checked labels.
 - [ ] **5. App.** `printing.onnx` as step 2 of `identify()`, candidate embeddings from `printingsByArtwork`; only
       once the benchmark says it's good enough.
 

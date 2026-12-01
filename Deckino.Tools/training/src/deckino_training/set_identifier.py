@@ -638,27 +638,128 @@ def resolve_set_version(training_root: Path, model_version: str | None) -> str:
     raise ValueError("No set model on this PC yet: train one on the Set Identifier page or pull one on Model Sync")
 
 
-def run_set_worker(training_root: Path, model_version: str | None = None) -> int:
-    """Keep the current set model loaded and rank one photo's candidate printings per request, over JSON lines:
-    ``{"request_id", "image_path", "corners": [{"x", "y"} x4], "printing_ids": [...]}`` in, ``set_suggestion``
-    (or ``set_suggestion_error``) out. Guesses for review only: never train on them."""
-    import onnxruntime as ort
-    try:
-        version = resolve_set_version(training_root, model_version)
+class ShippedSetModel:
+    """A set run as the app gets it: printing.onnx and the reference embeddings beside it."""
+
+    def __init__(self, training_root: Path, version: str) -> None:
+        import onnxruntime as ort
         root = training_root / "artifacts" / version
         for name in ("printing.onnx", "printing-embeddings.npy", "printing-embeddings.json"):
             if not (root / name).is_file():
                 raise ValueError(f"{version} is missing {name}")
+        keys = json.loads((root / "printing-embeddings.json").read_text(encoding="utf-8"))["keys"]
+        self.references = torch.from_numpy(np.load(root / "printing-embeddings.npy").astype(np.float32))
+        self.faces = [PrintingFace(key.rsplit(":", 1)[0], int(key.rsplit(":", 1)[1]), "", "", "", "", "")
+                      for key in keys]
+        self.by_printing: dict[str, list[int]] = defaultdict(list)
+        for index, face in enumerate(self.faces):
+            self.by_printing[face.printing_id].append(index)
+        self.session = ort.InferenceSession(str(root / "printing.onnx"), providers=["CPUExecutionProvider"])
+
+    def rank(self, image_path: Path | str, corners: Sequence[tuple[float, float]],
+             printing_ids: Sequence[str]) -> list[dict[str, Any]]:
+        """The printings best first (those this run has references for), on the photo's card as the phone sees it."""
+        with Image.open(image_path) as source:
+            card = photo_card(source.convert("RGB"), corners)
+        embedding = self.session.run(["embedding"], {"card": TF.to_tensor(card).unsqueeze(0).numpy()})[0][0]
+        candidates = [index for printing in printing_ids for index in self.by_printing.get(printing.lower(), [])]
+        return _rank(torch.from_numpy(embedding), self.references, candidates, self.faces) if candidates else []
+
+
+def score_set_benchmark(training_root: Path, version: str, output: Path,
+                        benchmark_root: Path | None = None) -> dict[str, Any]:
+    """One set model on the benchmark's photos whose printing was checked on Set Annotation, on their drawn corners:
+    the set model alone, whatever the extractor or the artwork model would do. Each photo ranks the printings that
+    share its card's artwork, as the app will once the artwork model has locked the card."""
+    benchmark_root = benchmark_root or training_root / "camera" / "benchmark"
+    if not benchmark_root.is_dir():
+        raise ValueError(f"No benchmark folder at {benchmark_root}")
+    model = ShippedSetModel(training_root, version)
+    arts_of: dict[str, set[str]] = defaultdict(set)
+    printings_of: dict[str, set[str]] = defaultdict(set)
+    described: dict[str, PrintingFace] = {}
+    for face in load_printing_faces(training_root.parent)[0]:
+        arts_of[face.printing_id].add(face.illustration_id)
+        printings_of[face.illustration_id].add(face.printing_id)
+        described.setdefault(face.printing_id, face)
+
+    def candidates(printing_id: str) -> list[str]:
+        return sorted({printing for art in arts_of.get(printing_id, ()) for printing in printings_of[art]})
+
+    def describe(printing_id: str | None) -> str | None:
+        face = described.get(printing_id or "")
+        return f"{face.set_code.upper()} #{face.collector_number}" if face else None
+
+    photos = [photo for photo in load_set_photos(benchmark_root) if len(candidates(photo.printing_id)) > 1]
+    rows = []
+    for done, photo in enumerate(photos, 1):
+        printing_ids = candidates(photo.printing_id)
+        missing = sum(printing not in model.by_printing for printing in printing_ids)
+        # A run without some of the printings would be sure of the rest: like the worker, it gives no answer.
+        ranked = [] if missing else model.rank(photo.image_path, photo.corners, printing_ids)
+        best = ranked[0] if ranked else None
+        scores = {item["printing_id"]: item["score"] for item in ranked}
+        wrong = [item["score"] for item in ranked if item["printing_id"] != photo.printing_id]
+        relative = photo.image_path.relative_to(benchmark_root)
+        rows.append({
+            "photo": relative.as_posix(), "session": "/".join(relative.parent.parts),
+            "card_name": described[photo.printing_id].name if photo.printing_id in described else None,
+            "printing_id": photo.printing_id, "printing": describe(photo.printing_id),
+            "candidates": len(printing_ids), "missing_references": missing,
+            "predicted": best["printing_id"] if best else None,
+            "predicted_printing": describe(best["printing_id"]) if best else None,
+            "confidence": best["confidence"] if best else None,
+            "correct": best is not None and best["printing_id"] == photo.printing_id,
+            # The right printing's score minus the best wrong one's: positive when it ranks first, bigger is surer.
+            "margin": round(scores[photo.printing_id] - max(wrong), 4) if ranked and wrong else None})
+        emit("benchmark_progress", done=done, total=len(photos))
+
+    to_check = _photos_to_check(benchmark_root, arts_of, printings_of)
+    confident = [row for row in rows if row["confidence"] is not None and row["confidence"] >= 0.9]
+    margins = [row["margin"] for row in rows if row["margin"] is not None]
+    summary = {
+        "top1": round(sum(row["correct"] for row in rows) / len(rows), 4) if rows else None,
+        "confident_share": round(len(confident) / len(rows), 4) if rows else None,
+        "confident_precision": round(sum(row["correct"] for row in confident) / len(confident), 4)
+        if confident else None,
+        "confident_wrong": sum(not row["correct"] for row in confident),
+        "margin_mean": round(sum(margins) / len(margins), 4) if margins else None,
+        "no_answer": sum(row["predicted"] is None for row in rows)}
+    report = {"set_version": version, "scored_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "counts": {"photos": len(rows), "to_check": to_check}, "summary": summary, "rows": rows}
+    _write_json(output, report)
+    emit("set_benchmark_scored", output=str(output), photos=len(rows), to_check=to_check)
+    return report
+
+
+def _photos_to_check(root: Path, arts_of: dict[str, set[str]], printings_of: dict[str, set[str]]) -> int:
+    """Benchmark photos of a card with several printings that nobody has checked, marked "Can't tell" or "Proxy" yet:
+    what Set Annotation's Benchmark queue still holds."""
+    count = 0
+    for identity_path in root.rglob("*._identity.json"):
+        try:
+            identity = json.loads(identity_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        printing = str(identity.get("PrintingId") or "").lower()
+        if identity.get("Status") not in LABEL_STATUSES or not printing or identity.get("PrintingReviewedUtc") \
+                or identity.get("PrintingUnreadableUtc") or identity.get("PrintingProxyUtc"):
+            continue
+        if len({other for art in arts_of.get(printing, ()) for other in printings_of[art]}) > 1:
+            count += 1
+    return count
+
+
+def run_set_worker(training_root: Path, model_version: str | None = None) -> int:
+    """Keep the current set model loaded and rank one photo's candidate printings per request, over JSON lines:
+    ``{"request_id", "image_path", "corners": [{"x", "y"} x4], "printing_ids": [...]}`` in, ``set_suggestion``
+    (or ``set_suggestion_error``) out. Guesses for review only: never train on them."""
+    try:
+        version = resolve_set_version(training_root, model_version)
+        model = ShippedSetModel(training_root, version)
     except ValueError as error:
         emit("set_worker_error", message=str(error))
         return 1
-    keys = json.loads((root / "printing-embeddings.json").read_text(encoding="utf-8"))["keys"]
-    references = torch.from_numpy(np.load(root / "printing-embeddings.npy").astype(np.float32))
-    faces = [PrintingFace(key.rsplit(":", 1)[0], int(key.rsplit(":", 1)[1]), "", "", "", "", "") for key in keys]
-    by_printing: dict[str, list[int]] = defaultdict(list)
-    for index, face in enumerate(faces):
-        by_printing[face.printing_id].append(index)
-    session = ort.InferenceSession(str(root / "printing.onnx"), providers=["CPUExecutionProvider"])
     emit("set_worker_ready", model_version=version)
     for line in sys.stdin:
         if not line.strip():
@@ -669,15 +770,11 @@ def run_set_worker(training_root: Path, model_version: str | None = None) -> int
             request_id = str(request["request_id"])
             corners = [(point["x"], point["y"]) for point in request["corners"]]
             # A ranking without some of the printings would be sure of the rest: no answer beats a false 100%.
-            unknown = [printing for printing in request["printing_ids"] if printing.lower() not in by_printing]
+            unknown = [printing for printing in request["printing_ids"] if printing.lower() not in model.by_printing]
             if unknown:
                 raise ValueError(f"{version} has no reference for {len(unknown)} of this photo's "
                                  f"{len(request['printing_ids'])} printings: train a run after Scryfall Sync")
-            with Image.open(request["image_path"]) as source:
-                card = photo_card(source.convert("RGB"), corners)
-            embedding = session.run(["embedding"], {"card": TF.to_tensor(card).unsqueeze(0).numpy()})[0][0]
-            candidates = [index for printing in request["printing_ids"] for index in by_printing.get(printing.lower(), [])]
-            ranked = _rank(torch.from_numpy(embedding), references, candidates, faces) if candidates else []
+            ranked = model.rank(request["image_path"], corners, request["printing_ids"])
             emit("set_suggestion", request_id=request_id, model_version=version, candidates=[
                 {"PrintingId": item["printing_id"], "Score": item["score"], "Confidence": item["confidence"]}
                 for item in ranked])

@@ -4,9 +4,9 @@
 //! only is set straight away. The set model's confidences show when this PC has one; without one the printing
 //! Identify Card saved is preselected. The Suggest menu picks who ranks them: the capture's own printing, the set model,
 //! or OCR of the collector line (deckino_core::collector_ocr); OCR without a match falls back to the model, and an
-//! unsure model to OCR. "Can't tell" (PrintingUnreadableUtc) takes a photo whose symbol blur or glare
-//! hides out of the queue without making it a label. Largest card first by default: the more pixels the card has in
-//! the photo, the more readable its set symbol.
+//! unsure model to OCR. "Can't tell" (PrintingUnreadableUtc) takes a photo whose symbol blur or glare hides out of
+//! the queue without making it a label, and "Proxy" (PrintingProxyUtc) one that isn't a real printing. Largest card
+//! first by default: the more pixels the card has in the photo, the more readable its set symbol.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -99,7 +99,7 @@ enum QueueOrder {
 enum Shown {
     ToDo,
     All,
-    /// Only the photos already saved (a printing or "Can't tell"): to check them again.
+    /// Only the photos already saved (a printing, "Can't tell" or "Proxy"): to check them again.
     Saved,
 }
 
@@ -121,6 +121,13 @@ impl SuggestBy {
             SuggestBy::Ocr => "Suggest via OCR",
         }
     }
+}
+
+/// What Set Annotation saves for a photo.
+enum Label {
+    Printing(String),
+    CantTell,
+    Proxy,
 }
 
 /// What OCR read on a photo's collector line, and how it matches the candidates.
@@ -688,17 +695,22 @@ impl SetAnnotationPage {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(printing_id) = self.selected.clone() {
-            self.write_label(Some(printing_id), cx);
+            self.write_label(Label::Printing(printing_id), cx);
         }
     }
 
     /// The photo doesn't show its printing: out of the queue, and no set label to train on.
     fn cant_tell(&mut self, cx: &mut Context<Self>) {
-        self.write_label(None, cx);
+        self.write_label(Label::CantTell, cx);
     }
 
-    /// Saves the picked printing, or (None) marks the photo "Can't tell".
-    fn write_label(&mut self, printing_id: Option<String>, cx: &mut Context<Self>) {
+    /// Not a real printing: out of the queue like "Can't tell", and no set label to train on.
+    fn proxy(&mut self, cx: &mut Context<Self>) {
+        self.write_label(Label::Proxy, cx);
+    }
+
+    /// Saves the picked printing, or marks the photo "Can't tell" or "Proxy".
+    fn write_label(&mut self, label: Label, cx: &mut Context<Self>) {
         let Some(item) = self.current.clone() else { return };
         if self.is_busy {
             return;
@@ -709,7 +721,11 @@ impl SetAnnotationPage {
         let store = self.services.store_for(&item.photo.image_path).clone();
         let coordinator = self.services.coordinator.clone();
         let path = item.photo.image_path.clone();
-        let unreadable = printing_id.is_none();
+        let saved = match &label {
+            Label::Printing(_) => "Saved.",
+            Label::CantTell => "Marked \"Can't tell\".",
+            Label::Proxy => "Marked \"Proxy\".",
+        };
         let write = rt::spawn(async move {
             let _operation = coordinator.acquire("save card identity")?;
             tokio::task::spawn_blocking(move || {
@@ -721,14 +737,18 @@ impl SetAnnotationPage {
                     bail!("The photo's card or printing changed on Identify Card since the queue loaded: refresh the queue.");
                 };
                 let now = Some(Utc::now());
-                let identity = match printing_id {
-                    Some(printing_id) => CardIdentity {
-                        printing_id: Some(printing_id),
-                        printing_reviewed_utc: now,
-                        printing_unreadable_utc: None,
-                        ..current
-                    },
-                    None => CardIdentity { printing_reviewed_utc: None, printing_unreadable_utc: now, ..current },
+                let marked = CardIdentity {
+                    printing_reviewed_utc: None,
+                    printing_unreadable_utc: None,
+                    printing_proxy_utc: None,
+                    ..current
+                };
+                let identity = match label {
+                    Label::Printing(printing_id) => {
+                        CardIdentity { printing_id: Some(printing_id), printing_reviewed_utc: now, ..marked }
+                    }
+                    Label::CantTell => CardIdentity { printing_unreadable_utc: now, ..marked },
+                    Label::Proxy => CardIdentity { printing_proxy_utc: now, ..marked },
                 };
                 store.save_identity(&path, &identity)
             })
@@ -744,7 +764,6 @@ impl SetAnnotationPage {
                         let on_saved = page.current.as_ref().is_some_and(|current| Rc::ptr_eq(current, &item));
                         let next = page.neighbour(&item, 1);
                         page.queue.retain(|other| !Rc::ptr_eq(other, &item));
-                        let saved = if unreadable { "Marked \"Can't tell\"." } else { "Saved." };
                         page.status = format!("{saved} {} photos left.", n0(page.queue.len()));
                         if on_saved {
                             page.show(next, cx);
@@ -788,6 +807,7 @@ impl SetAnnotationPage {
         match key {
             "enter" => self.save(cx),
             "x" => self.cant_tell(cx),
+            "p" => self.proxy(cx),
             "right" => self.move_by(1, cx),
             "left" => self.move_by(-1, cx),
             digit if digit.len() == 1 && ("1"..="9").contains(&digit) => {
@@ -896,7 +916,9 @@ async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result
                 let labelled = (identity.status == CardIdentityStatus::CONFIRMED
                     || identity.status == CardIdentityStatus::CORRECTED)
                     && identity.oracle_id.is_some();
-                let done = identity.printing_reviewed_utc.is_some() || identity.printing_unreadable_utc.is_some();
+                let done = identity.printing_reviewed_utc.is_some()
+                    || identity.printing_unreadable_utc.is_some()
+                    || identity.printing_proxy_utc.is_some();
                 let wanted = match shown {
                     Shown::ToDo => !done,
                     Shown::All => true,
@@ -1118,6 +1140,12 @@ impl Render for SetAnnotationPage {
                     .tooltip("X: blur or glare hides the set. The photo leaves the queue and isn't trained on.")
                     .disabled(self.is_busy || current.is_none())
                     .on_click(cx.listener(|page, _, _, cx| page.cant_tell(cx))),
+            )
+            .child(
+                ui::secondary_button("set-proxy", "Proxy", Some(IconName::Printer))
+                    .tooltip("P: not a real printing. The photo leaves the queue and isn't trained on.")
+                    .disabled(self.is_busy || current.is_none())
+                    .on_click(cx.listener(|page, _, _, cx| page.proxy(cx))),
             )
             .child(
                 ui::secondary_button("set-previous", "Previous", Some(IconName::ChevronLeft))

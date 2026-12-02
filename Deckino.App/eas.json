@@ -12,7 +12,7 @@
     "production": {
       "android": {
         "applicationId": "com.deckino.app",
-        "track": "internal"
+        "track": "alpha"
       }
     }
   }

@@ -1,4 +1,4 @@
-import { Button, Divider, SimpleGrid, Stack } from '@mantine/core'
+import { Button, Divider, Stack } from '@mantine/core'
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { getJson } from '../api'
@@ -16,8 +16,8 @@ export function ExternalLogins() {
   const returnTo = encodeURIComponent(params.get('returnTo') ?? '/')
   return (
     <Stack gap="sm">
-      {/* Side by side; stacked at phone width, where the labels wouldn't fit. */}
-      <SimpleGrid cols={{ base: 1, xs: providers.length }} spacing="sm">
+      {/* One under the other: side by side, "Continue with Google" doesn't fit half the form. */}
+      <Stack gap="sm">
         {providers.includes('Google') && (
           <Button component="a" href={`/api/account/external/Google?returnTo=${returnTo}`} variant="default"
             leftSection={<GoogleLogo />} fullWidth>
@@ -30,7 +30,7 @@ export function ExternalLogins() {
             Continue with Apple
           </Button>
         )}
-      </SimpleGrid>
+      </Stack>
       <Divider label="or with your email" labelPosition="center" />
     </Stack>
   )

@@ -1,5 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
 
+import GoogleSignIn from '../../modules/google-sign-in';
 import { useBinders, useCollectionPrices } from './binders';
 import { send } from './client';
 import type * as Api from './generated';
@@ -30,6 +31,18 @@ export function useProfileSummary(currency: 'usd' | 'eur') {
 
 export async function signIn(email: string, password: string): Promise<void> {
   setTokens(await send('POST', '/api/auth/token', { body: { email, password } }));
+}
+
+/**
+ * Google's account sheet, then the API trades its ID token for a session (finding or making the account the way the
+ * website does). False when the person closed the sheet.
+ */
+export async function signInWithGoogle(clientId: string): Promise<boolean> {
+  if (!GoogleSignIn) return false;
+  const idToken = await GoogleSignIn.signIn(clientId);
+  if (!idToken) return false;
+  setTokens(await send('POST', '/api/auth/google', { body: { idToken } }));
+  return true;
 }
 
 export function signOut(): void {

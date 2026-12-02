@@ -1326,6 +1326,38 @@
         }
       }
     },
+    "/api/auth/google": {
+      "post": {
+        "tags": [
+          "ExternalLogins"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoogleTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "404": {
+            "description": "Not Found"
+          },
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccessTokenResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/decks": {
       "get": {
         "tags": [
@@ -2547,12 +2579,19 @@
       },
       "AppConfigResponse": {
         "required": [
-          "minimumVersion"
+          "minimumVersion",
+          "googleClientId"
         ],
         "type": "object",
         "properties": {
           "minimumVersion": {
             "type": "string"
+          },
+          "googleClientId": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -3868,6 +3907,20 @@
           "foil",
           "etched"
         ]
+      },
+      "GoogleTokenRequest": {
+        "required": [
+          "idToken"
+        ],
+        "type": "object",
+        "properties": {
+          "idToken": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
       },
       "HttpValidationProblemDetails": {
         "type": "object",

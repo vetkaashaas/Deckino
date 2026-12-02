@@ -57,6 +57,7 @@ public static class AccountEndpoints
         // The bearer token handler writes the token pair, so the endpoints' return types don't name it.
         auth.MapPost("/token", TokenAsync).RequireRateLimiting(LoginLimit).Produces<AccessTokenResponse>();
         auth.MapPost("/refresh", RefreshAsync).Produces<AccessTokenResponse>();
+        auth.MapPost("/google", ExternalLogins.GoogleTokenAsync).RequireRateLimiting(LoginLimit).Produces<AccessTokenResponse>();
     }
 
     // The response is the same whether or not the email already has an account, as long as the username and
@@ -175,7 +176,7 @@ public static class AccountEndpoints
     }
 
     // { tokenType, accessToken, expiresIn, refreshToken }, written by the bearer token handler.
-    private static async Task<SignInHttpResult> BearerSignInAsync(SignInManager<User> signIn, User user) =>
+    internal static async Task<SignInHttpResult> BearerSignInAsync(SignInManager<User> signIn, User user) =>
         TypedResults.SignIn(await signIn.CreateUserPrincipalAsync(user), authenticationScheme: IdentityConstants.BearerScheme);
 
     // A new username or password gives the account a new security stamp, which ends every session made before it.

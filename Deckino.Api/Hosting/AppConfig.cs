@@ -12,8 +12,11 @@ public static class AppConfig
     {
         // Older apps show "Update Deckino". Raised (Railway variable App__MinimumVersion) only when an endpoint an
         // old app uses is finally removed.
+        // GoogleClientId: the website's Google client, which the app names as its serverClientId so Google's ID token
+        // is for it (ExternalLogins.GoogleTokenAsync). Null when Google sign-in isn't set up: the app hides its button.
         app.MapGet("/api/app/config", (IConfiguration configuration) =>
-            new AppConfigResponse(configuration["App:MinimumVersion"] ?? "0.0.0"));
+            new AppConfigResponse(configuration["App:MinimumVersion"] ?? "0.0.0",
+                configuration["Authentication:Google:ClientId"] is { Length: > 0 } google ? google : null));
 
         // Android App Links: the app may open deckino.com links when it is signed with one of these keys (Railway
         // variable App__AndroidCertFingerprints, SHA-256 fingerprints separated by commas). None set: no app may.
@@ -49,4 +52,4 @@ public static class AppConfig
     }
 }
 
-public record AppConfigResponse(string MinimumVersion);
+public record AppConfigResponse(string MinimumVersion, string? GoogleClientId);

@@ -1,7 +1,12 @@
 using System.Security.Claims;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.IdentityModel.JsonWebTokens;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
+using Microsoft.IdentityModel.Tokens;
 
 namespace Deckino.Api.Accounts;
 
@@ -13,7 +18,11 @@ namespace Deckino.Api.Accounts;
 // answer from another site, so its callback must stay outside /api (WebSecurity refuses cross-site API posts).
 // The handler stores the provider's identity in Identity's external cookie and sends the browser to
 // /api/account/external/callback, which signs in to the Deckino account with that login, or with that email, or a
-// new one. The app's sign-in (bearer tokens) doesn't use this.
+// new one.
+// The app signs in with Google natively instead (Android's Credential Manager sheet): it sends the ID token Google gave
+// it to POST /api/auth/google (GoogleTokenAsync), which finds or makes the account the same way and answers with a
+// token pair. The token is issued to the website's client ID (the app asks for it as its serverClientId, from
+// /api/app/config), so Authentication:Google:ClientId is the only setting.
 public static partial class ExternalLogins
 {
     private const string EmailVerified = "email_verified";
@@ -79,22 +88,80 @@ public static partial class ExternalLogins
         await http.SignOutAsync(IdentityConstants.ExternalScheme); // one use
         if (info is null) return Failed("external");
 
-        // Signed in with this provider before.
-        var result = await signIn.ExternalLoginSignInAsync(info.LoginProvider, info.ProviderKey, isPersistent: true, bypassTwoFactor: true);
-        if (result.Succeeded) return Results.LocalRedirect(SafeReturnTo(returnTo));
-        if (result.IsLockedOut || result.IsNotAllowed) return Failed("external");
-
-        var email = info.Principal.FindFirstValue(ClaimTypes.Email)?.Trim();
         // Apple only hands out addresses it has verified (its relay addresses too); Google says so per address.
         var verified = info.LoginProvider != GoogleProvider
             || string.Equals(info.Principal.FindFirstValue(EmailVerified), "true", StringComparison.OrdinalIgnoreCase);
-        if (string.IsNullOrEmpty(email) || !verified) return Failed("external-email");
+        var (user, error) = await FindOrCreateAsync(info, info.Principal.FindFirstValue(ClaimTypes.Email), verified,
+            info.Principal.FindFirstValue(ClaimTypes.Name), users, signIn, log);
+        if (user is null) return Failed(error!);
+        await signIn.SignInAsync(user, isPersistent: true, info.LoginProvider);
+        return Results.LocalRedirect(SafeReturnTo(returnTo));
+    }
+
+    // The app's Google sign-in: the ID token from Android's Credential Manager for a token pair.
+    internal static async Task<Results<SignInHttpResult, ProblemHttpResult, NotFound>> GoogleTokenAsync(
+        GoogleTokenRequest request, IConfiguration configuration, UserManager<User> users, SignInManager<User> signIn,
+        ILogger<User> log)
+    {
+        if (configuration["Authentication:Google:ClientId"] is not { Length: > 0 } clientId) return TypedResults.NotFound();
+
+        // Signed by Google, for Deckino's client ID, not expired. ponytail: no nonce, so a token Google issued to
+        // Deckino could be replayed within its hour; add one (from the API, checked here) if tokens ever leak.
+        var check = await new JsonWebTokenHandler().ValidateTokenAsync(request.IdToken ?? "", new TokenValidationParameters
+        {
+            ConfigurationManager = GoogleKeys,
+            ValidIssuers = ["https://accounts.google.com", "accounts.google.com"],
+            ValidAudience = clientId,
+        });
+        if (!check.IsValid || check.ClaimsIdentity.FindFirst("sub")?.Value is not { Length: > 0 } subject)
+        {
+            log.LogWarning(check.Exception, "A Google ID token from the app was refused");
+            return Problem(ExternalProblem);
+        }
+
+        var claims = check.ClaimsIdentity;
+        var verified = string.Equals(claims.FindFirst("email_verified")?.Value, "true", StringComparison.OrdinalIgnoreCase);
+        var (user, error) = await FindOrCreateAsync(new UserLoginInfo(GoogleProvider, subject, GoogleProvider),
+            claims.FindFirst("email")?.Value, verified, claims.FindFirst("name")?.Value, users, signIn, log);
+        if (user is null) return Problem(error == "external-email" ? EmailProblem : ExternalProblem);
+        return await AccountEndpoints.BearerSignInAsync(signIn, user);
+
+        static ProblemHttpResult Problem((string Message, int Status) problem) =>
+            TypedResults.Problem(problem.Message, statusCode: problem.Status);
+    }
+
+    // The website's wording for the same failures (Deckino.Web LoginPage).
+    private static readonly (string, int) ExternalProblem =
+        ("We couldn't sign you in with that account. Try again, or sign in with your email.", StatusCodes.Status401Unauthorized);
+    private static readonly (string, int) EmailProblem =
+        ("That account has no verified email address to sign in with. Sign in with your email instead.", StatusCodes.Status403Forbidden);
+
+    // Google's signing keys, fetched once and refreshed as Google rotates them.
+    private static readonly ConfigurationManager<OpenIdConnectConfiguration> GoogleKeys = new(
+        "https://accounts.google.com/.well-known/openid-configuration",
+        new OpenIdConnectConfigurationRetriever(), new HttpDocumentRetriever());
+
+    // The account already holding this login, else the one with this (verified) email, linked now, else a new one.
+    // The error is the login page's ?error= code.
+    private static async Task<(User? User, string? Error)> FindOrCreateAsync(UserLoginInfo login, string? email,
+        bool verified, string? name, UserManager<User> users, SignInManager<User> signIn, ILogger log)
+    {
+        // Signed in with this provider before.
+        if (await users.FindByLoginAsync(login.LoginProvider, login.ProviderKey) is { } linked)
+        {
+            return await users.IsLockedOutAsync(linked) || !await signIn.CanSignInAsync(linked)
+                ? (null, "external")
+                : (linked, null);
+        }
+
+        email = email?.Trim();
+        if (string.IsNullOrEmpty(email) || !verified) return (null, "external-email");
 
         var user = await users.FindByEmailAsync(email);
         if (user is null)
         {
-            user = await CreateAsync(users, email, info.Principal.FindFirstValue(ClaimTypes.Name));
-            if (user is null) return Failed("external");
+            user = await CreateAsync(users, email, name);
+            if (user is null) return (null, "external");
         }
         else if (!user.EmailConfirmed)
         {
@@ -105,15 +172,14 @@ public static partial class ExternalLogins
             if (await users.HasPasswordAsync(user)) await users.RemovePasswordAsync(user);
         }
 
-        var added = await users.AddLoginAsync(user, info);
+        var added = await users.AddLoginAsync(user, login);
         if (!added.Succeeded)
         {
-            log.LogWarning("Adding the {Provider} login to user {UserId} failed: {Errors}", info.LoginProvider, user.Id,
+            log.LogWarning("Adding the {Provider} login to user {UserId} failed: {Errors}", login.LoginProvider, user.Id,
                 string.Join(" ", added.Errors.Select(e => e.Code)));
-            return Failed("external");
+            return (null, "external");
         }
-        await signIn.SignInAsync(user, isPersistent: true, info.LoginProvider);
-        return Results.LocalRedirect(SafeReturnTo(returnTo));
+        return (user, null);
     }
 
     private const string GoogleProvider = "Google";
@@ -153,3 +219,5 @@ public static partial class ExternalLogins
 
     private static IResult Failed(string error) => Results.LocalRedirect($"/login?error={error}");
 }
+
+public record GoogleTokenRequest(string? IdToken);

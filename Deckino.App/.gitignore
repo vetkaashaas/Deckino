@@ -44,3 +44,6 @@ example
 
 # E2E (scripts/app-e2e.ps1)
 e2e-results/
+
+# Local Expo modules: Gradle output
+/modules/*/android/build

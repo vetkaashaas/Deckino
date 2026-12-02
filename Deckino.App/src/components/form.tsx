@@ -1,7 +1,6 @@
 import { useState, type ReactNode, type Ref } from 'react';
 import {
   KeyboardAvoidingView,
-  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -11,8 +10,11 @@ import {
   type TextInputProps,
 } from 'react-native';
 import { Image } from 'expo-image';
+import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { signInWithGoogle } from '@/api/account';
+import { useGoogleClientId } from '@/api/app-config';
 import { ApiError } from '@/api/client';
 import { showDialog } from '@/components/dialog';
 import { Icon } from '@/components/icon';
@@ -134,35 +136,37 @@ export function Field({
 }
 
 /**
- * Google and Apple sign-in above the email form, then "or". Apple only on iOS (its own rule: offer it where it's
- * native). Placeholders until the API takes their tokens.
+ * Google sign-in above the email form, then "or". Signed in, the screen closes, as after the email form. Hidden when
+ * the API has no Google client or the build has no sign-in sheet (iOS, which gets Apple too, comes later).
  */
 export function OAuthButtons() {
-  // ponytail: "coming soon" alert, wire expo-auth-session (Google) / expo-apple-authentication when the API is ready
-  const soon = () => showDialog('Coming soon', 'For now, use your email.');
-  // TEMP: Apple on Android too, to preview the iOS layout. Back to `Platform.OS === 'ios'` before release.
-  const apple = Platform.OS === 'ios' || __DEV__;
+  const router = useRouter();
+  const clientId = useGoogleClientId();
+  const [busy, setBusy] = useState(false);
+  if (!clientId) return null;
+
+  async function google(id: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (await signInWithGoogle(id)) router.back();
+    } catch (error) {
+      // The API's answers say what to do; the sheet's own errors (no network, a setup problem) are for developers.
+      const message = error instanceof ApiError ? error.message : "Couldn't reach Google. Try again, or sign in with your email.";
+      showDialog("Couldn't sign in", __DEV__ && !(error instanceof ApiError) ? `${message}\n\n${String(error)}` : message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <View style={styles.oauth}>
-      {/* Side by side when both show, so the short names; Google alone (Android) gets the whole row. */}
-      <View style={styles.oauthRow}>
-        <Button
-          label={apple ? 'Google' : 'Continue with Google'}
-          variant="secondary"
-          leading={<Image source={require('../../assets/images/brand/google-g.svg')} style={styles.oauthLogo} />}
-          onPress={soon}
-          style={styles.oauthButton}
-        />
-        {apple ? (
-          <Button
-            label="Apple"
-            variant="secondary"
-            leading={<Image source={require('../../assets/images/brand/apple-logo.svg')} style={styles.oauthLogo} />}
-            onPress={soon}
-            style={styles.oauthButton}
-          />
-        ) : null}
-      </View>
+      <Button
+        label={busy ? 'Signing in…' : 'Continue with Google'}
+        variant="secondary"
+        leading={<Image source={require('../../assets/images/brand/google-g.svg')} style={styles.oauthLogo} />}
+        onPress={() => void google(clientId)}
+      />
       <View style={styles.or}>
         <View style={styles.rule} />
         <Text style={[type.label, { color: colors.textDim }]}>or</Text>
@@ -224,8 +228,6 @@ const styles = StyleSheet.create({
   actions: { gap: 12 },
   field: { gap: 6 },
   oauth: { gap: 12 },
-  oauthRow: { flexDirection: 'row', gap: 12 },
-  oauthButton: { flex: 1 },
   oauthLogo: { width: 20, height: 20 },
   or: { flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 4 },
   rule: { flex: 1, height: 1, backgroundColor: colors.glassBorder },

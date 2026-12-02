@@ -1669,6 +1669,52 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/google": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["GoogleTokenRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AccessTokenResponse"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/decks": {
         parameters: {
             query?: never;
@@ -2894,6 +2940,7 @@ export interface components {
         };
         AppConfigResponse: {
             minimumVersion: string;
+            googleClientId: null | string;
         };
         AppliedChange: {
             /** Format: uuid */
@@ -3213,6 +3260,9 @@ export interface components {
         };
         /** @enum {unknown} */
         Finish: "nonfoil" | "foil" | "etched";
+        GoogleTokenRequest: {
+            idToken: null | string;
+        };
         HttpValidationProblemDetails: {
             type?: null | string;
             title?: null | string;
@@ -3528,6 +3578,7 @@ export type DeckSummary = components['schemas']['DeckSummary'];
 export type DeleteAccountRequest = components['schemas']['DeleteAccountRequest'];
 export type EmailRequest = components['schemas']['EmailRequest'];
 export type Finish = components['schemas']['Finish'];
+export type GoogleTokenRequest = components['schemas']['GoogleTokenRequest'];
 export type HttpValidationProblemDetails = components['schemas']['HttpValidationProblemDetails'];
 export type ImportBinderRequest = components['schemas']['ImportBinderRequest'];
 export type ImportLine = components['schemas']['ImportLine'];

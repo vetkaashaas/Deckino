@@ -6,7 +6,7 @@ import { Link } from 'react-router'
 // code actually does (Mailgun, Railway, the opt-in training photos, one login cookie): change them with it.
 const CONTACT = 'hello@deckino.com'
 const JURISDICTION = 'the Republic of South Africa'
-const UPDATED = '24 November 2026'
+const UPDATED = '2 December 2026'
 
 function Page({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -58,7 +58,8 @@ export function PrivacyPage() {
         <List.Item>
           <b>Technical information.</b> Like most web services, our servers record IP addresses, request times and
           pages requested, to keep the Service secure (for example, to limit repeated login attempts) and to fix
-          problems.
+          problems. Test versions of the app also send their error and diagnostic logs, with your account, while you
+          are signed in.
         </List.Item>
       </List>
 
@@ -140,6 +141,66 @@ export function PrivacyPage() {
       <H>Contact</H>
       <P>
         Questions about privacy: <Mail />.
+      </P>
+    </Page>
+  )
+}
+
+// /delete-account: the page Google Play's data safety form links to. It must show the steps and what is kept
+// without signing in, so it can't be the account page itself.
+export function DeleteAccountPage() {
+  return (
+    <Page title="Delete your Deckino account">
+      <P>You can delete your Deckino account and its data yourself at any time, in the app or on the website.</P>
+
+      <H>In the Deckino app</H>
+      <List type="ordered" spacing="xs">
+        <List.Item>Open Deckino and sign in.</List.Item>
+        <List.Item>Tap the round button with your initial at the top of the screen to open Profile.</List.Item>
+        <List.Item>Tap Delete account, then confirm.</List.Item>
+      </List>
+
+      <H>On the website</H>
+      <List type="ordered" spacing="xs">
+        <List.Item>
+          <Anchor component={Link} to="/login?returnTo=%2Faccount">
+            Sign in
+          </Anchor>{' '}
+          at deckino.com.
+        </List.Item>
+        <List.Item>
+          Open{' '}
+          <Anchor component={Link} to="/account">
+            Account
+          </Anchor>
+          .
+        </List.Item>
+        <List.Item>Click Delete account, then confirm.</List.Item>
+      </List>
+      <P>
+        Can't sign in? Email <Mail /> from the address on your account and we'll delete it for you.
+      </P>
+
+      <H>What is deleted</H>
+      <P>
+        Straight away and permanently: your account (email address, username, password and any Google or Apple
+        sign-in link), your decks, binders, collection, wishlist and settings, and any public deck or binder links.
+      </P>
+
+      <H>What is kept</H>
+      <List spacing="xs">
+        <List.Item>
+          Card photos you chose to share to improve the scanner are kept as training data, with nothing that connects
+          them to you.
+        </List.Item>
+        <List.Item>Server logs are kept for a limited period, then deleted.</List.Item>
+        <List.Item>Database backups are overwritten on a rolling schedule.</List.Item>
+      </List>
+
+      <H>Deleting only some data</H>
+      <P>
+        You don't have to delete your account to remove data: you can delete any deck, binder or card, and turn off
+        photo sharing in the app under Profile, Privacy, Help improve recognition.
       </P>
     </Page>
   )

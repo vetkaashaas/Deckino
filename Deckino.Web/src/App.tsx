@@ -21,7 +21,7 @@ import ImportPage from './import/ImportPage'
 import DeckSearch from './decks/DeckSearch'
 import PublicDeckPage from './decks/PublicDeckPage'
 import Landing from './landing/Landing'
-import { PrivacyPage, TermsPage } from './legal/Legal'
+import { DeleteAccountPage, PrivacyPage, TermsPage } from './legal/Legal'
 import { FanContentNotice } from './components/FanContentNotice'
 import MyDecks from './decks/MyDecks'
 import PlaytestPage from './goldfish/PlaytestPage'
@@ -179,6 +179,7 @@ function Shell() {
         <Route path="/about" element={<Landing />} />
         <Route path="/privacy" element={<PrivacyPage />} />
         <Route path="/terms" element={<TermsPage />} />
+        <Route path="/delete-account" element={<DeleteAccountPage />} />
         {Styleguide && <Route path="/styleguide" element={<Styleguide />} />}
         <Route path="/admin" element={<AdminPage />} />
         <Route path="/" element={account ? <Dashboard account={account} /> : account === null ? <Landing /> : null} />

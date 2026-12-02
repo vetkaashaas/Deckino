@@ -37,7 +37,8 @@ export function DeckTile({
       accessibilityRole="button"
       style={({ pressed }) => [{ width }, styles.tile, pressed && styles.pressed]}
     >
-      <View style={styles.art}>
+      {/* The tile's width, not a stretch: with only an aspect ratio, Android drew the art 8dp short of the tile. */}
+      <View style={[styles.art, { width }]}>
         {deck.cover ? (
           <Image source={{ uri: deck.cover }} style={StyleSheet.absoluteFill} contentFit="cover" transition={150} />
         ) : (

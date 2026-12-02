@@ -17,7 +17,7 @@ import { formatPrice } from '@/components/card-visuals';
 import { GroupRow } from '@/components/copy-row';
 import { Icon } from '@/components/icon';
 import { attempt, showToast } from '@/components/toast';
-import { Backdrop, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
+import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
 import { setPreferences, usePreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
 
@@ -31,7 +31,7 @@ export default function BinderScreen() {
       <Backdrop />
       <Stack.Screen
         options={{
-          title: binder.data?.name ?? '',
+          title: binder.data?.name ?? LATER_TITLE,
           headerRight: () => (
             <Pressable
               onPress={() => router.push(`/binder/${id}/settings`)}
@@ -233,7 +233,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: 'rgba(242, 210, 122, 0.35)',
   },
-  bannerAction: { fontFamily: fonts.body, fontSize: 15, fontWeight: '700', color: colors.warning },
+  bannerAction: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.warning },
   tools: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   searchBox: {
     flex: 1,

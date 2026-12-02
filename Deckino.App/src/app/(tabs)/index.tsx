@@ -15,7 +15,7 @@ import { DeckTile } from '@/components/deck-tile';
 import { Icon } from '@/components/icon';
 import { Pager, usePager } from '@/components/pager';
 import { MoverRow } from '@/components/price-mover';
-import { Avatar, Button, Screen, usePullToRefresh } from '@/components/ui';
+import { Avatar, Backdrop, Button, Screen, usePullToRefresh } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { colors, fonts, gradients, radius, type } from '@/theme';
 
@@ -41,7 +41,7 @@ function Dashboard() {
   if (noCards) {
     // The first scan and the decks take the room, so the top three movers, and the page scrolls.
     return (
-      <Screen title={username ? `Hi, ${username}` : 'Home'}>
+      <Screen title="Home">
         {/* Fades out under the title rather than cutting off (Android only; iOS ignores it). React Native fades the edge
             even at the top of the scroll, so the content starts below the fade (styles.scroll). */}
         <ScrollView contentContainerStyle={styles.scroll} refreshControl={refreshControl} fadingEdgeLength={{ start: FADE, end: 0 }}>
@@ -55,7 +55,7 @@ function Dashboard() {
 
   // The value stays put; the movers below it fill the rest of the screen and scroll on their own, a page at a time.
   return (
-    <Screen title={username ? `Hi, ${username}` : 'Home'}>
+    <Screen title="Home">
       <View style={styles.dashboard}>
         <CollectionValue onPress={() => router.navigate('/collection')} line />
         <Movers refresh={refresh} />
@@ -175,7 +175,6 @@ function FirstScan() {
   const router = useRouter();
   return (
     <View style={styles.firstScan}>
-      <View style={styles.firstScanGlow} pointerEvents="none" />
       <View style={styles.scanIcon}>
         <Icon name="document_scanner" size={36} tintColor={colors.text} />
       </View>
@@ -238,7 +237,7 @@ function Welcome() {
   const router = useRouter();
   return (
     <View style={styles.container}>
-      <View style={styles.glow} pointerEvents="none" />
+      <Backdrop />
       <SafeAreaView style={styles.safe} edges={['top']}>
         {/* Spread over a tall phone, scrolling on a short one so the buttons are never hidden. */}
         <ScrollView contentContainerStyle={styles.content}>
@@ -256,16 +255,11 @@ function Welcome() {
           </View>
 
           <View style={styles.actions}>
-            <Pressable
-              accessibilityRole="button"
-              style={({ pressed }) => [styles.cta, pressed && styles.ctaPressed]}
-              onPress={() => router.navigate('/scan')}
-            >
-              <Icon name="document_scanner" size={22} tintColor={colors.text} />
-              <Text style={styles.ctaLabel}>Start scanning</Text>
+            <Button label="Start scanning" icon="document_scanner" onPress={() => router.navigate('/scan')} />
+            <Text style={[type.label, styles.center]}>No account needed to scan</Text>
+            <Pressable onPress={() => router.push('/sign-in')} accessibilityRole="button" hitSlop={8} style={styles.signIn}>
+              <Text style={styles.signInLabel}>Sign in to keep your cards</Text>
             </Pressable>
-            <Button label="Sign in to keep your cards" variant="secondary" onPress={() => router.push('/sign-in')} />
-            <Text style={[type.label, styles.center]}>No account needed to scan.</Text>
           </View>
         </ScrollView>
       </SafeAreaView>
@@ -284,7 +278,7 @@ const styles = StyleSheet.create({
   movers: { paddingBottom: 16 },
   more: { marginVertical: 16 },
   sectionHeader: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'baseline', justifyContent: 'space-between', gap: 12 },
-  link: { fontFamily: fonts.body, fontSize: 14, fontWeight: '600', color: colors.violet },
+  link: { fontFamily: fonts.body, fontSize: 14, fontWeight: '600', color: colors.lavender },
   toggle: { flexDirection: 'row', gap: 16 },
   toggleLabel: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.textDim },
   // The row scrolls to the screen's edges, its first tile in line with the rest of the page.
@@ -300,12 +294,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.lg,
     backgroundColor: colors.surface,
     borderWidth: 1,
-    borderColor: 'rgba(176, 89, 255, 0.35)',
-    overflow: 'hidden',
-  },
-  firstScanGlow: {
-    ...StyleSheet.absoluteFill,
-    experimental_backgroundImage: `radial-gradient(circle at 50% 0%, rgba(121, 17, 203, 0.55) 0%, rgba(22, 13, 31, 0) 70%)`,
+    borderColor: colors.glassBorder,
   },
   scanIcon: {
     width: 76,
@@ -314,18 +303,13 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     borderRadius: radius.pill,
     experimental_backgroundImage: gradients.brandDiagonal,
-    boxShadow: '0 8px 28px rgba(176, 89, 255, 0.55)',
     marginBottom: 4,
   },
-  firstScanTitle: { fontFamily: fonts.heading, fontSize: 26, fontWeight: '800', color: colors.text, textAlign: 'center' },
+  firstScanTitle: { fontFamily: fonts.heading, fontSize: 26, fontWeight: '600', color: colors.text, textAlign: 'center' },
   firstScanBody: { ...type.body, color: colors.textMuted, textAlign: 'center', maxWidth: 300, marginBottom: 8 },
   stretch: { alignSelf: 'stretch' },
 
   container: { flex: 1, backgroundColor: colors.background },
-  glow: {
-    ...StyleSheet.absoluteFill,
-    experimental_backgroundImage: `radial-gradient(circle at 50% 38%, rgba(121, 17, 203, 0.35) 0%, rgba(176, 89, 255, 0.10) 40%, rgba(11, 6, 16, 0) 70%)`,
-  },
   safe: { flex: 1 },
   content: { flexGrow: 1, gap: 24, paddingHorizontal: 24, paddingBottom: 24 },
   topBar: { alignItems: 'flex-end', paddingTop: 8 },
@@ -335,17 +319,7 @@ const styles = StyleSheet.create({
   logo: { width: 320, height: 320 * (396.58 / 1200) },
   tagline: { color: colors.textMuted, fontSize: 17, lineHeight: 25, textAlign: 'center', maxWidth: 300 },
   actions: { gap: 12 },
-  cta: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 10,
-    height: 56,
-    borderRadius: radius.pill,
-    experimental_backgroundImage: gradients.brand,
-    boxShadow: '0 8px 24px rgba(121, 17, 203, 0.45)',
-  },
-  ctaPressed: { opacity: 0.85, transform: [{ scale: 0.98 }] },
-  ctaLabel: { color: colors.text, fontSize: 17, fontWeight: '700', letterSpacing: 0.2 },
+  signIn: { alignItems: 'center', paddingVertical: 8 },
+  signInLabel: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.lavender },
   center: { textAlign: 'center' },
 });

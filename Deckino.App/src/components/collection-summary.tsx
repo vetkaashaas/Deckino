@@ -95,20 +95,18 @@ export function WishlistRow() {
 }
 
 const styles = StyleSheet.create({
-  // No box (a box with a glow read as a credit card): the value is the page's headline, with a soft shine, and on Home a
-  // brand line under it that fades out.
+  // No box (a box with a glow read as a credit card): the value is the page's headline, and on Home a brand line under
+  // it that fades out.
   panel: { gap: 6, paddingTop: 4 },
   pressed: { opacity: 0.7 },
   top: { flexDirection: 'row', alignItems: 'center', gap: 2 },
   value: {
     fontFamily: fonts.heading,
     fontSize: 46,
-    fontWeight: '800',
+    fontWeight: '600',
     color: colors.text,
     letterSpacing: -0.5,
     lineHeight: 52,
-    textShadowColor: 'rgba(176, 89, 255, 0.55)',
-    textShadowRadius: 18,
   },
   line: {
     height: 2,

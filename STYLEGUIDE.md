@@ -12,7 +12,7 @@ The brand is one deep, vivid purple, taken from the app icon. No pink: it was th
 
 | Token | Value | Use |
 | --- | --- | --- |
-| `purple` | `#7911CB` | The brand colour. Fills: main buttons, the active tab, toggles, the front of the welcome card fan. |
+| `purple` | `#7911CB` | The brand colour. Fills: main buttons (solid in the app), the active tab, toggles, the front of the welcome card fan. |
 | `purpleDeep` | `#440780` | The dark end of the brand gradient. Never alone on the dark background (it disappears there). |
 | `violet` | `#B059FF` | The bright accent, for what must stand out on the dark background: selected borders, the scanner's "reading" frame, "on your wishlist", the wordmark's light end. 5:1 on `background`. |
 | `lavender` | `#C79BF2` | Links, icons beside list rows, counts, spinners. Calmer than violet. |
@@ -46,13 +46,14 @@ special and bonus `#B28FE0`.
 Brand tints are the brand colours at low opacity over the background, not new colours:
 
 - Icon tiles and info boxes: `rgba(121, 17, 203, 0.18)` (purple), a little stronger (`0.22`–`0.35`) for a selected item.
-- Coloured shadows under brand fills: `rgba(121, 17, 203, 0.40)`.
+- Coloured shadows: in the app only under the Scan tab's button, the one thing that glows. Card pictures and the
+  welcome card fan get a plain black shadow (`rgba(0, 0, 0, 0.5)`).
 
 ## Gradients and glows
 
 | Name | Value | Use |
 | --- | --- | --- |
-| Brand | `linear-gradient(90deg, #7911CB, #440780)` | Main buttons, bars. |
+| Brand | `linear-gradient(90deg, #7911CB, #440780)` | Bars, the website's main buttons. The app's main buttons are solid `purple`. |
 | Brand diagonal | `linear-gradient(135deg, #7911CB, #440780)` | Tiles and cards (the welcome card, scan badges). |
 | Wordmark | `linear-gradient(90deg, #B059FF, #7911CB)` | The DECKINO logo only: the brand gradient is too dark for type on the background. |
 | Success | `linear-gradient(135deg, #2FB57A, #5BE3A1)` | |
@@ -61,9 +62,8 @@ Brand tints are the brand colours at low opacity over the background, not new co
 
 Every page in the app has a soft wash of purple from the top (`Backdrop` in `Deckino.App/src/components/ui.tsx`):
 `linear-gradient(180deg, rgba(121, 17, 203, 0.14) 0%, rgba(121, 17, 203, 0) 55%)` over `background`. Linear and
-faint: the dark radial glows it replaced showed in visible steps (banding) on OLED phones. Each tab page's title has
-the mark before it (`TitleStar`, same file): 26 pt, filled with the wordmark's colours on the diagonal. The Toolbox,
-on desktop screens, keeps a quiet ambient glow:
+faint: the dark radial glows it replaced showed in visible steps (banding) on OLED phones. No other glows or radial
+washes behind content. The Toolbox, on desktop screens, keeps a quiet ambient glow:
 
 ```css
 radial-gradient(circle at 15% 0%, rgba(121, 17, 203, 0.16) 0%, rgba(11, 6, 16, 0) 55%),
@@ -74,8 +74,8 @@ radial-gradient(circle at 100% 30%, rgba(176, 89, 255, 0.07) 0%, rgba(11, 6, 16,
 
 - **Wordmark**: `Deckino.App/assets/images/brand/logo-original.svg`, filled with the wordmark gradient.
   `logo-white.svg` is the all-white version, for over the camera (the Scan screen), photos or brand fills.
-- **Mark** (the four-pointed star): `icon-white.svg`, white on a brand fill; on the background, before a tab page's
-  title, in the wordmark gradient.
+- **Mark** (the four-pointed star): `icon-white.svg`, white on a brand fill. In the app it stays in the Scan button and
+  the loading spinner, not beside titles.
 - **App icon**: the white mark on `linear-gradient(135deg, #7911CB, #440780)` with a soft `#8D2BDB` glow behind the
   mark (centre at 50% across, 45% down, fading out by 60% of the way to the far corner). Files:
   `assets/images/icon.png`, `android-icon-background.png` (the background alone) and `android-icon-foreground.png`
@@ -85,13 +85,14 @@ radial-gradient(circle at 100% 30%, rgba(176, 89, 255, 0.07) 0%, rgba(11, 6, 16,
 
 | Role | Font | App size / weight |
 | --- | --- | --- |
-| Title | Bricolage Grotesque | 28 / 800 |
-| Heading | Bricolage Grotesque | 20 / 700 |
+| Title | Bricolage Grotesque | 28 / 600 |
+| Heading | Bricolage Grotesque | 20 / 600 |
 | Body | Lexend | 15 / 400, line height 22 |
 | Label | Lexend | 13 / 500, `textMuted` |
 | Caption | Lexend | 12 / 400, `textDim` |
 
-Links and text buttons: Lexend 15 / 600–700 in `lavender`.
+Links and text buttons: Lexend 15 / 600 in `lavender`. In the app nothing is heavier than 600: hierarchy comes from
+size and colour, and labels are in sentence case, never uppercase with wide tracking.
 
 ## Shape
 

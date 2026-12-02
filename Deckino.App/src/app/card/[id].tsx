@@ -21,7 +21,7 @@ import { finishLabel } from '@/components/card-sheet';
 import { CardImage, formatPrice, ManaCost, RulesText, SetSymbol } from '@/components/card-visuals';
 import { PriceChart } from '@/components/price-chart';
 import { PrintingButton } from '@/components/printing-picker';
-import { Backdrop, Button, ErrorState, Skeleton } from '@/components/ui';
+import { Backdrop, LATER_TITLE, Button, ErrorState, Skeleton } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
 
@@ -32,7 +32,7 @@ export default function CardScreen() {
   return (
     <View style={styles.screen}>
       <Backdrop />
-      <Stack.Screen options={{ title: card.data?.name ?? '' }} />
+      <Stack.Screen options={{ title: card.data?.name ?? LATER_TITLE }} />
       {card.isPending ? (
         <View style={styles.content}>
           <Skeleton style={styles.heroSkeleton} />
@@ -91,7 +91,8 @@ function CardDetails({ card }: { card: CardDetail }) {
           </View>
           {side.typeLine ? <Text style={type.label}>{side.typeLine}</Text> : null}
           {side.oracleText ? <RulesText text={side.oracleText} /> : null}
-          {side.flavorText ? <Text style={[type.body, styles.flavor]}>{side.flavorText}</Text> : null}
+          {/* Scryfall marks italics with asterisks (the attribution); all of it is in italics here. */}
+          {side.flavorText ? <Text style={[type.body, styles.flavor]}>{side.flavorText.replaceAll('*', '')}</Text> : null}
           {side.power !== null && side.toughness !== null ? (
             <Text style={styles.stat}>
               {side.power}/{side.toughness}
@@ -323,13 +324,7 @@ function CarouselCard({
         {sharp ? <CardImage uri={sharp} name={name} transition={200} style={styles.sharp} /> : null}
       </Pressable>
       <Animated.View style={[styles.caption, captionLook]}>
-        <SetSymbol
-          setCode={printing.setCode}
-          rarity={printing.rarity}
-          size={28}
-          withCode
-          detail={`#${printing.collectorNumber} · ${place}`}
-        />
+        <SetSymbol setCode={printing.setCode} rarity={printing.rarity} size={28} withCode detail={place} />
       </Animated.View>
     </Animated.View>
   );
@@ -350,9 +345,9 @@ const capitalize = (value: string) => value.charAt(0).toUpperCase() + value.slic
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   content: { padding: 20, gap: 16, paddingBottom: 48 },
-  hero: { boxShadow: '0 16px 40px rgba(121, 17, 203, 0.35)', borderRadius: radius.sm },
+  hero: { boxShadow: '0 16px 40px rgba(0, 0, 0, 0.5)', borderRadius: radius.sm },
   single: { width: '72%', alignSelf: 'center' },
-  // Full width (out of the page's padding), with room for the cards' glow, which a horizontal list would clip.
+  // Full width (out of the page's padding), with room for the cards' shadow, which a horizontal list would clip.
   carousel: { marginHorizontal: -20, marginTop: -12, gap: 4 },
   carouselItems: { gap: GAP, paddingTop: 12, paddingBottom: 24 },
   caption: { alignItems: 'center', marginTop: 14 },
@@ -363,7 +358,7 @@ const styles = StyleSheet.create({
   nameRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
   name: { flex: 1 },
   flavor: { fontStyle: 'italic', color: colors.textMuted },
-  stat: { fontFamily: fonts.heading, fontSize: 18, fontWeight: '700', color: colors.text, alignSelf: 'flex-end' },
+  stat: { fontFamily: fonts.heading, fontSize: 18, fontWeight: '600', color: colors.text, alignSelf: 'flex-end' },
   panel: {
     gap: 12,
     padding: 16,
@@ -378,5 +373,5 @@ const styles = StyleSheet.create({
   rule: { height: 1, backgroundColor: colors.glassBorder },
   prices: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 12 },
   price: { width: '50%', gap: 2 },
-  priceValue: { fontFamily: fonts.heading, fontSize: 20, fontWeight: '700', color: colors.text },
+  priceValue: { fontFamily: fonts.heading, fontSize: 20, fontWeight: '600', color: colors.text },
 });

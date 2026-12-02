@@ -7,7 +7,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { getTokens } from '@/api/session';
 import { BrandCard } from '@/components/card-visuals';
-import { Button } from '@/components/ui';
+import { Backdrop, Button } from '@/components/ui';
 import { setPreferences } from '@/preferences';
 import { colors, fonts, type } from '@/theme';
 
@@ -30,7 +30,7 @@ export default function WelcomeScreen() {
 
   return (
     <View style={styles.screen}>
-      <View style={styles.glow} pointerEvents="none" />
+      <Backdrop />
       <SafeAreaView style={styles.content}>
         <Animated.View entering={FadeIn.duration(600)} style={styles.center}>
           <Image
@@ -70,7 +70,7 @@ export default function WelcomeScreen() {
 
 const CARD_WIDTH = 116;
 const CARD_HEIGHT = CARD_WIDTH * (88 / 63); // a Magic card's proportions, 63 x 88 mm
-const FAN_HEIGHT = CARD_HEIGHT + 40; // the tilted side cards and the glow beneath
+const FAN_HEIGHT = CARD_HEIGHT + 40; // the tilted side cards and the shadow beneath
 
 // Three cards fanned out like a hand, Deckino's mark on the front one.
 function Fan({ scale }: { scale: number }) {
@@ -96,12 +96,6 @@ function Fan({ scale }: { scale: number }) {
 
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
-  glow: {
-    ...StyleSheet.absoluteFill,
-    experimental_backgroundImage:
-      'radial-gradient(circle at 50% 38%, rgba(121, 17, 203, 0.42) 0%, rgba(11, 6, 16, 0) 58%), ' +
-      'radial-gradient(circle at 95% 80%, rgba(176, 89, 255, 0.14) 0%, rgba(11, 6, 16, 0) 45%)',
-  },
   content: { flex: 1, paddingHorizontal: 24, paddingTop: 24, paddingBottom: 12, gap: 24 },
   center: { alignItems: 'center' },
   // The SVG viewBox is 1200 x 396.58, including its own padding.
@@ -117,7 +111,7 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(199, 155, 242, 0.35)',
   },
   backMark: { width: 40, height: 40, opacity: 0.25 },
-  front: { overflow: 'hidden', boxShadow: '0 14px 36px rgba(176, 89, 255, 0.45)' },
+  front: { overflow: 'hidden', boxShadow: '0 14px 36px rgba(0, 0, 0, 0.55)' },
   copy: { gap: 8 },
   text: { textAlign: 'center' },
   actions: { gap: 12 },

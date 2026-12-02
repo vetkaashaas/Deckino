@@ -9,7 +9,7 @@ import { ApiError } from '@/api/client';
 import { formatPrice } from '@/components/card-visuals';
 import { GroupRow } from '@/components/copy-row';
 import { Icon } from '@/components/icon';
-import { Backdrop, EmptyState, ErrorState, Skeleton } from '@/components/ui';
+import { Backdrop, LATER_TITLE, EmptyState, ErrorState, Skeleton } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { colors, type } from '@/theme';
 
@@ -42,7 +42,7 @@ export default function PublicBinderScreen() {
       <Backdrop />
       <Stack.Screen
         options={{
-          title: binder?.name ?? '',
+          title: binder?.name ?? LATER_TITLE,
           headerRight: () =>
             binder ? (
               <Pressable

@@ -63,10 +63,10 @@ export default function ProfileScreen() {
         {choice('condition', 'Condition')}
         {choice('language', 'Language')}
         {choice('finish', 'Finish')}
-        <SwitchRow title="Vibrate on scan" value={preferences.haptics} onChange={(haptics) => setPreferences({ haptics })} />
       </Section>
 
       <Section title="Scanner">
+        <SwitchRow title="Vibrate on scan" value={preferences.haptics} onChange={(haptics) => setPreferences({ haptics })} />
         <SwitchRow title="Scan sound" value={preferences.scanSound} onChange={(scanSound) => setPreferences({ scanSound })} />
         {choice('valuableAt', 'Valuable card alert')}
       </Section>
@@ -80,7 +80,7 @@ export default function ProfileScreen() {
           />
         ) : null}
         <Text style={[type.caption, styles.note]}>
-          While you're signed in, sends the photos you scan, with what the scanner thought they were, so we can train it.
+          While you're signed in, the photos you scan go to Deckino with what the scanner thought they were, so we can train it.
           Nothing else leaves your phone: scanning happens on it, and Deckino keeps no scan history. Your settings stay
           on this phone.
         </Text>
@@ -97,7 +97,7 @@ export default function ProfileScreen() {
         </View>
         <View style={styles.divider} />
         <ModelRow kind="extractor" title="Card finder" icon="document_scanner" />
-        <ModelRow kind="artwork" title="Card recognizer" icon="auto_awesome" />
+        <ModelRow kind="artwork" title="Card recognizer" icon="image_search" />
         <View style={styles.divider} />
         {showStyleGuide ? (
           <ListRow title="Server" trailing={<Value text={API_URL.replace(/^https?:\/\//, '')} />} />
@@ -230,7 +230,7 @@ function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon:
   return (
     <>
       <View style={styles.model}>
-        <Icon name={icon} size={18} tintColor={colors.lavender} />
+        <Icon name={icon} size={18} tintColor={colors.textMuted} />
         <View style={styles.flex}>
           <Text style={type.body}>{title}</Text>
           {note ? <Text style={type.caption}>{note}</Text> : null}
@@ -336,8 +336,9 @@ const styles = StyleSheet.create({
   content: { padding: 20, gap: 12, paddingBottom: 48 },
   flex: { flex: 1, gap: 2 },
   panel: {
-    gap: 8,
-    padding: 16,
+    gap: 4,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
     borderRadius: radius.lg,
     backgroundColor: colors.surface,
     borderWidth: 1,
@@ -362,13 +363,13 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.lavender,
   },
-  initialText: { fontFamily: fonts.heading, fontSize: 24, fontWeight: '800', color: colors.text },
+  initialText: { fontFamily: fonts.heading, fontSize: 24, fontWeight: '600', color: colors.text },
   nameSkeleton: { height: 24, width: '60%' },
   stats: { flexDirection: 'row', marginTop: 8 },
   stat: { flex: 1, alignItems: 'center', gap: 2 },
-  statValue: { fontFamily: fonts.heading, fontSize: 20, fontWeight: '700', color: colors.text },
+  statValue: { fontFamily: fonts.heading, fontSize: 20, fontWeight: '600', color: colors.text },
   statSkeleton: { height: 24, width: 56 },
-  section: { marginTop: 12, textTransform: 'uppercase', letterSpacing: 1 },
+  section: { marginTop: 12 },
   note: { paddingHorizontal: 4 },
   brand: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   icon: { width: 44, height: 44, borderRadius: radius.sm },

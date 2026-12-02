@@ -14,7 +14,6 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import Svg, { Defs, LinearGradient, Path, Stop } from 'react-native-svg';
 import Animated, {
   useAnimatedStyle,
   useReducedMotion,
@@ -29,23 +28,11 @@ import { queryClient } from '@/api/query-client';
 import { Icon, type IconName } from '@/components/icon';
 import { colors, fonts, gradients, radius, type } from '@/theme';
 
-// The mark from icon-white.svg (380 × 380; the star itself spans about 52–328).
-const STAR = 'M289.9,56.89l-101.35,35.71,6.41,44.14,57.22-29.32-12.17,62.96,44.14-6.41,5.75-107.08ZM287.65,188.19l-44.1,6.4,29.07,56.32-62.72-11.25,6.41,44.14,106.84,4.82-35.49-100.44ZM185.68,243.19l-57.05,29.39,11.97-63.03-44.12,6.39-5.57,107.17,101.17-35.81-6.4-44.1ZM170.74,140.24l-6.4-44.1-107.48-5.67,36.11,101.27,44.12-6.42-29.7-57.13,63.35,12.06ZM221.08,185.5h0c-1.15-7.95-.34-16.06,2.37-23.62l11.03-30.75-26.75,19.28c-6.42,4.62-13.86,7.63-21.69,8.76l-.33.05c-7.86,1.14-15.89.35-23.38-2.3l-31.26-11.05,19.48,26.6c4.74,6.48,7.82,14.01,8.98,21.96l.02.11c1.14,7.88.35,15.91-2.3,23.41l-10.94,30.94,26.54-19.27c6.45-4.68,13.94-7.72,21.83-8.86l.58-.08c7.65-1.1,15.45-.39,22.76,2.09l30.9,10.46-18.87-25.77c-4.74-6.47-7.82-14.01-8.97-21.95Z';
-
-/** The mark in the wordmark's gradient, before each tab page's title. */
-function TitleStar() {
-  return (
-    <Svg width={26} height={26} viewBox="52 52 276 276">
-      <Defs>
-        <LinearGradient id="titleStar" x1="0" y1="0" x2="1" y2="1">
-          <Stop offset="0" stopColor={colors.violet} />
-          <Stop offset="1" stopColor={colors.purple} />
-        </LinearGradient>
-      </Defs>
-      <Path d={STAR} fill="url(#titleStar)" />
-    </Svg>
-  );
-}
+/**
+ * The title of a page whose name arrives later (a card, a deck). A space, not '': on Android, react-native-screens
+ * moves a header title that was ever empty 8dp closer to the back arrow, for good, so it sat apart from other pages'.
+ */
+export const LATER_TITLE = ' ';
 
 /**
  * Every page's background: a soft wash of the brand purple from the top, gone by the middle. Linear and faint: the
@@ -68,13 +55,10 @@ export function Screen({ title, children }: { title: string; children: ReactNode
       <Backdrop />
       <SafeAreaView style={styles.safe} edges={['top']}>
         <View style={styles.topBar}>
-          {/* Shrinks before it cuts off (a long username in Home's greeting). */}
-          <View style={styles.heading}>
-            <TitleStar />
-            <Text style={[type.title, styles.title]} accessibilityRole="header" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
-              {title}
-            </Text>
-          </View>
+          {/* Shrinks before it cuts off (a large system font size). */}
+          <Text style={[type.title, styles.title]} accessibilityRole="header" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
+            {title}
+          </Text>
           <Avatar />
         </View>
         {offline ? (
@@ -133,7 +117,7 @@ export function Button({
   return (
     <Pressable
       // A new view when the variant changes (a bar swapping Move for Scan): Android crashed adding a gradient to a
-      // button already on screen (LinearGradient IllegalArgumentException, RN 0.86).
+      // button already on screen (LinearGradient IllegalArgumentException, RN 0.86). Danger still has one.
       key={variant}
       onPress={onPress}
       disabled={disabled}
@@ -424,7 +408,6 @@ const styles = StyleSheet.create({
     paddingBottom: 12,
     gap: 12,
   },
-  heading: { flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1 },
   title: { flexShrink: 1 },
   offline: { paddingHorizontal: 20, paddingBottom: 8 },
   avatar: {
@@ -437,7 +420,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.glassBorder,
   },
-  initial: { fontFamily: fonts.heading, fontSize: 18, fontWeight: '800', color: colors.text },
+  initial: { fontFamily: fonts.heading, fontSize: 18, fontWeight: '600', color: colors.text },
   pressed: { opacity: 0.8, transform: [{ scale: 0.98 }] },
   button: {
     minHeight: 52,
@@ -448,10 +431,8 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 10,
   },
-  buttonPrimary: {
-    experimental_backgroundImage: gradients.brand,
-    boxShadow: '0 8px 24px rgba(121, 17, 203, 0.40)',
-  },
+  // Solid and flat: the Scan tab's button is the one thing on screen that glows.
+  buttonPrimary: { backgroundColor: colors.purple },
   buttonDanger: { experimental_backgroundImage: gradients.danger },
   buttonSecondary: { backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.glassBorder },
   buttonRemove: { borderColor: 'rgba(255, 90, 122, 0.30)' },

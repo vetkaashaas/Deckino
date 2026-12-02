@@ -10,7 +10,7 @@ import { Icon } from '@/components/icon';
 import { Button } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { saveTray, stepLast, trayCount, useTray, useWaitingCards, type TrayTarget } from '@/scan/tray';
-import { colors, fonts, gradients, radius } from '@/theme';
+import { colors, fonts, radius } from '@/theme';
 
 /** Where the tray goes: the deck or wishlist being scanned into, else the default binder; undefined until chosen. */
 export function useTrayTarget(): TrayTarget | undefined {
@@ -176,7 +176,7 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     fontFamily: fonts.heading,
     fontSize: 16,
-    fontWeight: '800',
+    fontWeight: '600',
     color: colors.text,
   },
   view: {
@@ -216,7 +216,7 @@ const styles = StyleSheet.create({
     minHeight: 52,
     borderRadius: radius.pill,
     overflow: 'hidden',
-    experimental_backgroundImage: gradients.brand,
+    backgroundColor: colors.purple,
   },
   main: { flex: 1, justifyContent: 'center', paddingLeft: 20, paddingRight: 8 },
   label: { fontFamily: fonts.body, fontSize: 16, fontWeight: '600', color: colors.text },

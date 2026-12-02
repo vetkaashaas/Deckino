@@ -12,14 +12,14 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { CardImage, formatPrice, SetSymbol } from '@/components/card-visuals';
+import { CardImage, CardName, formatPrice, SetSymbol } from '@/components/card-visuals';
 import { DefaultsLine } from '@/components/defaults-line';
 import { Icon, type IconName } from '@/components/icon';
 import { TrayButton } from '@/components/tray-bar';
 import { EmptyState } from '@/components/ui';
 import { usePreferences, type Preferences } from '@/preferences';
 import { changeTrayCard, removeFromTray, trayPrice, useTray, type TrayCard } from '@/scan/tray';
-import { colors, fonts, radius, type } from '@/theme';
+import { colors, fonts, radius } from '@/theme';
 
 // The scanned cards before they're saved, newest first: one short row each; tap one to change or remove it.
 export default function TrayScreen() {
@@ -108,10 +108,7 @@ const TrayRow = memo(function TrayRow({
           <CardImage uri={card.printing.smallImage ?? card.printing.image} name="" />
         </View>
         <View style={styles.flex}>
-          <Text style={[type.body, { fontWeight: '500' }]} numberOfLines={1}>
-            {card.printing.name}
-          </Text>
-          {card.copies > 1 ? <Text style={styles.count}>×{card.copies}</Text> : null}
+          <CardName name={card.printing.name} count={card.copies} />
           <SetSymbol setCode={card.printing.setCode} rarity={card.printing.rarity} size={14} withCode />
         </View>
         <Text style={styles.price}>{formatPrice(price === null ? null : price * card.copies, currency)}</Text>
@@ -208,7 +205,6 @@ const styles = StyleSheet.create({
   thumb: { width: 44 },
   flex: { flex: 1 },
   price: { fontFamily: fonts.body, fontSize: 14, fontWeight: '600', color: colors.text },
-  count: { fontFamily: fonts.heading, fontSize: 16, fontWeight: '700', color: colors.lavender },
   bar: {
     position: 'absolute',
     left: 0,

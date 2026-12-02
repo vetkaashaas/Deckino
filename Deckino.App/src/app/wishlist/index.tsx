@@ -6,7 +6,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { cardCount } from '@/api/binders';
 import { countCards } from '@/api/decks';
 import { changeWishlist, undoWishlist, useWishlist, wantedPrice, wishlistValue, type WishlistChange, type WishlistEntry } from '@/api/wishlist';
-import { CardImage, formatPrice, SetSymbol } from '@/components/card-visuals';
+import { CardImage, CardName, formatPrice, SetSymbol } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
 import { attempt, showToast } from '@/components/toast';
 import { Backdrop, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
@@ -121,10 +121,7 @@ function Wanted({ list, refetch }: { list: WishlistEntry[]; refetch: () => Promi
                 <CardImage uri={item.card.smallImage ?? item.card.image} name="" />
               </View>
               <View style={styles.flex}>
-                <Text style={[type.body, { fontWeight: '500' }]} numberOfLines={1}>
-                  {item.card.name}
-                </Text>
-                {item.quantity > 1 ? <Text style={styles.count}>×{item.quantity}</Text> : null}
+                <CardName name={item.card.name} count={item.quantity} />
                 <SetSymbol setCode={item.card.setCode} rarity={item.card.rarity} size={14} withCode />
               </View>
               <Text style={styles.price}>{formatPrice(price === null ? null : price * item.quantity, currency)}</Text>
@@ -199,7 +196,6 @@ const styles = StyleSheet.create({
   thumb: { width: 44 },
   flex: { flex: 1 },
   price: { fontFamily: fonts.body, fontSize: 14, fontWeight: '600', color: colors.text },
-  count: { fontFamily: fonts.heading, fontSize: 16, fontWeight: '700', color: colors.lavender },
   bar: {
     position: 'absolute',
     left: 0,

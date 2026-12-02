@@ -11,8 +11,8 @@ import { DeckFacts, deckParts, EntryRow, PartTitle } from '@/components/deck-par
 import { Icon } from '@/components/icon';
 import { fileName, shareFile } from '@/components/share-file';
 import { attempt, showToast } from '@/components/toast';
-import { Backdrop, Button, EmptyState, ErrorState, Skeleton } from '@/components/ui';
-import { colors, fonts, type } from '@/theme';
+import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, ListRow, Sheet, Skeleton } from '@/components/ui';
+import { colors, type } from '@/theme';
 
 // Someone's public deck, from Decks › Public or a deckino.com/deck link (AppPlan, Phase A8): read-only, with one main
 // action, Copy to my decks. The owner is sent on to their own deck screen.
@@ -20,6 +20,7 @@ export default function PublicDeckScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
   const found = usePublicDeck(id);
+  const [sharing, setSharing] = useState(false);
   const account = useAccount();
   const username = account.data?.username;
   // Theirs even when it's private now (a 404 here, so only then): their own deck list has it.
@@ -36,13 +37,13 @@ export default function PublicDeckScreen() {
       <Backdrop />
       <Stack.Screen
         options={{
-          title: found.data?.deck.name ?? '',
+          title: found.data?.deck.name ?? LATER_TITLE,
           headerRight: () =>
             found.data ? (
               <Pressable
-                onPress={() => void Share.share({ message: publicDeckUrl(id) })}
+                onPress={() => setSharing(true)}
                 accessibilityRole="button"
-                accessibilityLabel="Share link"
+                accessibilityLabel="Share"
                 hitSlop={12}
               >
                 <Icon name="share" size={22} tintColor={colors.text} />
@@ -67,13 +68,30 @@ export default function PublicDeckScreen() {
           <ErrorState message={found.error.message} onRetry={() => void found.refetch()} />
         )
       ) : (
-        <Deck id={id} owner={found.data.owner} legality={found.data.legality} deck={found.data.deck} />
+        <Deck owner={found.data.owner} legality={found.data.legality} deck={found.data.deck} />
       )}
+      {/* One share button, as on your own deck's settings: the link, or the list as a file. */}
+      <Sheet visible={sharing} title="Share" onClose={() => setSharing(false)}>
+        <ListRow
+          title="Share link"
+          detail={publicDeckUrl(id).replace('https://', '')}
+          onPress={() => void Share.share({ message: publicDeckUrl(id) })}
+        />
+        <ListRow
+          title="Share the decklist"
+          detail="As a text file"
+          onPress={() =>
+            void attempt(async () =>
+              shareFile(fileName(found.data?.deck.name ?? 'deck', 'txt'), await exportPublicDeck(id), 'text/plain'),
+            )
+          }
+        />
+      </Sheet>
     </View>
   );
 }
 
-function Deck({ id, owner, legality, deck }: { id: string; owner: string; legality: string[]; deck: DeckDetail }) {
+function Deck({ owner, legality, deck }: { owner: string; legality: string[]; deck: DeckDetail }) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const signedIn = useSignedIn();
@@ -91,12 +109,6 @@ function Deck({ id, owner, legality, deck }: { id: string; owner: string; legali
     setCopying(false);
   }
 
-  async function shareList() {
-    await attempt(async () =>
-      shareFile(fileName(deck.name, 'txt'), await exportPublicDeck(id), 'text/plain'),
-    );
-  }
-
   return (
     <>
       <SectionList
@@ -107,12 +119,7 @@ function Deck({ id, owner, legality, deck }: { id: string; owner: string; legali
         ListHeaderComponent={
           <View style={styles.header}>
             <DeckFacts deck={deck} warnings={legality} />
-            <View style={styles.row}>
-              <Text style={[type.body, styles.flex, { color: colors.textMuted }]}>by {owner}</Text>
-              <Pressable onPress={() => void shareList()} accessibilityRole="button" hitSlop={8}>
-                <Text style={styles.link}>Share the decklist</Text>
-              </Pressable>
-            </View>
+            <Text style={[type.body, { color: colors.textMuted }]}>by {owner}</Text>
           </View>
         }
         renderSectionHeader={({ section }) => <PartTitle title={section.title} />}
@@ -137,9 +144,6 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   list: { padding: 20, gap: 4 },
   header: { gap: 12, marginBottom: 4 },
-  row: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  flex: { flex: 1 },
-  link: { fontFamily: fonts.body, fontSize: 15, fontWeight: '700', color: colors.lavender },
   bar: {
     position: 'absolute',
     left: 0,

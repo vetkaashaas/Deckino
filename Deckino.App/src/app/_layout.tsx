@@ -9,7 +9,7 @@ import { useUpdateRequired } from '@/api/app-config';
 import { queryClient } from '@/api/query-client';
 import { DialogHost } from '@/components/dialog';
 import { ToastHost } from '@/components/toast';
-import { Backdrop, Button } from '@/components/ui';
+import { Backdrop, LATER_TITLE, Button } from '@/components/ui';
 import { installRemoteLog } from '@/diagnostics/remote-log';
 import { useModelUpdates } from '@/scan/model-store';
 import { colors, fonts, type } from '@/theme';
@@ -58,14 +58,14 @@ function AppStack() {
       screenOptions={{
         headerStyle: { backgroundColor: colors.background },
         headerTintColor: colors.text,
-        headerTitleStyle: { fontFamily: fonts.heading, fontWeight: '700' },
+        headerTitleStyle: { fontFamily: fonts.heading, fontWeight: '600' },
         headerShadowVisible: false,
         contentStyle: { backgroundColor: colors.background },
       }}
     >
       <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
       <Stack.Screen name="shared-scan" options={{ title: 'Shared photo' }} />
-      <Stack.Screen name="card/[id]" options={{ ...washed, title: '' }} />
+      <Stack.Screen name="card/[id]" options={{ ...washed, title: LATER_TITLE }} />
       <Stack.Screen name="card/printings" options={{ title: 'Choose a printing', presentation: 'modal' }} />
       <Stack.Screen name="profile" options={{ title: 'Profile' }} />
       <Stack.Screen name="welcome" options={{ headerShown: false, animation: 'fade', gestureEnabled: false }} />
@@ -78,21 +78,21 @@ function AppStack() {
       <Stack.Screen name="account/username" options={{ title: 'Username' }} />
       <Stack.Screen name="account/password" options={{ title: 'Change password' }} />
       <Stack.Screen name="account/delete" options={{ title: 'Delete account' }} />
-      <Stack.Screen name="preference/[key]" options={{ title: '' }} />
+      <Stack.Screen name="preference/[key]" options={{ title: LATER_TITLE }} />
       <Stack.Screen name="defaults" options={{ title: 'New cards' }} />
       <Stack.Screen name="binder/new" options={{ title: 'New binder', presentation: 'modal' }} />
-      <Stack.Screen name="binder/[id]/index" options={{ ...washed, title: '' }} />
+      <Stack.Screen name="binder/[id]/index" options={{ ...washed, title: LATER_TITLE }} />
       <Stack.Screen name="binder/[id]/card" options={{ ...washed, title: '', presentation: 'modal' }} />
       <Stack.Screen name="binder/[id]/move" options={{ title: 'Move cards' }} />
       <Stack.Screen name="binder/[id]/add" options={{ title: 'Add by name' }} />
       <Stack.Screen name="binder/[id]/settings" options={{ title: 'Binder settings' }} />
       <Stack.Screen name="deck/new" options={{ title: 'New deck', presentation: 'modal' }} />
-      <Stack.Screen name="deck/[id]/index" options={{ ...washed, title: '' }} />
+      <Stack.Screen name="deck/[id]/index" options={{ ...washed, title: LATER_TITLE }} />
       <Stack.Screen name="deck/[id]/card" options={{ ...washed, title: '', presentation: 'modal' }} />
       <Stack.Screen name="deck/[id]/add" options={{ title: 'Add by name' }} />
       <Stack.Screen name="deck/[id]/settings" options={{ title: 'Deck settings' }} />
-      <Stack.Screen name="public/deck/[id]" options={{ ...washed, title: '' }} />
-      <Stack.Screen name="public/binder/[id]" options={{ ...washed, title: '' }} />
+      <Stack.Screen name="public/deck/[id]" options={{ ...washed, title: LATER_TITLE }} />
+      <Stack.Screen name="public/binder/[id]" options={{ ...washed, title: LATER_TITLE }} />
       <Stack.Screen name="import" options={{ ...washed, title: 'Import a deck' }} />
       <Stack.Screen name="wishlist/index" options={{ ...washed, title: 'Wishlist' }} />
       <Stack.Screen name="wishlist/card" options={{ ...washed, title: '', presentation: 'modal' }} />

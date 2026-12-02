@@ -107,7 +107,7 @@ const styles = StyleSheet.create({
   message: { flex: 1, paddingVertical: 12 },
   text: { fontWeight: '500' },
   undo: { paddingHorizontal: 14, paddingVertical: 12 },
-  undoLabel: { fontFamily: fonts.body, fontSize: 15, fontWeight: '700', color: colors.lavender },
+  undoLabel: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.lavender },
 });
 
 /** Runs a change; a failure says why in a toast (the API's message, or "Can't reach Deckino…"). */

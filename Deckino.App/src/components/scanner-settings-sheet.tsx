@@ -50,7 +50,7 @@ export function ScannerSettingsSheet({
         contentPadding={{ left: 24, right: 24, bottom: 32 }}
       >
         <Column spacing={16}>
-          <Text textStyle={{ fontSize: 20, fontWeight: '700' }}>
+          <Text textStyle={{ fontSize: 20, fontWeight: '600' }}>
             Scanner settings
           </Text>
           <Switch
@@ -82,12 +82,11 @@ export function ScannerSettingsSheet({
             <Text
               textStyle={{
                 fontSize: 12,
-                fontWeight: '700',
-                letterSpacing: 1,
+                fontWeight: '600',
                 color: colors.textDim,
               }}
             >
-              MODELS
+              Models
             </Text>
             {statusLines.map((line) => (
               <Text

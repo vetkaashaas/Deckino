@@ -15,11 +15,11 @@ import {
   type DeckEntry,
   type SectionName,
 } from '@/api/decks';
-import { CardImage, formatPrice, ManaCost } from '@/components/card-visuals';
+import { CardImage, CardName, formatPrice, ManaCost } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
 import { Sheet } from '@/components/ui';
 import { usePreferences } from '@/preferences';
-import { colors, fonts, radius, type } from '@/theme';
+import { colors, radius, type } from '@/theme';
 
 // What a deck looks like wherever it's shown: your own (deck/[id]) and a public one (public/deck/[id]).
 
@@ -121,12 +121,8 @@ export function EntryRow({ entry, onPress }: { entry: DeckEntry; onPress: () => 
       <View style={styles.thumb}>
         <CardImage uri={entry.card.smallImage ?? entry.card.image} name="" />
       </View>
-      {/* The count under the name, so the costs line up on the right. */}
       <View style={styles.flex}>
-        <Text style={[type.body, { fontWeight: '500' }]} numberOfLines={1}>
-          {entry.card.name}
-        </Text>
-        {entry.quantity > 1 ? <Text style={styles.count}>×{entry.quantity}</Text> : null}
+        <CardName name={entry.card.name} count={entry.quantity} />
       </View>
       <ManaCost cost={entry.card.manaCost} size={14} />
     </Pressable>
@@ -146,5 +142,4 @@ const styles = StyleSheet.create({
   card: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 6, borderRadius: radius.md },
   thumb: { width: 36 },
   flex: { flex: 1 },
-  count: { fontFamily: fonts.heading, fontSize: 16, fontWeight: '700', color: colors.lavender },
 });

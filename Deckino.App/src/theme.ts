@@ -43,8 +43,8 @@ export const fonts = {
 } as const;
 
 export const type = {
-  title: { fontFamily: fonts.heading, fontSize: 28, fontWeight: '800', color: colors.text },
-  heading: { fontFamily: fonts.heading, fontSize: 20, fontWeight: '700', color: colors.text },
+  title: { fontFamily: fonts.heading, fontSize: 28, fontWeight: '600', color: colors.text },
+  heading: { fontFamily: fonts.heading, fontSize: 20, fontWeight: '600', color: colors.text },
   body: { fontFamily: fonts.body, fontSize: 15, lineHeight: 22, color: colors.text },
   label: { fontFamily: fonts.body, fontSize: 13, fontWeight: '500', color: colors.textMuted },
   caption: { fontFamily: fonts.body, fontSize: 12, color: colors.textDim },

@@ -2,10 +2,10 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { copyPrice, type CardGroup } from '@/api/binders';
 import { finishLabel } from '@/components/card-sheet';
-import { CardImage, formatPrice, SetSymbol } from '@/components/card-visuals';
+import { CardImage, CardName, formatPrice, SetSymbol } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
 import { CONDITIONS, LANGUAGES } from '@/preferences';
-import { colors, fonts, radius, type } from '@/theme';
+import { colors, fonts, radius } from '@/theme';
 
 /** One kind of card in a binder (Lightning Bolt ×4), on the owner's binder screen and a public binder. */
 export function GroupRow({
@@ -50,12 +50,8 @@ export function GroupRow({
         <CardImage uri={copy.card.smallImage ?? copy.card.image} name="" />
       </View>
       <View style={styles.flex}>
-        <Text style={[type.body, { fontWeight: '500' }]} numberOfLines={1}>
-          {copy.card.name}
-        </Text>
-        {count > 1 ? <Text style={styles.count}>×{count}</Text> : null}
+        <CardName name={copy.card.name} count={count} unsure={!copy.printingConfirmed} />
         <SetSymbol setCode={copy.card.setCode} rarity={copy.card.rarity} size={14} withCode detail={describe(copy)} />
-        {!copy.printingConfirmed ? <Text style={styles.check}>Might be a different printing</Text> : null}
       </View>
       <Text style={styles.price}>{formatPrice(price === null ? null : price * count, currency)}</Text>
     </Pressable>
@@ -86,7 +82,5 @@ const styles = StyleSheet.create({
   cardSelected: { borderColor: colors.violet, backgroundColor: 'rgba(176, 89, 255, 0.10)' },
   thumb: { width: 44 },
   flex: { flex: 1 },
-  check: { fontFamily: fonts.body, fontSize: 12, color: colors.warning },
   price: { fontFamily: fonts.body, fontSize: 14, fontWeight: '600', color: colors.text },
-  count: { fontFamily: fonts.heading, fontSize: 16, fontWeight: '700', color: colors.lavender },
 });

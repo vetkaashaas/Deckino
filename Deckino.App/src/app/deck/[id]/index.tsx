@@ -9,7 +9,7 @@ import { DeckFacts, deckParts, EntryRow, PartTitle } from '@/components/deck-par
 import { showDialog } from '@/components/dialog';
 import { Icon } from '@/components/icon';
 import { attempt, showToast } from '@/components/toast';
-import { Backdrop, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
+import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
 import { setPreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
 
@@ -23,7 +23,7 @@ export default function DeckScreen() {
       <Backdrop />
       <Stack.Screen
         options={{
-          title: deck.data?.name ?? '',
+          title: deck.data?.name ?? LATER_TITLE,
           headerRight: () => (
             <Pressable
               onPress={() => router.push(`/deck/${id}/settings`)}
@@ -184,7 +184,7 @@ const styles = StyleSheet.create({
     borderColor: colors.glassBorder,
   },
   owned: { flexGrow: 1, flexShrink: 1, minWidth: 150 },
-  link: { fontFamily: fonts.body, fontSize: 15, fontWeight: '700', color: colors.lavender },
+  link: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.lavender },
   hint: { color: colors.textMuted, paddingVertical: 8 },
   flex: { flex: 1 },
   bar: {

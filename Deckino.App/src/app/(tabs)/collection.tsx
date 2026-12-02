@@ -186,7 +186,7 @@ const styles = StyleSheet.create({
   new: { flexDirection: 'row', alignItems: 'center', gap: 2 },
   flex: { flex: 1 },
   more: { marginVertical: 16 },
-  link: { fontFamily: fonts.body, fontSize: 14, fontWeight: '600', color: colors.violet },
+  link: { fontFamily: fonts.body, fontSize: 14, fontWeight: '600', color: colors.lavender },
   wishlist: { marginTop: 16 },
   intro: { marginBottom: 8 },
   art: {

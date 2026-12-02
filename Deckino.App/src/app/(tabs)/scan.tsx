@@ -1340,8 +1340,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 16,
     paddingHorizontal: 32,
-    experimental_backgroundImage:
-      'radial-gradient(circle at 50% 35%, rgba(121, 17, 203, 0.30) 0%, rgba(11, 6, 16, 0) 60%)',
   },
   permissionIcon: {
     width: 76,
@@ -1351,13 +1349,12 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     marginBottom: 8,
     experimental_backgroundImage: gradients.brandDiagonal,
-    boxShadow: '0 10px 30px rgba(121, 17, 203, 0.45)',
   },
   permissionButton: {
     paddingHorizontal: 28,
     paddingVertical: 14,
     borderRadius: radius.pill,
-    experimental_backgroundImage: gradients.brand,
+    backgroundColor: colors.purple,
   },
   permissionButtonLabel: {
     color: colors.text,
@@ -1367,7 +1364,7 @@ const styles = StyleSheet.create({
   heading: {
     color: colors.text,
     fontSize: 24,
-    fontWeight: '700',
+    fontWeight: '600',
     textAlign: 'center',
   },
   body: {

@@ -313,13 +313,13 @@ const styles = StyleSheet.create({
   chips: { gap: 8 },
   line: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 8 },
   unresolved: { paddingHorizontal: 12, borderRadius: radius.md, backgroundColor: 'rgba(255, 90, 122, 0.10)' },
-  quantity: { fontFamily: fonts.heading, fontSize: 16, fontWeight: '700', color: colors.lavender, minWidth: 32 },
+  quantity: { fontFamily: fonts.heading, fontSize: 16, fontWeight: '600', color: colors.lavender, minWidth: 32 },
   thumb: { width: 64 },
   flex: { flex: 1 },
   source: { fontFamily: fonts.body },
   problem: { fontFamily: fonts.body, fontSize: 13, color: colors.violet },
   note: { fontFamily: fonts.body, fontSize: 13, color: colors.warning },
-  link: { fontFamily: fonts.body, fontSize: 15, fontWeight: '700', color: colors.lavender },
+  link: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.lavender },
   fixed: { position: 'relative' }, // below the scroll, rising with the keyboard
   bar: {
     position: 'absolute',

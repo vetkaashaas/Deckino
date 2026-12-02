@@ -87,7 +87,8 @@ test('a user keeps a wishlist and fills it with what a deck is missing', async (
 
   // The deck against the binder: any printing counts, so the Alpha Bolts cover two of the four.
   await page.goto(`/decks/${deckId}`)
-  await page.getByRole('button', { name: 'Compare with my collection' }).click()
+  await page.getByRole('button', { name: 'Deck actions' }).click()
+  await page.getByRole('menuitem', { name: 'Compare with my collection' }).click()
   const dialog = page.getByRole('dialog', { name: 'Compared with your binders' })
   await expect(dialog.getByTestId('collection-totals')).toHaveText('Owned 12Missing 15')
   const compared = (name: string) => dialog.getByRole('listitem', { name, exact: true })

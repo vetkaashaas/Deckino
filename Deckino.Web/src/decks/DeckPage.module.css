@@ -72,18 +72,20 @@
 }
 
 .facts {
+  row-gap: 4px;
   color: var(--mantine-color-dark-1);
   font-variant-numeric: tabular-nums;
 }
 
+/* The format reads as one of the facts; it opens its list like a link. */
 .format {
-  width: 132px;
+  width: 124px;
 }
 
 .format input {
   font-weight: 500;
-  background: color-mix(in srgb, var(--mantine-color-dark-7) 60%, transparent);
-  border: var(--deckino-hairline);
+  color: var(--mantine-color-text);
+  font-size: inherit;
 }
 
 .pips {
@@ -92,8 +94,11 @@
   font-size: 1.25rem;
 }
 
-.publicSwitch {
-  margin-right: var(--mantine-spacing-xs);
+/* "Public" after Share, when it is. */
+.shareState {
+  color: var(--mantine-color-dimmed);
+  font-size: var(--mantine-font-size-xs);
+  font-weight: 400;
 }
 
 /* Legality: a chip, opening into its reasons. */
@@ -222,13 +227,12 @@
   min-width: 0;
 }
 
-/* The jump buttons: a full-width row of their own in the sticky bar, scrolling sideways when they don't fit. */
-/* Every chip in view: they wrap onto a second line rather than scroll. */
+/* The jump links: a full-width row of their own in the sticky bar, wrapping onto a second line rather than scroll. */
 .jumps {
   flex-basis: 100%;
   display: flex;
   flex-wrap: wrap;
-  gap: 6px var(--mantine-spacing-xs);
+  gap: 4px var(--mantine-spacing-md);
 }
 
 /* On a phone one row that scrolls sideways: grouped by mana value or color the chips have no symbol to shrink to,
@@ -242,19 +246,19 @@
   }
 }
 
+/* Quiet text links, not chips: they point at the deck, they aren't part of it. */
 .jump {
   position: relative;
   flex: none;
-  padding: 2px var(--mantine-spacing-sm);
-  border-radius: var(--mantine-radius-xl);
+  padding-block: 2px;
+  color: var(--mantine-color-dark-1);
   font-size: var(--mantine-font-size-sm);
-  font-weight: 500;
   white-space: nowrap;
-  background: var(--mantine-color-dark-6);
+  transition: color 150ms ease-out;
 }
 
 .jump:hover {
-  background: var(--mantine-color-dark-5);
+  color: var(--mantine-color-text);
 }
 
 .viewGroup {
@@ -275,9 +279,6 @@
     column-gap: var(--mantine-spacing-sm);
   }
 
-  .format {
-    width: 120px;
-  }
 
   .addGroup {
     flex-basis: 100%;
@@ -595,7 +596,7 @@ a.cardName:hover {
 
 /* A public deck's Text view: the decklist, read-only. */
 .textList {
-  margin: 0 0 var(--mantine-spacing-xl);
+  margin: 0;
   padding: var(--mantine-spacing-md);
   border-radius: var(--mantine-radius-md);
   background: var(--mantine-color-dark-6);

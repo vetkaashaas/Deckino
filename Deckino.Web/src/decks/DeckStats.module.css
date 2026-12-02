@@ -248,3 +248,25 @@
 .line .root {
   margin: var(--mantine-spacing-sm) 0 0;
 }
+
+/* Show stats among the header's facts: a quiet link, not a button. */
+.textToggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--mantine-color-anchor);
+  font-size: inherit;
+}
+
+.textToggle:hover {
+  text-decoration: underline;
+}
+
+/* Open from the header, the full stats sit above the deck's toolbar. */
+.panel {
+  padding-bottom: var(--mantine-spacing-lg);
+}
+
+.panel .root {
+  margin: 0;
+}

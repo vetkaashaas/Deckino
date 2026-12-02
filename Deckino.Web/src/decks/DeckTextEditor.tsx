@@ -1,23 +1,60 @@
-import { Alert, Button, Group, Stack, Text, Textarea } from '@mantine/core'
+import { Alert, Button, CopyButton, Group, Select, Stack, Text, Textarea } from '@mantine/core'
 import { useState } from 'react'
 import { ApiError, sendJson } from '../api'
+import { Icon } from '../components/Icon'
 import { showToast } from '../components/toast'
-import { deckText, putEntry, type DeckSections, type SectionName } from './deck'
+import { useRemembered } from '../components/useRemembered'
+import { deckText, putEntry, textStyles, type DeckSections, type SectionName, type TextStyle } from './deck'
 import classes from '../import/ImportPage.module.css'
 
 type Deck = { format: string } & DeckSections
 type Problem = { line: number; text: string; problem: string }
 
+// Which site's layout the decklist is shown in, remembered in this browser.
+export const useTextStyle = () => useRemembered<TextStyle>('deckino.textStyle', textStyles.map((s) => s.value), 'deckino')
+
+// What to do with the list in a style: where it goes.
+export function textStyleHint(style: TextStyle) {
+  if (style === 'tts') return "On a commander table with the MTG Deck Loader: paste it into your colour's notebook, then load it."
+  return `Copy it into ${textStyles.find((s) => s.value === style)!.label}'s deck import.`
+}
+
+// "Paste into" a site, and Copy: the bar over a decklist.
+export function TextStyleBar({ style, onChange, text, disabled }: { style: TextStyle; onChange: (style: TextStyle) => void; text: string; disabled?: boolean }) {
+  return (
+    <Group gap="sm" align="flex-end">
+      <Select
+        label="Paste into"
+        data={textStyles}
+        value={style}
+        onChange={(v) => v && onChange(v as TextStyle)}
+        allowDeselect={false}
+        disabled={disabled}
+        w={220}
+      />
+      <CopyButton value={text}>
+        {({ copied, copy }) => (
+          <Button variant="default" leftSection={<Icon name={copied ? 'check' : 'content_paste'} size={16} />} onClick={copy}>
+            {copied ? 'Copied' : 'Copy'}
+          </Button>
+        )}
+      </CopyButton>
+    </Group>
+  )
+}
+
 // The whole deck as an editable decklist: change counts, delete lines, or paste cards in, then apply. The text is
 // matched by the import preview (POST /api/import/deck), so anything the importer reads works here too. A line
-// with "0" or no line at all takes the card out.
+// with "0" or no line at all takes the card out. In another site's layout it's to copy only.
 export function DeckTextEditor({ deck, onApply }: { deck: Deck; onApply: (sections: DeckSections) => void }) {
   const current = deckText(deck)
   // null until the user types: the box follows the deck (cards added from the search show up), and goes back to
   // following it after Apply or Discard.
   const [edited, setText] = useState<string | null>(null)
-  const text = edited ?? current
-  const changed = text !== current
+  const [style, setStyle] = useTextStyle()
+  const own = style === 'deckino'
+  const text = own ? (edited ?? current) : deckText(deck, style)
+  const changed = own && text !== current
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [problems, setProblems] = useState<Problem[]>([])
@@ -65,28 +102,37 @@ export function DeckTextEditor({ deck, onApply }: { deck: Deck; onApply: (sectio
 
   return (
     <Stack gap="md" mb="xl" aria-label="Deck as text" component="section">
+      {/* Another layout while there are edits would hide them: apply or discard first. */}
+      <TextStyleBar style={style} onChange={setStyle} text={text} disabled={changed} />
       <Textarea
         label="Decklist"
-        description='One card per line, like "4 Lightning Bolt" or "1 Sol Ring (C21) 263 *F*". Headers Commander, Deck and Sideboard sort the cards.'
+        description={
+          own
+            ? 'One card per line, like "4 Lightning Bolt" or "1 Sol Ring (C21) 263 *F*". Headers Commander, Deck and Sideboard sort the cards.'
+            : `${textStyleHint(style)} To edit the list, switch to Deckino.`
+        }
         placeholder={"Commander\n1 Atraxa, Praetors' Voice\n\nDeck\n4 Lightning Bolt\n…"}
         autosize
         minRows={12}
         maxRows={40}
         value={text}
+        readOnly={!own}
         onChange={(e) => setText(e.currentTarget.value)}
         classNames={{ input: classes.source }}
       />
       {error && <Alert color="danger" role="alert">{error}</Alert>}
       {issues("These lines didn't match a card, so nothing changed. Fix or delete them.", 'danger', problems)}
       {issues('Applied, with changes', 'warning', notes)}
-      <Group justify="flex-end">
-        <Button variant="default" disabled={!changed || busy} onClick={() => setText(null)}>
-          Discard changes
-        </Button>
-        <Button variant="gradient" loading={busy} disabled={!changed} onClick={apply}>
-          Apply changes
-        </Button>
-      </Group>
+      {own && (
+        <Group justify="flex-end">
+          <Button variant="default" disabled={!changed || busy} onClick={() => setText(null)}>
+            Discard changes
+          </Button>
+          <Button variant="gradient" loading={busy} disabled={!changed} onClick={apply}>
+            Apply changes
+          </Button>
+        </Group>
+      )}
     </Stack>
   )
 }

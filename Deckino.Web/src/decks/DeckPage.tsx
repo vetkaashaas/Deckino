@@ -9,6 +9,7 @@ import {
   Group,
   Menu,
   Modal,
+  Popover,
   SegmentedControl,
   Select,
   Skeleton,
@@ -54,7 +55,7 @@ import {
 import { DeckHero, DeckJumps, DeckOrderMenu, DeckSection, LegalityAlert, useDeckOrder } from './DeckParts'
 import { DeckGallery, DeckTokens, GallerySizeControl, useDeckTokens, useGallerySize } from './DeckGallery'
 import { DeckStacks, type StackActions } from './DeckStacks'
-import { DeckStatsLine } from './DeckStats'
+import { DeckStatsPanel, DeckStatsSummary, useStatsShown } from './DeckStats'
 import { DeckTextEditor } from './DeckTextEditor'
 import { sticky, useStuck } from '../components/sticky'
 import classes from './DeckPage.module.css'
@@ -102,23 +103,23 @@ function Legality({ draft, aside }: { draft: Draft; aside: ReactNode }) {
 
 type DeckComparison = Api.DeckComparison
 
-// How the saved deck compares with the cards in the user's binders, and its missing cards onto the wishlist.
-function CompareWithCollection({ deckId }: { deckId: string }) {
-  const [open, dialog] = useDisclosure()
+// How the saved deck compares with the cards in the user's binders, and its missing cards onto the wishlist. Opened
+// from the deck actions menu, and mounted only while open, so each opening loads afresh.
+function CompareWithCollection({ deckId, onClose }: { deckId: string; onClose: () => void }) {
   const [result, setResult] = useState<DeckComparison | null>()
   const [added, setAdded] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  function show() {
-    dialog.open()
-    setResult(undefined)
-    setAdded(null)
-    setError(null)
+  useEffect(() => {
+    let current = true
     getJson(`/api/decks/${deckId}/collection`)
-      .then(setResult)
-      .catch(() => setResult(null))
-  }
+      .then((r) => current && setResult(r))
+      .catch(() => current && setResult(null))
+    return () => {
+      current = false
+    }
+  }, [deckId])
 
   async function addMissing() {
     setAdding(true)
@@ -135,10 +136,7 @@ function CompareWithCollection({ deckId }: { deckId: string }) {
   const share = result && result.owned + result.missing > 0 ? (result.owned / (result.owned + result.missing)) * 100 : 0
   return (
     <>
-      <Button variant="default" size="sm" leftSection={<Icon name="style" size={16} />} onClick={show}>
-        Compare with my collection
-      </Button>
-      <Modal opened={open} onClose={dialog.close} title="Compared with your binders" centered size="lg">
+      <Modal opened onClose={onClose} title="Compared with your binders" centered size="lg">
         <Stack gap="md">
           {result === undefined && <Skeleton height={160} aria-busy="true" />}
           {result === null && <Alert color="danger" role="alert">The comparison didn't load. Try again.</Alert>}
@@ -197,6 +195,48 @@ function CompareWithCollection({ deckId }: { deckId: string }) {
         </Stack>
       </Modal>
     </>
+  )
+}
+
+// Public or private, and the link once it's public: one button in the header, its controls in a popover.
+function ShareDeck({ deckId, isPublic, busy, onChange }: { deckId: string; isPublic: boolean; busy: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <Popover position="bottom-start" withinPortal width={320} shadow="md">
+      <Popover.Target>
+        <Button
+          variant="default"
+          leftSection={<Icon name="share" size={18} />}
+          rightSection={isPublic ? <span className={classes.shareState}>Public</span> : undefined}
+        >
+          Share
+        </Button>
+      </Popover.Target>
+      <Popover.Dropdown>
+        <Stack gap="md">
+          <Switch
+            label="Public"
+            description="Anyone can find and view it"
+            checked={isPublic}
+            disabled={busy}
+            onChange={(e) => onChange(e.currentTarget.checked)}
+          />
+          {isPublic && (
+            <Group gap="xs">
+              <CopyButton value={`${window.location.origin}/deck/${deckId}`}>
+                {({ copied, copy }) => (
+                  <Button variant="default" size="xs" leftSection={<Icon name={copied ? 'check' : 'link'} size={16} />} onClick={copy}>
+                    {copied ? 'Link copied' : 'Copy link'}
+                  </Button>
+                )}
+              </CopyButton>
+              <Button component={Link} to={`/deck/${deckId}`} variant="subtle" size="xs" leftSection={<Icon name="open_in_new" size={16} />}>
+                Public page
+              </Button>
+            </Group>
+          )}
+        </Stack>
+      </Popover.Dropdown>
+    </Popover>
   )
 }
 
@@ -273,6 +313,8 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
   const [isPublic, setIsPublic] = useState(saved.isPublic)
   const [publishing, setPublishing] = useState(false)
   const [deleting, deleteDialog] = useDisclosure()
+  const [comparing, compareDialog] = useDisclosure()
+  const [statsOpen, toggleStats] = useStatsShown()
   const [target, setTarget] = useState<SectionName>()
   const [editing, setEditing] = useState<{ section: SectionName; key: string } | null>(null) // the card open in the panel
   const leaving = useRef(false) // set once the deck is deleted, so the redirect isn't blocked
@@ -498,36 +540,9 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
           card={draft.commander[0]}
           actions={
             <>
-              <Switch
-                label="Public"
-                description="Anyone can find and view it"
-                checked={isPublic}
-                disabled={publishing}
-                onChange={(e) => setVisibility(e.currentTarget.checked)}
-                className={classes.publicSwitch}
-              />
               <Group gap="xs">
                 <Playtest deck={draft} storageKey={`deck:${saved.id}`} href={`/decks/${saved.id}`} />
-                {all.length > 0 && <CompareWithCollection deckId={saved.id} />}
-                {isPublic && (
-                  <>
-                    <CopyButton value={`${window.location.origin}/deck/${saved.id}`}>
-                      {({ copied, copy }) => (
-                        <Button
-                          variant="default"
-                          size="sm"
-                          leftSection={copied ? <Icon name="check" size={16} /> : <Icon name="link" size={16} />}
-                          onClick={copy}
-                        >
-                          {copied ? 'Link copied' : 'Copy link'}
-                        </Button>
-                      )}
-                    </CopyButton>
-                    <Button component={Link} to={`/deck/${saved.id}`} variant="subtle" size="sm" leftSection={<Icon name="open_in_new" size={16} />}>
-                      Public page
-                    </Button>
-                  </>
-                )}
+                <ShareDeck deckId={saved.id} isPublic={isPublic} busy={publishing} onChange={setVisibility} />
                 <Menu position="bottom-end" withinPortal>
                   <Menu.Target>
                     <ActionIcon variant="default" size="lg" aria-label="Deck actions">
@@ -535,6 +550,11 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
                     </ActionIcon>
                   </Menu.Target>
                   <Menu.Dropdown>
+                    {all.length > 0 && (
+                      <Menu.Item leftSection={<Icon name="style" size={16} />} onClick={compareDialog.open}>
+                        Compare with my collection
+                      </Menu.Item>
+                    )}
                     <Menu.Item component="a" href={`/api/decks/${saved.id}/export`} download leftSection={<Icon name="download" size={16} />}>
                       Export decklist
                     </Menu.Item>
@@ -558,13 +578,14 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
           <Group gap="md" mt="sm" className={classes.facts}>
             <Select
               aria-label="Format"
-              size="xs"
-              variant="filled"
+              size="sm"
+              variant="unstyled"
               data={formats}
               value={format}
               allowDeselect={false}
               onChange={(f) => f && setDraft((d) => ({ ...d, format: f }))}
               className={classes.format}
+              rightSectionWidth={20}
               comboboxProps={{ width: 160 }}
             />
             {look.colors.length > 0 && (
@@ -577,6 +598,7 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
               {draft.sideboard.length > 0 && ` + ${countCards(draft.sideboard)} ${sideLabel}`}
             </span>
             <span data-testid="deck-value">≈ {formatPrice(value, currency)}</span>
+            {all.length > 0 && <DeckStatsSummary deck={draft} open={statsOpen} onToggle={toggleStats} />}
           </Group>
           <Group gap="sm" mt="md" align="flex-start">
             <Legality draft={draft} aside={<SaveStatus state={state} onRetry={() => save(json)} />} />
@@ -591,7 +613,7 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
           </Alert>
         )}
 
-        {all.length > 0 && <DeckStatsLine deck={draft} />}
+        {all.length > 0 && <DeckStatsPanel deck={draft} open={statsOpen} />}
 
         {/* Where to add, the search, the view and the jumps stay under the header while the deck scrolls. */}
         <div ref={bar} className={`${sticky} ${classes.toolbar}`} data-stuck={stuck || undefined}>
@@ -707,6 +729,8 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
           onClose={() => setEditing(null)}
         />
       )}
+
+      {comparing && <CompareWithCollection deckId={saved.id} onClose={compareDialog.close} />}
 
       <DeleteDeck
         deck={saved}

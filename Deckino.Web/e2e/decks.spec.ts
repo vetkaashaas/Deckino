@@ -177,15 +177,16 @@ test('a user builds, saves, edits and deletes a deck', async ({ page }, testInfo
   await expect(row(page, 'Mainboard', 'Forest')).toContainText('Foil')
   await expect(printing(page, 'Mainboard', 'Lightning Bolt')).toHaveText('Limited Edition Alpha (LEA) #161')
 
-  // The stats: one line, which opens the full strip (and stays open after a reload); then the stacks view.
+  // The stats: a summary among the header's facts, which opens the full strip (and stays open after a reload); then the
+  // stacks view.
+  await expect(page.getByTestId('stats-summary')).toHaveText('2.50 average mana value')
   const stats = page.getByRole('region', { name: 'Deck stats' })
-  await expect(stats).toContainText('30 lands · 2 spells')
-  await stats.getByRole('button', { name: /Show stats/ }).click()
+  await page.getByRole('button', { name: /Show stats/ }).click()
   await expect(stats.getByRole('listitem', { name: '1 spell at mana value 1' })).toBeVisible()
   await page.reload()
   await expect(stats.getByRole('listitem', { name: '1 spell at mana value 1' })).toBeVisible()
   await milestone(page, testInfo, '27-deck-stats-open')
-  await stats.getByRole('button', { name: /Hide stats/ }).click()
+  await page.getByRole('button', { name: /Hide stats/ }).click()
   await expect(stats.getByRole('listitem', { name: '1 spell at mana value 1' })).toBeHidden()
   await page.getByRole('radiogroup', { name: 'View' }).getByText('Stacks').click()
   await expect(section(page, 'Mainboard').getByRole('img', { name: 'Forest' })).toBeVisible()
@@ -682,6 +683,24 @@ test('a user edits a whole deck as text: pastes cards, changes counts, and undoe
   await page.getByRole('button', { name: 'Undo' }).click()
   await expect(page.getByTestId('deck-count')).toHaveText('4 / 60 cards')
   await expect(box).toHaveValue(/^Deck\n4 Lightning Bolt /)
+
+  // The list in another site's layout, to copy rather than edit: each one as its importer reads it.
+  const styles: [string, string, RegExp][] = [
+    ['MTG Arena', 'arena', /^Deck\n4 Lightning Bolt$/],
+    ['MTGO', 'mtgo', /^4 Lightning Bolt$/],
+    ['TappedOut', 'tappedout', /^4x Lightning Bolt$/],
+    ['Archidekt', 'archidekt', /^4x Lightning Bolt \([a-z0-9]+\) \S+$/],
+    ['Tabletop Simulator', 'tts', /^Deck\n4 Lightning Bolt \([A-Z0-9]+\)( [A-Za-z0-9]+)?$/],
+  ]
+  for (const [label, file, shape] of styles) {
+    await page.getByRole('combobox', { name: 'Paste into' }).click()
+    await page.getByRole('option', { name: label }).click()
+    await expect(box).toHaveValue(shape)
+    writeFileSync(`e2e-results/exports/deck-text-${file}.txt`, await box.inputValue())
+  }
+  await expect(box).toHaveAttribute('readonly')
+  await expect(page.getByRole('button', { name: 'Apply changes' })).toHaveCount(0)
+  await milestone(page, testInfo, '97b-deck-text-tts')
 })
 
 test('a deck shows the tokens its cards make, under the deck and apart from it', async ({ page, browser }, testInfo) => {

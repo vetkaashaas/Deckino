@@ -8,16 +8,48 @@ import classes from './DeckStats.module.css'
 
 const colorNames: Record<string, string> = { W: 'White', U: 'Blue', B: 'Black', R: 'Red', G: 'Green' }
 
-// The deck at a glance in one line: the average mana value, lands and spells. It opens the full
-// stats below it; open or closed is remembered in this browser.
-export function DeckStatsLine({ deck }: { deck: DeckSections & { format: string } }) {
+// Whether the full stats are open, remembered in this browser.
+export function useStatsShown() {
   const [shown, setShown] = useRemembered('deckino.deckStats', ['open', 'closed'], 'closed')
   const open = shown === 'open'
+  return [open, () => setShown(open ? 'closed' : 'open')] as const
+}
+
+// The owner's deck header: the average mana value among the deck's facts (the lands are in the jump links), and a
+// quiet Show stats that opens the full stats under the header (DeckStatsPanel).
+export function DeckStatsSummary({ deck, open, onToggle }: { deck: DeckSections; open: boolean; onToggle: () => void }) {
+  const stats = deckStats(deck)
+  const spells = stats.curve.reduce((a, b) => a + b, 0)
+  return (
+    <>
+      {spells > 0 && <span data-testid="stats-summary">{stats.averageManaValue.toFixed(2)} average mana value</span>}
+      <UnstyledButton className={classes.textToggle} aria-expanded={open} aria-controls="deck-stats" onClick={onToggle}>
+        {open ? 'Hide stats' : 'Show stats'}
+        <Icon name="keyboard_arrow_down" size={18} className={classes.toggleChevron} data-open={open || undefined} />
+      </UnstyledButton>
+    </>
+  )
+}
+
+export function DeckStatsPanel({ deck, open }: { deck: DeckSections & { format: string }; open: boolean }) {
+  return (
+    <Collapse expanded={open} id="deck-stats" role="region" aria-label="Deck stats">
+      <div className={classes.panel}>
+        <DeckStats deck={deck} />
+      </div>
+    </Collapse>
+  )
+}
+
+// The deck at a glance in one line: the average mana value, lands and spells. It opens the full
+// stats below it; open or closed is remembered in this browser. The public deck page's.
+export function DeckStatsLine({ deck }: { deck: DeckSections & { format: string } }) {
+  const [open, toggle] = useStatsShown()
   const stats = deckStats(deck)
   const spells = stats.curve.reduce((a, b) => a + b, 0)
   return (
     <section className={classes.line} aria-label="Deck stats">
-      <UnstyledButton className={classes.summary} aria-expanded={open} onClick={() => setShown(open ? 'closed' : 'open')}>
+      <UnstyledButton className={classes.summary} aria-expanded={open} onClick={toggle}>
         <span className={classes.summaryText}>
           {spells > 0 && <>Mana value {stats.averageManaValue.toFixed(2)} on average · </>}
           {stats.lands} {stats.lands === 1 ? 'land' : 'lands'} · {spells} {spells === 1 ? 'spell' : 'spells'}

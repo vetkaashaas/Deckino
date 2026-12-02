@@ -111,30 +111,76 @@ export const targetSize = (format: string) => (format === 'commander' ? 100 : fo
 
 export const countCards = (entries: DeckEntry[]) => entries.reduce((sum, e) => sum + e.quantity, 0)
 
-// The deck as a decklist, in the layout the API's DeckText.Write exports and DeckText.Parse reads back
-// (printing and finish included, so it round-trips). A double-faced card goes by its front face.
-// "4 Lightning Bolt (2X2) 117 *F*": a decklist line, as Arena, MTGO and the import read it.
+// "4 Lightning Bolt (2X2) 117 *F*": a decklist line in the layout the API's DeckText.Write exports and DeckText.Parse
+// reads back (printing and finish included, so it round-trips). A double-faced card goes by its front face.
 export function cardLine(quantity: number, finish: Finish, card: DeckCard) {
-  const name = card.backImage ? card.name.split(' // ')[0] : card.name
-  const marker = finish === 'foil' ? ' *F*' : finish === 'etched' ? ' *E*' : ''
-  return `${quantity} ${name} (${card.setCode.toUpperCase()}) ${card.collectorNumber}${marker}`
+  return `${quantity} ${frontName(card)} (${card.setCode.toUpperCase()}) ${card.collectorNumber}${foilMarker(finish)}`
 }
 
-export function deckText(deck: { format: string } & DeckSections) {
-  const sections: [string, DeckEntry[]][] = [
-    ['Commander', deck.commander],
-    ['Deck', deck.mainboard],
-    [sectionLabel('sideboard', deck.format), deck.sideboard],
-  ]
-  return sections
-    .filter(([, entries]) => entries.length > 0)
-    .map(([header, entries]) =>
-      [
-        header,
-        ...entries.map(({ quantity, finish, card }) => cardLine(quantity, finish, card)),
-      ].join('\n'),
-    )
+const frontName = (card: DeckCard) => (card.backImage ? card.name.split(' // ')[0] : card.name)
+const foilMarker = (finish: Finish) => (finish === 'foil' ? ' *F*' : finish === 'etched' ? ' *E*' : '')
+
+// Where the decklist goes: the text each deck builder, game client or Tabletop Simulator table imports. Only
+// Deckino's own is edited on the deck page: the others leave out what their importer can't read (the printing, the
+// finish, a Commander deck's maybeboard), so applying one would lose it.
+export const textStyles = [
+  { value: 'deckino', label: 'Deckino' },
+  { value: 'moxfield', label: 'Moxfield' },
+  { value: 'archidekt', label: 'Archidekt' },
+  { value: 'tappedout', label: 'TappedOut' },
+  { value: 'mtggoldfish', label: 'MTGGoldfish' },
+  { value: 'arena', label: 'MTG Arena' },
+  { value: 'mtgo', label: 'MTGO' },
+  { value: 'tts', label: 'Tabletop Simulator' },
+] as const
+export type TextStyle = (typeof textStyles)[number]['value']
+
+// Blocks of lines with an optional header line each, a blank line between them; empty blocks are left out.
+const blocks = (list: [string, string[]][]) =>
+  list
+    .filter(([, lines]) => lines.length > 0)
+    .map(([header, lines]) => (header ? [header, ...lines] : lines).join('\n'))
     .join('\n\n')
+
+export function deckText(deck: { format: string } & DeckSections, style: TextStyle = 'deckino') {
+  const { commander, mainboard, sideboard } = deck
+  const side = sectionLabel('sideboard', deck.format) // a Commander deck's is its maybeboard
+  const played = isSingleton(deck.format) ? [] : sideboard // the game clients and tables leave a maybeboard out
+  const full = (e: DeckEntry) => cardLine(e.quantity, e.finish, e.card)
+  const plain = (e: DeckEntry) => `${e.quantity} ${frontName(e.card)}`
+  switch (style) {
+    // "1x Sol Ring (c21) 263 *F* [Commander{top}]": Archidekt's export, its categories placing the cards.
+    case 'archidekt': {
+      const line = (category: string) => (e: DeckEntry) =>
+        `${e.quantity}x ${frontName(e.card)} (${e.card.setCode}) ${e.card.collectorNumber}${foilMarker(e.finish)}${category}`
+      return [...commander.map(line(' [Commander{top}]')), ...mainboard.map(line('')), ...sideboard.map(line(` [${side}]`))].join('\n')
+    }
+    // "1x Sol Ring *CMDR*": TappedOut marks the commander and foils on the line; it picks its own printings.
+    case 'tappedout': {
+      const line = (e: DeckEntry, marker = '') => `${e.quantity}x ${frontName(e.card)}${e.finish === 'nonfoil' ? '' : ' *F*'}${marker}`
+      return blocks([
+        ['', [...commander.map((e) => line(e, ' *CMDR*')), ...mainboard.map((e) => line(e))]],
+        ['Sideboard:', sideboard.map((e) => line(e))],
+      ])
+    }
+    // Arena's import, which MTGGoldfish reads too: names only, as Arena has its own printings and no foils.
+    case 'mtggoldfish':
+    case 'arena':
+      return blocks([['Commander', commander.map(plain)], ['Deck', mainboard.map(plain)], ['Sideboard', played.map(plain)]])
+    // MTGO's: the deck, a blank line, the sideboard. A commander goes in the sideboard there.
+    case 'mtgo':
+      return blocks([['', mainboard.map(plain)], ['', [...commander, ...played].map(plain)]])
+    // The MTG Deck Loader on Tabletop Simulator's commander tables, pasted into a player's notebook: exactly these
+    // headers, and "1 Sol Ring (C21) 263" lines, the collector number only when it's letters and digits.
+    case 'tts': {
+      const line = (e: DeckEntry) =>
+        `${e.quantity} ${frontName(e.card)} (${e.card.setCode.toUpperCase()})${/^[A-Za-z0-9]+$/.test(e.card.collectorNumber) ? ` ${e.card.collectorNumber}` : ''}`
+      return blocks([['Commander', commander.map(line)], ['Deck', mainboard.map(line)], ['Sideboard', played.map(line)]])
+    }
+    // Deckino's own, which Moxfield imports as it is: printing and finish included, so it round-trips.
+    default:
+      return blocks([['Commander', commander.map(full)], ['Deck', mainboard.map(full)], [side, sideboard.map(full)]])
+  }
 }
 
 type Prices = Api.CardPrices

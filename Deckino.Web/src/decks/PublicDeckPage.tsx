@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Container, Group, SegmentedControl, Skeleton, Text, Title } from '@mantine/core'
+import { Alert, Badge, Button, Container, Group, SegmentedControl, Skeleton, Stack, Text, Title } from '@mantine/core'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { ApiError, getJson, sendJson } from '../api'
@@ -12,6 +12,7 @@ import { sticky, useStuck } from '../components/sticky'
 import { DeckGallery, DeckTokens, GallerySizeControl, useDeckTokens, useGallerySize } from './DeckGallery'
 import { DeckStacks } from './DeckStacks'
 import { DeckStatsLine } from './DeckStats'
+import { TextStyleBar, textStyleHint, useTextStyle } from './DeckTextEditor'
 import classes from './DeckPage.module.css'
 import { Icon } from '../components/Icon'
 import { Playtest } from '../goldfish/Playtest'
@@ -93,6 +94,7 @@ export default function PublicDeckPage() {
   const deckOrder = useDeckOrder(currency)
   const { order } = deckOrder
   const [view, setView] = useState<'list' | 'gallery' | 'stacks' | 'text'>('gallery')
+  const [textStyle, setTextStyle] = useTextStyle()
   const [bar, stuck] = useStuck<HTMLDivElement>()
   const tokens = useDeckTokens(found && found !== 'failed' ? found.deck : undefined)
 
@@ -207,11 +209,15 @@ export default function PublicDeckPage() {
           {view !== 'text' && <DeckJumps deck={deck} format={deck.format} order={order} tokens={tokens.length} />}
         </div>
 
-        {/* The decklist to read or select; "Copy decklist" above copies the same text. */}
+        {/* The decklist to read or copy, in the layout of the site it's going to. */}
         {view === 'text' ? (
-          <pre className={classes.textList} aria-label="Decklist">
-            {deckText(deck)}
-          </pre>
+          <Stack gap="md" mb="xl">
+            <TextStyleBar style={textStyle} onChange={setTextStyle} text={deckText(deck, textStyle)} />
+            {textStyle !== 'deckino' && <Text size="sm" c="dimmed">{textStyleHint(textStyle)}</Text>}
+            <pre className={classes.textList} aria-label="Decklist">
+              {deckText(deck, textStyle)}
+            </pre>
+          </Stack>
         ) : sections.map((name) => (
           <DeckSection
             key={name}

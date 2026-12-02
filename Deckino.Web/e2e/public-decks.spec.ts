@@ -35,6 +35,7 @@ test('anyone can find a public deck, open it and share it; private decks stay hi
 
   // The owner makes a deck public from the deck page.
   await page.goto(`/decks/${bolts}`)
+  await page.getByRole('button', { name: /^Share/ }).click() // public or private, and the link, are under Share
   await page.getByRole('switch', { name: 'Public' }).click()
   await expect(page.getByRole('switch', { name: 'Public' })).toBeChecked()
   await expect(page.getByRole('link', { name: 'Public page' })).toHaveAttribute('href', `/deck/${bolts}`)
@@ -123,6 +124,7 @@ test('a signed-in visitor copies a public deck into their own decks', async ({ p
   await expect(page.getByRole('heading', { level: 1, name: `Atraxa Counters ${run} (copy)` })).toBeVisible()
   await expect(page).toHaveURL(/\/decks\/[0-9a-f-]+$/)
   await expect(page.getByRole('region', { name: 'Commander', exact: true }).getByRole('listitem', { name: "Atraxa, Praetors' Voice" })).toBeVisible()
+  await page.getByRole('button', { name: /^Share/ }).click()
   await expect(page.getByRole('switch', { name: 'Public' })).not.toBeChecked() // a copy starts private
   await milestone(page, testInfo, '53-copied-deck')
   // The original is untouched.

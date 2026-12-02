@@ -1,0 +1,41 @@
+# EAS uploads the whole Git repo; only the Expo app is needed to build it.
+# When this file exists EAS ignores every .gitignore, so the app's ignores are repeated below.
+/*
+!/Deckino.App
+
+# Deckino.App/.gitignore and the root .gitignore
+node_modules/
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+.metro-health-check*
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.pem
+.env
+.env*.local
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.tsbuildinfo
+.DS_Store
+/Deckino.App/android
+/Deckino.App/modules/*/android/build
+/Deckino.App/ios
+/Deckino.App/e2e-results
+/Deckino.App/example
+/Deckino.App/assets/models/**/*.pt
+/Deckino.App/assets/models/**/*.tflite
+/Deckino.App/assets/models/**/*.bin
+
+# Git-ignored but bundled into the app (require()d in src/scan/models.ts): the build needs them.
+# Refreshed by the ensure-*.ps1 scripts, which scripts/submit-app-android.ps1 runs first.
+!/Deckino.App/assets/models/**/*.onnx
+!/Deckino.App/assets/models/artwork/app-labels.json

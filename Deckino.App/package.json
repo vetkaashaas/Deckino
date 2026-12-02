@@ -60,6 +60,7 @@
     "gen:api": "npx --yes openapi-typescript@7.13.0 ../openapi/deckino.json -o src/api/generated.ts --root-types --root-types-no-schema-prefix",
     "typecheck": "npm run gen:api && tsc --noEmit",
     "lint": "expo lint",
+    "release:android": "npx eas-cli@latest build --platform android --profile production --submit",
     "postinstall": "patch-package"
   },
   "private": true,

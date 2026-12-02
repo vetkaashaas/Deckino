@@ -23,20 +23,44 @@
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
       "permissions": [
-        "android.permission.CAMERA"
+        "android.permission.CAMERA",
+        "android.permission.MODIFY_AUDIO_SETTINGS"
       ],
       "intentFilters": [
         {
           "action": "VIEW",
           "autoVerify": true,
           "data": [
-            { "scheme": "https", "host": "deckino.com", "pathPrefix": "/deck/" },
-            { "scheme": "https", "host": "deckino.com", "pathPrefix": "/binder/" },
-            { "scheme": "https", "host": "deckino.com", "pathPrefix": "/cards/" },
-            { "scheme": "https", "host": "deckino.com", "path": "/verify-email" },
-            { "scheme": "https", "host": "deckino.com", "path": "/reset-password" }
+            {
+              "scheme": "https",
+              "host": "deckino.com",
+              "pathPrefix": "/deck/"
+            },
+            {
+              "scheme": "https",
+              "host": "deckino.com",
+              "pathPrefix": "/binder/"
+            },
+            {
+              "scheme": "https",
+              "host": "deckino.com",
+              "pathPrefix": "/cards/"
+            },
+            {
+              "scheme": "https",
+              "host": "deckino.com",
+              "path": "/verify-email"
+            },
+            {
+              "scheme": "https",
+              "host": "deckino.com",
+              "path": "/reset-password"
+            }
           ],
-          "category": ["BROWSABLE", "DEFAULT"]
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ]
         }
       ],
       "predictiveBackGestureEnabled": false
@@ -136,6 +160,13 @@
       "typedRoutes": true,
       "reactCompiler": true
     },
-    "backgroundColor": "#0B0610"
+    "backgroundColor": "#0B0610",
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "78411729-3cc6-43b6-ba6d-ed9a290d1f2b"
+      }
+    },
+    "owner": "vetkaashaas"
   }
 }

@@ -28,7 +28,7 @@ export function OpeningOdds({ mainboard, format, stacked = false }: { mainboard:
                 <li className={stats.column} aria-label={label}>
                   <span className={stats.value}>{p >= 0.005 ? percent(p) : ''}</span>
                   <span className={stats.track}>
-                    <span className={stats.bar} data-muted={k < 2 || k > 5 || undefined} style={{ height: `${(p / tallest) * 100}%` }} />
+                    <span className={stats.bar} data-muted={k < 2 || k > 5 || undefined} style={{ transform: `scaleY(${p / tallest})` }} />
                   </span>
                   <span className={stats.mv}>{k}</span>
                 </li>

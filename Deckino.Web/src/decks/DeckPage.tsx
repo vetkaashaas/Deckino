@@ -135,7 +135,7 @@ function CompareWithCollection({ deckId }: { deckId: string }) {
   const share = result && result.owned + result.missing > 0 ? (result.owned / (result.owned + result.missing)) * 100 : 0
   return (
     <>
-      <Button variant="default" size="xs" leftSection={<Icon name="style" size={16} />} onClick={show}>
+      <Button variant="default" size="sm" leftSection={<Icon name="style" size={16} />} onClick={show}>
         Compare with my collection
       </Button>
       <Modal opened={open} onClose={dialog.close} title="Compared with your binders" centered size="lg">
@@ -485,8 +485,9 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
   const sideLabel = sectionLabel('sideboard', format).toLowerCase()
   const addLabels: Record<SectionName, string> = {
     commander: needsCommander ? 'Search for your commander' : 'Search for a second commander',
-    mainboard: 'Search cards to add to the mainboard',
-    sideboard: `Search cards to add to the ${sideLabel}`,
+    // The Add to control beside it says where.
+    mainboard: 'Search cards',
+    sideboard: 'Search cards',
   }
   const [bar, stuck] = useStuck<HTMLDivElement>()
 
@@ -505,8 +506,9 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
                 onChange={(e) => setVisibility(e.currentTarget.checked)}
                 className={classes.publicSwitch}
               />
-              <Group gap="xs" wrap="nowrap">
+              <Group gap="xs">
                 <Playtest deck={draft} storageKey={`deck:${saved.id}`} href={`/decks/${saved.id}`} />
+                {all.length > 0 && <CompareWithCollection deckId={saved.id} />}
                 {isPublic && (
                   <>
                     <CopyButton value={`${window.location.origin}/deck/${saved.id}`}>
@@ -591,7 +593,7 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
 
         {all.length > 0 && <DeckStatsLine deck={draft} />}
 
-        {/* Where to add, the search, the view and the jumps stay under the header while the deck scrolls; compare doesn't. */}
+        {/* Where to add, the search, the view and the jumps stay under the header while the deck scrolls. */}
         <div ref={bar} className={`${sticky} ${classes.toolbar}`} data-stuck={stuck || undefined}>
           <div className={classes.addGroup}>
             <SegmentedControl
@@ -635,11 +637,6 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
           </Group>
           {view !== 'text' && <DeckJumps deck={draft} format={format} order={order} tokens={tokens.length} />}
         </div>
-        {all.length > 0 && (
-          <div className={classes.viewRow}>
-            <CompareWithCollection deckId={saved.id} />
-          </div>
-        )}
         {notice && (
           <Text size="sm" c="warning" role="status" mb="md">
             {notice}

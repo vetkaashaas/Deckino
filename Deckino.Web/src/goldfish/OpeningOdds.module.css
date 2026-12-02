@@ -45,9 +45,7 @@
   white-space: nowrap;
 }
 
-.table td[data-level='good'] {
-  color: var(--mantine-color-success-4);
-}
+/* A good chance is plain text: only the weak ones are coloured, so they stand out. */
 
 .table td[data-level='fair'] {
   color: var(--mantine-color-warning-4);

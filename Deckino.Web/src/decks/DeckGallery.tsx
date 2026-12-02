@@ -97,7 +97,7 @@ function GalleryCard({ entry, actions, currency }: { entry: DeckEntry; actions?:
         <div className={classes.details}>
           <span className={classes.price}>{formatPrice(entryPrice(entry, currency), currency)}</span>
           {foil && (
-            <Badge size="xs" variant="gradient">
+            <Badge size="xs" variant="light">
               {finishLabels[entry.finish]}
             </Badge>
           )}

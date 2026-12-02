@@ -105,7 +105,7 @@ test('a user builds, saves, edits and deletes a deck', async ({ page }, testInfo
   await expect(panel).toBeHidden()
 
   // Then the rest of the deck goes to the mainboard.
-  await expect(page.getByRole('combobox', { name: 'Add a card' })).toHaveAttribute('placeholder', 'Search cards to add to the mainboard')
+  await expect(page.getByRole('combobox', { name: 'Add a card' })).toHaveAttribute('placeholder', 'Search cards')
   // Commander is singleton, the commander included: a second Atraxa doesn't go in.
   await page.getByRole('combobox', { name: 'Add a card' }).fill('atraxa')
   await page.getByRole('option').filter({ has: page.getByText("Atraxa, Praetors' Voice", { exact: true }) }).click()

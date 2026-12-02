@@ -81,9 +81,9 @@
 }
 
 .format input {
-  font-weight: 600;
-  background: color-mix(in srgb, var(--mantine-color-purple-9) 55%, transparent);
-  border-color: transparent;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--mantine-color-dark-7) 60%, transparent);
+  border: var(--deckino-hairline);
 }
 
 .pips {
@@ -93,10 +93,7 @@
 }
 
 .publicSwitch {
-  padding: 8px 12px;
-  border-radius: var(--mantine-radius-md);
-  background: color-mix(in srgb, var(--mantine-color-dark-7) 60%, transparent);
-  backdrop-filter: blur(8px);
+  margin-right: var(--mantine-spacing-xs);
 }
 
 /* Legality: a chip, opening into its reasons. */
@@ -148,7 +145,7 @@
   background: color-mix(in srgb, var(--mantine-color-warning-9) 30%, var(--mantine-color-dark-7));
   color: var(--mantine-color-warning-2);
   font-size: var(--mantine-font-size-sm);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .legality[data-legal] .legalityChip {
@@ -157,16 +154,11 @@
   color: var(--mantine-color-success-2);
 }
 
+/* How many reasons, after a hairline divider. */
 .legalityCount {
-  display: inline-grid;
-  place-items: center;
-  min-width: 20px;
-  height: 20px;
-  padding-inline: 6px;
-  border-radius: var(--mantine-radius-md);
-  background: var(--mantine-color-warning-5);
-  color: var(--mantine-color-dark-8);
-  font-size: var(--mantine-font-size-xs);
+  margin-left: 2px;
+  padding-left: 8px;
+  border-left: 1px solid color-mix(in srgb, currentColor 35%, transparent);
   font-variant-numeric: tabular-nums;
 }
 
@@ -180,7 +172,7 @@
 
 .legalityList {
   margin: 8px 0 0;
-  padding: 10px 14px 10px 30px;
+  padding: 8px 12px 8px 28px;
   border-radius: var(--mantine-radius-md);
   background: color-mix(in srgb, var(--mantine-color-dark-8) 80%, transparent);
   color: var(--mantine-color-dark-0);
@@ -256,22 +248,13 @@
   padding: 2px var(--mantine-spacing-sm);
   border-radius: var(--mantine-radius-xl);
   font-size: var(--mantine-font-size-sm);
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   background: var(--mantine-color-dark-6);
 }
 
 .jump:hover {
   background: var(--mantine-color-dark-5);
-}
-
-/* Compare with the collection; scrolls away. */
-.viewRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--mantine-spacing-sm) var(--mantine-spacing-md);
-  margin-bottom: var(--mantine-spacing-md);
 }
 
 .viewGroup {
@@ -288,6 +271,14 @@
 }
 
 @media (max-width: 36em) {
+  .facts {
+    column-gap: var(--mantine-spacing-sm);
+  }
+
+  .format {
+    width: 120px;
+  }
+
   .addGroup {
     flex-basis: 100%;
     flex-direction: column;
@@ -309,6 +300,7 @@
 
 .sectionTitle {
   margin-bottom: var(--mantine-spacing-sm);
+  font-weight: 600;
 }
 
 .count {
@@ -321,9 +313,43 @@
   margin-top: var(--mantine-spacing-lg);
 }
 
+/* Wide screens: the groups in two columns, each group whole (a single group splits between its rows). Space under
+   each group, not above it: a margin at the top of a column would be dropped. */
+@media (min-width: 75em) {
+  .groups[data-columns] {
+    columns: 2;
+    column-gap: var(--mantine-spacing-xl);
+    margin-bottom: calc(-1 * var(--mantine-spacing-lg));
+  }
+
+  [data-columns] > .group {
+    padding-bottom: var(--mantine-spacing-lg);
+    break-inside: avoid;
+  }
+
+  [data-columns] > .group + .group {
+    margin-top: 0;
+  }
+
+  [data-columns][data-single] > .group {
+    break-inside: auto;
+  }
+
+  [data-columns] .groupTitle {
+    break-after: avoid;
+  }
+
+  [data-columns] .rows > li {
+    break-inside: avoid;
+  }
+}
+
+/* A label over its rows: the body font, so it doesn't compete with the section's title. */
 .groupTitle {
   margin-bottom: var(--mantine-spacing-xs);
+  font-family: var(--mantine-font-family);
   font-size: var(--mantine-font-size-md);
+  font-weight: 500;
 }
 
 .rows {
@@ -424,7 +450,7 @@ li.row:hover {
 /* A count like a binder row's. */
 .single {
   width: 100%;
-  font-weight: 600;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -451,6 +477,11 @@ li.row:hover {
   font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The finish badge keeps its word; the name gives way. */
+.name > :not(.cardName) {
+  flex: none;
 }
 
 a.cardName {

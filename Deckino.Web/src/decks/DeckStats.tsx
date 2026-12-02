@@ -8,24 +8,16 @@ import classes from './DeckStats.module.css'
 
 const colorNames: Record<string, string> = { W: 'White', U: 'Blue', B: 'Black', R: 'Red', G: 'Green' }
 
-// The deck at a glance in one line: a small mana curve, the average mana value, lands and spells. It opens the full
+// The deck at a glance in one line: the average mana value, lands and spells. It opens the full
 // stats below it; open or closed is remembered in this browser.
 export function DeckStatsLine({ deck }: { deck: DeckSections & { format: string } }) {
   const [shown, setShown] = useRemembered('deckino.deckStats', ['open', 'closed'], 'closed')
   const open = shown === 'open'
   const stats = deckStats(deck)
   const spells = stats.curve.reduce((a, b) => a + b, 0)
-  const tallest = Math.max(1, ...stats.curve)
   return (
     <section className={classes.line} aria-label="Deck stats">
       <UnstyledButton className={classes.summary} aria-expanded={open} onClick={() => setShown(open ? 'closed' : 'open')}>
-        {spells > 0 && (
-          <span className={classes.miniCurve} aria-hidden="true">
-            {stats.curve.map((count, mv) => (
-              <span key={mv} style={{ height: `${Math.max(count ? 15 : 0, (count / tallest) * 100)}%` }} />
-            ))}
-          </span>
-        )}
         <span className={classes.summaryText}>
           {spells > 0 && <>Mana value {stats.averageManaValue.toFixed(2)} on average · </>}
           {stats.lands} {stats.lands === 1 ? 'land' : 'lands'} · {spells} {spells === 1 ? 'spell' : 'spells'}
@@ -64,7 +56,7 @@ export function DeckStats({ deck }: { deck: DeckSections & { format: string } })
                 <li className={classes.column} aria-label={label}>
                   <span className={classes.value}>{count || ''}</span>
                   <span className={classes.track}>
-                    <span className={classes.bar} style={{ height: `${(count / tallest) * 100}%` }} />
+                    <span className={classes.bar} style={{ transform: `scaleY(${count / tallest})` }} />
                   </span>
                   <span className={classes.mv}>{mv === 7 ? '7+' : mv}</span>
                 </li>
@@ -90,7 +82,7 @@ export function DeckStats({ deck }: { deck: DeckSections & { format: string } })
                     <ManaSymbols text={`{${c}}`} />
                   </span>
                   <span className={classes.track} data-horizontal>
-                    <span className={classes.bar} data-color={c} style={{ width: `${share}%` }} />
+                    <span className={classes.bar} data-color={c} style={{ transform: `scaleX(${share / 100})` }} />
                   </span>
                   <span className={classes.share}>{share}%</span>
                 </li>

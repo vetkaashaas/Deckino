@@ -91,7 +91,7 @@ export function CardName({ entry, link = false }: { entry: DeckEntry; link?: boo
         <span className={classes.cardName}>{card.name}</span>
       )}
       {entry.finish !== 'nonfoil' && (
-        <Badge size="xs" variant="gradient">
+        <Badge size="xs" variant="light">
           {finishLabels[entry.finish]}
         </Badge>
       )}
@@ -162,29 +162,33 @@ export function DeckSection({
         {label} <span className={classes.count}>{countCards(entries)}</span>
       </Title>
       {entries.length === 0 && empty && <Text c="dimmed">{empty}</Text>}
-      {stacks ??
-        groups.map((group) => (
-          <div key={group.label || 'all'} className={classes.group}>
-            {group.label && (
-              <Title order={3} id={jumpId(name, group.label)} className={classes.groupTitle}>
-                <TypeLabel label={group.label} size={18} /> <span className={classes.count}>{countCards(group.entries)}</span>
-              </Title>
-            )}
-            <ul className={classes.rows}>
-              {group.entries.map((entry) => (
-                <li key={entryKey(entry)} className={onOpen ? undefined : classes.row} aria-label={entry.card.name}>
-                  {onOpen ? (
-                    <UnstyledButton className={classes.row} aria-label={`Edit ${entry.card.name}`} onClick={() => onOpen(entry)}>
-                      <EntryCells section={name} entry={entry} currency={order.currency} link={false} />
-                    </UnstyledButton>
-                  ) : (
-                    <EntryCells section={name} entry={entry} currency={order.currency} link />
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        ))}
+      {/* On a wide screen a section of 8 cards or more flows into two columns (DeckPage.module.css .groups). */}
+      {stacks ?? (
+        <div className={classes.groups} data-columns={entries.length >= 8 || undefined} data-single={groups.length === 1 || undefined}>
+          {groups.map((group) => (
+            <div key={group.label || 'all'} className={classes.group}>
+              {group.label && (
+                <Title order={3} id={jumpId(name, group.label)} className={classes.groupTitle}>
+                  <TypeLabel label={group.label} size={18} /> <span className={classes.count}>{countCards(group.entries)}</span>
+                </Title>
+              )}
+              <ul className={classes.rows}>
+                {group.entries.map((entry) => (
+                  <li key={entryKey(entry)} className={onOpen ? undefined : classes.row} aria-label={entry.card.name}>
+                    {onOpen ? (
+                      <UnstyledButton className={classes.row} aria-label={`Edit ${entry.card.name}`} onClick={() => onOpen(entry)}>
+                        <EntryCells section={name} entry={entry} currency={order.currency} link={false} />
+                      </UnstyledButton>
+                    ) : (
+                      <EntryCells section={name} entry={entry} currency={order.currency} link />
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      )}
     </section>
   )
 }

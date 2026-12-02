@@ -149,7 +149,10 @@ export function OAuthButtons() {
     if (busy) return;
     setBusy(true);
     try {
-      if (await signInWithGoogle(id)) router.back();
+      const account = await signInWithGoogle(id);
+      // A new account asks for its username (the API's pick is only a suggestion), in place of this screen.
+      if (account?.pickUsername) router.replace('/account/username');
+      else if (account) router.back();
     } catch (error) {
       // The API's answers say what to do; the sheet's own errors (no network, a setup problem) are for developers.
       const message = error instanceof ApiError ? error.message : "Couldn't reach Google. Try again, or sign in with your email.";

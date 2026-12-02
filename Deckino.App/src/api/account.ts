@@ -35,14 +35,14 @@ export async function signIn(email: string, password: string): Promise<void> {
 
 /**
  * Google's account sheet, then the API trades its ID token for a session (finding or making the account the way the
- * website does). False when the person closed the sheet.
+ * website does). The signed-in account, or null when the person closed the sheet.
  */
-export async function signInWithGoogle(clientId: string): Promise<boolean> {
-  if (!GoogleSignIn) return false;
+export async function signInWithGoogle(clientId: string): Promise<Account | null> {
+  if (!GoogleSignIn) return null;
   const idToken = await GoogleSignIn.signIn(clientId);
-  if (!idToken) return false;
+  if (!idToken) return null;
   setTokens(await send('POST', '/api/auth/google', { body: { idToken } }));
-  return true;
+  return queryClient.fetchQuery({ queryKey: ['account'], queryFn: () => send('GET', '/api/account/me') });
 }
 
 export function signOut(): void {

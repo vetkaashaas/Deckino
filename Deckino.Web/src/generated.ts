@@ -2917,6 +2917,7 @@ export interface components {
             createdAt: string;
             isAdmin: boolean;
             hasPassword: boolean;
+            pickUsername: boolean;
         };
         AddBinderCardsRequest: {
             card: null | components["schemas"]["BinderCardRequest"];

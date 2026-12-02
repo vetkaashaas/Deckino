@@ -2473,7 +2473,8 @@
           "email",
           "createdAt",
           "isAdmin",
-          "hasPassword"
+          "hasPassword",
+          "pickUsername"
         ],
         "type": "object",
         "properties": {
@@ -2495,6 +2496,9 @@
             "type": "boolean"
           },
           "hasPassword": {
+            "type": "boolean"
+          },
+          "pickUsername": {
             "type": "boolean"
           }
         }

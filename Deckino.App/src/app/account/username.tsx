@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Text } from 'react-native';
-import { useRouter } from 'expo-router';
+import { Stack, useRouter } from 'expo-router';
 
 import { changeUsername, useAccount } from '@/api/account';
 import { Field, FormMessage, FormScreen, useSubmit } from '@/components/form';
@@ -13,15 +13,21 @@ export default function UsernameScreen() {
   const [edited, setUsername] = useState<string | null>(null);
   const username = edited ?? account?.username ?? ''; // the current name until it's edited, once it has loaded
   const form = useSubmit();
+  const pick = account?.pickUsername; // just signed up with Google: confirm or change the suggested name
 
   async function submit() {
     if (await form.submit(() => changeUsername(username.trim()))) router.back();
   }
 
   return (
-    <FormScreen actions={<Button label={form.busy ? 'Saving…' : 'Save username'} onPress={() => void submit()} />}>
+    <FormScreen
+      actions={<Button label={form.busy ? 'Saving…' : pick ? 'Continue' : 'Save username'} onPress={() => void submit()} />}
+    >
+      {pick ? <Stack.Screen options={{ title: 'Pick a username' }} /> : null}
       <Text style={[type.body, { color: colors.textMuted }]}>
-        Your username shows on your public decks and binders. Changing it signs you out of Deckino on your other devices.
+        {pick
+          ? 'Your username shows on your public decks and binders. Keep this one or type your own. You can change it later in your profile.'
+          : 'Your username shows on your public decks and binders. Changing it signs you out of Deckino on your other devices.'}
       </Text>
       <FormMessage message={form.message} />
       <Field

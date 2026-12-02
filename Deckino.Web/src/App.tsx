@@ -2,7 +2,7 @@ import { Anchor, AppShell, Burger, Button, Container, Group, NavLink as MantineN
 import { useDisclosure } from '@mantine/hooks'
 import { lazy, Suspense, useEffect } from 'react'
 import { createBrowserRouter, Link, Navigate, NavLink, Route, RouterProvider, Routes, useLocation } from 'react-router'
-import AccountPage from './account/AccountPage'
+import AccountPage, { PickUsernameDialog } from './account/AccountPage'
 import { useAuth } from './account/auth'
 import { AuthProvider } from './account/AuthProvider'
 import LoginPage from './account/LoginPage'
@@ -266,6 +266,8 @@ function Shell() {
 
         <Footer />
       </AppShell.Main>
+
+      {account?.pickUsername && <PickUsernameDialog account={account} />}
 
       {/* Signed in on a phone: the app's tab bar instead of the header's links (the header keeps the avatar). */}
       {account && (

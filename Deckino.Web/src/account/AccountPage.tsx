@@ -57,6 +57,38 @@ function Saved({ children }: { children: ReactNode }) {
   )
 }
 
+// Right after a Google sign-up, on whatever page it returned to: keep the suggested username or type another.
+// Continue is the only way on; saving even the same name clears the API's PickUsername.
+export function PickUsernameDialog({ account }: { account: Account }) {
+  const { setAccount } = useAuth()
+  const form = useForm({ initialValues: { username: account.username }, validate: { username: rules.username } })
+  const { submit, error, submitting } = useApiSubmit(form)
+
+  return (
+    <Modal opened onClose={() => {}} withCloseButton={false} closeOnClickOutside={false} closeOnEscape={false} title="Pick a username" centered>
+      <form
+        onSubmit={submit(async (values) => {
+          const answer = await sendJson('PUT', '/api/account/username', values)
+          if ('id' in answer) setAccount(answer)
+        })}
+        noValidate
+      >
+        <Stack gap="sm">
+          <Text size="sm" c="dimmed">
+            Your username shows on the decks and binders you share. Keep this one or type your own. You can change it later on
+            your account page.
+          </Text>
+          {error && <Alert color="danger" role="alert">{error}</Alert>}
+          <TextInput label="Username" autoComplete="username" data-autofocus {...form.getInputProps('username')} />
+          <Button type="submit" loading={submitting}>
+            Continue
+          </Button>
+        </Stack>
+      </form>
+    </Modal>
+  )
+}
+
 function UsernameRow({ account }: { account: Account }) {
   const { setAccount } = useAuth()
   const [editing, edit] = useDisclosure()

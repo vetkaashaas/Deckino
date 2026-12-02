@@ -185,7 +185,7 @@ public static partial class ExternalLogins
     private const string GoogleProvider = "Google";
 
     // A new account with a confirmed email and no password (forgot password sets one). The username comes from the
-    // provider's name or the email, and can be changed on the account page.
+    // provider's name or the email, a suggestion the person confirms or changes next (PickUsername).
     private static async Task<User?> CreateAsync(UserManager<User> users, string email, string? name)
     {
         var stem = NotAllowed().Replace(name ?? "", "");
@@ -201,6 +201,7 @@ public static partial class ExternalLogins
                 Email = email,
                 EmailConfirmed = true,
                 CreatedAt = DateTimeOffset.UtcNow,
+                PickUsername = true,
             };
             var created = await users.CreateAsync(user);
             if (created.Succeeded) return user;

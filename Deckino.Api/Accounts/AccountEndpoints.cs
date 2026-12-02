@@ -247,6 +247,7 @@ public static class AccountEndpoints
         ChangeUsernameRequest request, HttpContext http, ClaimsPrincipal principal, UserManager<User> users, SignInManager<User> signIn)
     {
         if (await users.GetUserAsync(principal) is not { } user) return TypedResults.Unauthorized();
+        user.PickUsername = false; // saved with the name, even an unchanged one (keeping the suggestion)
         var result = await users.SetUserNameAsync(user, request.Username?.Trim());
         if (!result.Succeeded) return Invalid(result.Errors);
         if (await RenewSessionAsync(http, signIn, user) is { } tokens) return tokens;
@@ -333,8 +334,9 @@ public record DeleteAccountRequest(string? Password);
 public record RefreshRequest(string? RefreshToken);
 
 // HasPassword is false for an account made with Google or Apple until forgot password sets one.
-public record AccountResponse(Guid Id, string Username, string Email, DateTimeOffset CreatedAt, bool IsAdmin, bool HasPassword)
+public record AccountResponse(Guid Id, string Username, string Email, DateTimeOffset CreatedAt, bool IsAdmin, bool HasPassword,
+    bool PickUsername)
 {
     public static AccountResponse From(User user) =>
-        new(user.Id, user.UserName!, user.Email!, user.CreatedAt, user.IsAdmin, user.PasswordHash is not null);
+        new(user.Id, user.UserName!, user.Email!, user.CreatedAt, user.IsAdmin, user.PasswordHash is not null, user.PickUsername);
 }

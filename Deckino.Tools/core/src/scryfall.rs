@@ -194,6 +194,7 @@ pub struct ScryfallImageUrisDto {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ScryfallCardFaceDto {
+    pub oracle_id: Option<String>,
     pub illustration_id: Option<String>,
     pub image_uris: Option<ScryfallImageUrisDto>,
 }

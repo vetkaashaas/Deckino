@@ -765,7 +765,10 @@ fn card_rows(dto: &ScryfallCardDto) -> (CardRow, Vec<ImageRow>) {
     let is_paper = dto.is_available_in_paper();
     let row = CardRow {
         id: dto.id.clone(),
-        oracle_id: dto.oracle_id.clone(),
+        // A reversible card (REX Command Tower, SLD basics) carries its oracle id on each face, not the card.
+        oracle_id: dto.oracle_id.clone().or_else(|| {
+            dto.card_faces.as_ref().and_then(|faces| faces.first()).and_then(|face| face.oracle_id.clone())
+        }),
         illustration_id: faces
             .first()
             .and_then(|face| face.illustration_id.clone())

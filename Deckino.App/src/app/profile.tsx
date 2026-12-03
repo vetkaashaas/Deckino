@@ -187,7 +187,16 @@ function AccountRows() {
     <>
       <ListRow title="Username" trailing={<Value text={account?.username ?? ''} chevron />} onPress={() => router.push('/account/username')} />
       <ListRow title="Email" trailing={<Value text={account?.email ?? ''} />} />
-      <ListRow title="Change password" trailing={<Chevron />} onPress={() => router.push('/account/password')} />
+      {account?.hasPassword === false ? (
+        // Made with Google: no password to change; the emailed reset link sets a first one (as on the website).
+        <ListRow
+          title="Set a password"
+          trailing={<Chevron />}
+          onPress={() => router.push({ pathname: '/forgot-password', params: { email: account.email } })}
+        />
+      ) : (
+        <ListRow title="Change password" trailing={<Chevron />} onPress={() => router.push('/account/password')} />
+      )}
       <ListRow title="Sign out" onPress={signOut} />
       <ListRow
         title="Delete account"

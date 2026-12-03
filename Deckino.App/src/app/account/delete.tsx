@@ -58,16 +58,19 @@ export default function DeleteAccountScreen() {
         Scan photos you shared to improve recognition are kept as photos of cards, no longer linked to anyone.
       </Text>
       <FormMessage message={form.message} />
-      <Field
-        label="Password"
-        value={password}
-        onChangeText={setPassword}
-        error={form.fields.password}
-        secret
-        autoComplete="current-password"
-        textContentType="password"
-        placeholder="Enter your password to confirm"
-      />
+      {/* An account made with Google has no password to ask for (the API skips the check). */}
+      {account?.hasPassword === false ? null : (
+        <Field
+          label="Password"
+          value={password}
+          onChangeText={setPassword}
+          error={form.fields.password}
+          secret
+          autoComplete="current-password"
+          textContentType="password"
+          placeholder="Enter your password to confirm"
+        />
+      )}
     </FormScreen>
   );
 }

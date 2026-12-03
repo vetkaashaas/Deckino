@@ -17,10 +17,10 @@ import { colors, fonts, type } from '@/theme';
 export default function WelcomeScreen() {
   const router = useRouter();
   const [heroHeight, setHeroHeight] = useState(0);
-  // Back here from sign-in or registration, signed in: the welcome is done.
+  // Back here from sign-in or registration, signed in: the welcome is done, on to Home (not the Profile it may cover).
   useFocusEffect(
     useCallback(() => {
-      if (getTokens() !== null) router.back();
+      if (getTokens() !== null) router.dismissTo('/');
     }, [router]),
   );
   const notNow = () => {

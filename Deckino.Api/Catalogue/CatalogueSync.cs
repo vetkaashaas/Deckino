@@ -45,6 +45,15 @@ public sealed class CatalogueSync(
                 // The transaction rolled back, so the previous catalogue is intact; the next tick retries.
                 logger.LogError(e, "Catalogue sync failed");
             }
+            // After every check, imported or not: today's prices, and a new day moves "a week ago" on.
+            try
+            {
+                await PriceEndpoints.RefreshMarketAsync(scopes);
+            }
+            catch (Exception e) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogError(e, "Market movers refresh failed"); // the previous movers stay
+            }
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 

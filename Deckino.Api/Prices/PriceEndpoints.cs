@@ -153,10 +153,23 @@ public static class PriceEndpoints
             .ThenBy(m => m.Card.Name).ThenBy(m => m.Card.Id).ThenBy(m => m.Finish).ToList()); // the same order for every page
     }
 
-    // The whole market's biggest moves this week, a page at a time, rising or falling. The same for everyone, so worked
-    // out once a day per currency (as CommanderOfTheDay): requests that arrive while it loads wait for the same load.
+    // The whole market's biggest moves this week, a page at a time, rising or falling. The same for everyone, so kept in
+    // memory per currency and worked out again by CatalogueSync after every check (RefreshMarketAsync): requests never
+    // wait for it, except the first ones before the startup check has finished, which wait for the same load.
     private static readonly Lock MarketGate = new();
-    private static readonly Dictionary<string, (DateOnly Day, Task<MarketMovers> Movers)> Market = [];
+    private static readonly Dictionary<string, Task<MarketMovers>> Market = [];
+    private static readonly string[] MarketCurrencies = ["usd", "eur"];
+
+    // The new movers replace the old only once worked out, so requests meanwhile keep getting the old ones.
+    public static async Task RefreshMarketAsync(IServiceScopeFactory scopes)
+    {
+        var today = DateOnly.FromDateTime(DateTime.UtcNow);
+        foreach (var money in MarketCurrencies)
+        {
+            var movers = await LoadMarketAsync(scopes, money, today);
+            lock (MarketGate) Market[money] = Task.FromResult(movers);
+        }
+    }
 
     // Development only: price history was rewritten (E2E), so the next request works the movers out again.
     public static void ForgetMarket()
@@ -175,17 +188,14 @@ public static class PriceEndpoints
     private static Task<MarketMovers> LoadedMarketAsync(IServiceScopeFactory scopes, string? currency)
     {
         var money = currency == "eur" ? "eur" : "usd";
-        var today = DateOnly.FromDateTime(DateTime.UtcNow);
-        Task<MarketMovers> load;
         lock (MarketGate)
         {
-            // A failed load, or nothing found (no price history from a week ago yet), is tried again by the next request.
-            if (!Market.TryGetValue(money, out var m) || m.Day != today || m.Movers.IsFaulted
-                || m.Movers is { IsCompletedSuccessfully: true, Result: { Rising.Count: 0, Falling.Count: 0 } })
-                Market[money] = m = (today, LoadMarketAsync(scopes, money, today));
-            load = m.Movers;
+            // Not loaded yet, a failed load, or nothing found (no price history from a week ago yet): this request loads.
+            if (!Market.TryGetValue(money, out var movers) || movers.IsFaulted
+                || movers is { IsCompletedSuccessfully: true, Result: { Rising.Count: 0, Falling.Count: 0 } })
+                Market[money] = movers = LoadMarketAsync(scopes, money, DateOnly.FromDateTime(DateTime.UtcNow));
+            return movers;
         }
-        return load;
     }
 
     // Nonfoil prices now against each card's latest change on or before a week ago, for cards worth MarketFloor or more

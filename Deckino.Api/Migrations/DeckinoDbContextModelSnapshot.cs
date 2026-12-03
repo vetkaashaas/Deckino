@@ -405,6 +405,10 @@ namespace Deckino.Api.Migrations
                     b.HasIndex("SetCode")
                         .HasDatabaseName("ix_cards_set_code");
 
+                    b.HasIndex(new[] { "Id" }, "DefaultPrinting")
+                        .HasDatabaseName("ix_cards_default_printing")
+                        .HasFilter("is_default_printing");
+
                     b.ToTable("cards", (string)null);
                 });
 

@@ -44,6 +44,9 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
             card.HasIndex(c => c.SetCode);
             card.HasIndex(c => c.Name).HasMethod("gin").HasOperators("gin_trgm_ops");
             card.HasIndex(c => c.IllustrationIds).HasMethod("gin"); // printings by scanned artwork
+            // The default printings without reading the wide rows: the market movers read ~6 MB here instead of the
+            // whole table (an index-only scan, while the daily import leaves most rows untouched).
+            card.HasIndex(c => c.Id, "DefaultPrinting").HasFilter("is_default_printing").HasDatabaseName("ix_cards_default_printing");
             // Prices and the EDHREC rank change daily and the rest of a printing rarely: a narrow table of their own,
             // so the daily import rewrites small rows instead of every wide card row. Every card has a card_prices row.
             card.OwnsOne(c => c.Price, price =>

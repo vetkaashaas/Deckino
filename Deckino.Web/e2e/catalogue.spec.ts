@@ -32,7 +32,8 @@ async function expectPrinting(page: Page, setName: string, number: string) {
 
 test('sync imports paper printings only and a rerun changes nothing', async ({ request }) => {
   test.skip(!local, 'the sync trigger is development-only')
-  const rerun = await (await request.post('/api/dev/catalogue/sync')).json()
+  // As a new file is imported: only printings whose fingerprint changed are compared (none here). The next, full.
+  const rerun = await (await request.post('/api/dev/catalogue/sync?full=false')).json()
   expect(rerun).toMatchObject({
     error: null,
     cardsRead: 502, // includes the cards of the provider decks in e2e/fixtures (add-deck-cards.mjs), and Krenko's Goblin token (playtest.spec.ts)

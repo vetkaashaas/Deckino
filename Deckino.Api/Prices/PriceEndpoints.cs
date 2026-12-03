@@ -126,12 +126,17 @@ public static class PriceEndpoints
         var ids = owned.Select(o => o.ScryfallId).Distinct().ToList();
         var cards = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToDictionaryAsync(c => c.Id, ct);
 
-        // Each printing's price a week ago: its latest change on or before then.
+        // Each printing's price a week ago: its latest change on or before then. One index lookup per printing, rather
+        // than reading its whole history up to then (what LINQ's GroupBy + First becomes).
         var weekAgo = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(-7);
-        var then = await db.CardPriceSnapshots.AsNoTracking()
-            .Where(s => ids.Contains(s.ScryfallId) && s.Provider == Provider && s.Date <= weekAgo)
-            .GroupBy(s => s.ScryfallId)
-            .Select(g => g.OrderByDescending(s => s.Date).First())
+        var then = await db.CardPriceSnapshots.FromSql(
+                $"""
+                 SELECT s.* FROM unnest({ids.ToArray()}) AS owned(id) CROSS JOIN LATERAL (
+                   SELECT * FROM card_price_snapshots s
+                   WHERE s.scryfall_id = owned.id AND s.provider = {Provider} AND s.date <= {weekAgo}
+                   ORDER BY s.date DESC LIMIT 1) s
+                 """)
+            .AsNoTracking()
             .ToDictionaryAsync(s => s.ScryfallId, ct);
 
         decimal value = 0, change = 0;
@@ -161,12 +166,12 @@ public static class PriceEndpoints
     private static readonly string[] MarketCurrencies = ["usd", "eur"];
 
     // The new movers replace the old only once worked out, so requests meanwhile keep getting the old ones.
-    public static async Task RefreshMarketAsync(IServiceScopeFactory scopes)
+    public static async Task RefreshMarketAsync(IServiceScopeFactory scopes, CancellationToken ct)
     {
         var today = DateOnly.FromDateTime(DateTime.UtcNow);
         foreach (var money in MarketCurrencies)
         {
-            var movers = await LoadMarketAsync(scopes, money, today);
+            var movers = await LoadMarketAsync(scopes, money, today, ct);
             lock (MarketGate) Market[money] = Task.FromResult(movers);
         }
     }
@@ -201,13 +206,15 @@ public static class PriceEndpoints
     // Nonfoil prices now against each card's latest change on or before a week ago, for cards worth MarketFloor or more
     // on both days. Only each card's default printing: promos, Secret Lairs and foreign printings sell too rarely for
     // their prices to mean much. Percent ranks them, so a $2 card that doubled beats a $500 one that rose $20.
-    private static async Task<MarketMovers> LoadMarketAsync(IServiceScopeFactory scopes, string money, DateOnly today)
+    // No token from requests: they share the load, and it must not stop when the one that started it ends.
+    private static async Task<MarketMovers> LoadMarketAsync(
+        IServiceScopeFactory scopes, string money, DateOnly today, CancellationToken ct = default)
     {
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<DeckinoDbContext>();
         var weekAgo = today.AddDays(-7);
         // No history from a week ago yet (a new database): skip the scan below, which every request retries until then.
-        if (!await db.CardPriceSnapshots.AnyAsync(s => s.Provider == Provider && s.Date <= weekAgo))
+        if (!await db.CardPriceSnapshots.AnyAsync(s => s.Provider == Provider && s.Date <= weekAgo, ct))
             return new MarketMovers(Codes.Parse<Currency>(money), [], []);
         var euros = money == "eur";
         var rows = (await db.Cards.AsNoTracking()
@@ -223,7 +230,7 @@ public static class PriceEndpoints
                     .FirstOrDefault(),
             })
             .Where(r => r.Now >= MarketFloor)
-            .ToListAsync())
+            .ToListAsync(ct))
             // Here, not in SQL: there EF would repeat the history lookup once per use of Before.
             .Where(r => r.Before >= MarketFloor && r.Now != r.Before);
         var moved = rows
@@ -234,7 +241,7 @@ public static class PriceEndpoints
         var falling = moved.Where(r => r.Percent < 0).OrderBy(r => r.Percent).Take(MarketMoverCount).ToList();
 
         var ids = rising.Concat(falling).Select(r => r.Id).ToList();
-        var cards = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToDictionaryAsync(c => c.Id);
+        var cards = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToDictionaryAsync(c => c.Id, ct);
         PriceMover Mover((Guid Id, decimal Before, decimal Now, decimal Percent) r) =>
             new(DeckCard.From(cards[r.Id]), Finish.Nonfoil, 1, r.Before, r.Now, r.Now - r.Before, r.Percent);
         return new MarketMovers(Codes.Parse<Currency>(money), rising.Select(Mover).ToList(), falling.Select(Mover).ToList());

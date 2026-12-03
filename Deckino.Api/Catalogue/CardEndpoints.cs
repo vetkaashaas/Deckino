@@ -52,7 +52,8 @@ public static class CardEndpoints
             $"""
              SELECT id AS "Value" FROM (
                SELECT DISTINCT ON (oracle_id) id, name, mana_value, released_at FROM cards
-               WHERE ({setCode} = '' AND is_default_printing OR set_code = {setCode})
+               -- Spelled out both ways, so without a set it plans as just is_default_printing: ix_cards_default_printing.
+               WHERE ({setCode} = '' AND is_default_printing OR {setCode} <> '' AND set_code = {setCode})
                  AND ({name} = '' OR name ILIKE '%' || {nameLike} || '%' OR {name} <% name)
                  AND ({typeLike} = '' OR type_line ILIKE '%' || {typeLike} || '%')
                  AND ({name} <> '' OR {setCode} <> '' OR released_at <= CURRENT_DATE)

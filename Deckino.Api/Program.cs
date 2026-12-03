@@ -206,8 +206,10 @@ if (app.Environment.IsDevelopment())
     app.MapGet("/api/dev/throw", () => { throw new InvalidOperationException("Test failure with a secret detail."); });
     // Forgets the Commander of the Day, so the next request picks it again (E2E: the pick must be deterministic).
     app.MapDelete("/api/dev/commander-of-the-day", () => { CommanderOfTheDay.Forget(); return Results.NoContent(); });
-    // Forces a full catalogue import now (waits for any sync already running).
-    app.MapPost("/api/dev/catalogue/sync", (CatalogueSync sync, CancellationToken ct) => sync.RunAsync(force: true, ct));
+    // Imports the catalogue now, even if it is up to date (waits for any sync already running). full=false: as a new
+    // file would, comparing only the printings whose fingerprint changed.
+    app.MapPost("/api/dev/catalogue/sync", (CatalogueSync sync, CancellationToken ct, bool? full) =>
+        sync.RunAsync(force: true, ct, refreshMarket: false, full));
     // Replaces a printing's price history before today (today's point is its current price), since the fixture only
     // has today's prices. Each point is a change: the history fills the days up to the next one. Whole history, not
     // just these days: the E2E database outlives a run, and runs on other days leave rows at other dates.

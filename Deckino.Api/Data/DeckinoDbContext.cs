@@ -45,9 +45,16 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
             card.HasIndex(c => new { c.SetCode, c.SetName, c.ReleasedAt, c.SetIcon });
             card.HasIndex(c => c.Name).HasMethod("gin").HasOperators("gin_trgm_ops");
             card.HasIndex(c => c.IllustrationIds).HasMethod("gin"); // printings by scanned artwork
-            // The default printings without reading the wide rows: the market movers read ~6 MB here instead of the
-            // whole table (an index-only scan, while the daily import leaves most rows untouched).
-            card.HasIndex(c => c.Id, "DefaultPrinting").HasFilter("is_default_printing").HasDatabaseName("ix_cards_default_printing");
+            // The default printings without reading the wide rows (index-only scans, while the daily import leaves most
+            // rows untouched): the market movers, and browsing (CardEndpoints.SearchAsync without a name or set), which
+            // reads ~6 MB here instead of ~130 MB of rows. What browsing filters and sorts on is included for that.
+            card.HasIndex(c => c.Id, "DefaultPrinting").HasFilter("is_default_printing").HasDatabaseName("ix_cards_default_printing")
+                .IncludeProperties(c => new
+                {
+                    c.OracleId, c.IsMissingUpstream, c.ReleasedAt, c.Name, c.ManaValue, c.TypeLine, c.Colors, c.Layout, c.Rarity,
+                });
+            // The few printings Scryfall dropped, for the import, without reading the wide rows.
+            card.HasIndex(c => c.Id, "MissingUpstream").HasFilter("is_missing_upstream").HasDatabaseName("ix_cards_missing_upstream");
             // Prices and the EDHREC rank change daily and the rest of a printing rarely: a narrow table of their own,
             // so the daily import rewrites small rows instead of every wide card row. Every card has a card_prices row.
             card.OwnsOne(c => c.Price, price =>
@@ -55,6 +62,8 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
                 price.ToTable("card_prices");
                 price.WithOwner().HasForeignKey("Id");
                 price.HasKey("Id");
+                // The fingerprint of the printing's cards columns, so the import can skip the unchanged ones (CatalogueSync).
+                price.Property<Guid?>("CardHash");
             });
             card.Navigation(c => c.Price).IsRequired();
             card.OwnsOne(c => c.Images, images => images.ToJson("images"));

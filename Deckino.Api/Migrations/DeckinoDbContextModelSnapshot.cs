@@ -409,6 +409,12 @@ namespace Deckino.Api.Migrations
                         .HasDatabaseName("ix_cards_default_printing")
                         .HasFilter("is_default_printing");
 
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex(new[] { "Id" }, "DefaultPrinting"), new[] { "OracleId", "IsMissingUpstream", "ReleasedAt", "Name", "ManaValue", "TypeLine", "Colors", "Layout", "Rarity" });
+
+                    b.HasIndex(new[] { "Id" }, "MissingUpstream")
+                        .HasDatabaseName("ix_cards_missing_upstream")
+                        .HasFilter("is_missing_upstream");
+
                     b.ToTable("cards", (string)null);
                 });
 
@@ -836,6 +842,10 @@ namespace Deckino.Api.Migrations
                             b1.Property<Guid>("Id")
                                 .HasColumnType("uuid")
                                 .HasColumnName("id");
+
+                            b1.Property<Guid?>("CardHash")
+                                .HasColumnType("uuid")
+                                .HasColumnName("card_hash");
 
                             b1.Property<int?>("EdhrecRank")
                                 .HasColumnType("integer")

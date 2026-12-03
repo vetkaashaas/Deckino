@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Deckino.Api.Data;
 using Deckino.Api.Prices;
@@ -45,68 +46,77 @@ public sealed class CatalogueSync(
                 // The transaction rolled back, so the previous catalogue is intact; the next tick retries.
                 logger.LogError(e, "Catalogue sync failed");
             }
-            // After every check, imported or not: today's prices, and a new day moves "a week ago" on.
-            try
-            {
-                await PriceEndpoints.RefreshMarketAsync(scopes);
-            }
-            catch (Exception e) when (!stoppingToken.IsCancellationRequested)
-            {
-                logger.LogError(e, "Market movers refresh failed"); // the previous movers stay
-            }
         } while (await timer.WaitForNextTickAsync(stoppingToken));
     }
 
-    // Returns the recorded run, or null when the catalogue was already up to date.
-    public async Task<CatalogueSyncRun?> RunAsync(bool force, CancellationToken ct)
+    // Returns the recorded run, or null when the catalogue was already up to date. Every check, scheduled or started
+    // by an admin, then works the market movers out again, even a failed one: a new day moves "a week ago" on. Still
+    // inside the gate, so the movers always come from the latest import. refreshMarket: false for the E2E trigger,
+    // whose tests set the movers up themselves (PriceEndpoints.ForgetMarket) and run in parallel with it.
+    // full: whether the import compares every printing; by default only when forced to import a file already imported.
+    public async Task<CatalogueSyncRun?> RunAsync(bool force, CancellationToken ct, bool refreshMarket = true, bool? full = null)
     {
         await _gate.WaitAsync(ct);
         try
         {
-            var (updatedAt, open) = await GetBulkFileAsync(ct);
-            await using var scope = scopes.CreateAsyncScope();
-            var db = scope.ServiceProvider.GetRequiredService<DeckinoDbContext>();
-
-            if (!force && await db.CatalogueSyncRuns.AnyAsync(
-                    r => r.BulkUpdatedAt == updatedAt && r.FinishedAt != null && r.Error == null, ct))
-            {
-                logger.LogInformation("Catalogue is up to date with bulk data from {UpdatedAt}", updatedAt);
-                LastCheckedAt = DateTimeOffset.UtcNow;
-                return null;
-            }
-
-            var run = new CatalogueSyncRun { StartedAt = DateTimeOffset.UtcNow, BulkUpdatedAt = updatedAt };
-            db.CatalogueSyncRuns.Add(run);
-            await db.SaveChangesAsync(ct);
-            logger.LogInformation("Catalogue sync {RunId} started for bulk data from {UpdatedAt}", run.Id, updatedAt);
-            try
-            {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                deadline.CancelAfter(ImportDeadline);
-                await using var stream = await open(deadline.Token);
-                var icons = await GetSetIconsAsync(deadline.Token);
-                var pricesChanged = await ImportAsync(db, stream, icons, run, deadline.Token);
-                logger.LogInformation(
-                    "Catalogue sync {RunId} finished: {Read} read, {Digital} digital skipped, {Inserted} inserted, {Updated} updated, {Missing} missing upstream, {Prices} prices changed",
-                    run.Id, run.CardsRead, run.DigitalSkipped, run.Inserted, run.Updated, run.MissingUpstream, pricesChanged);
-            }
-            catch (Exception e)
-            {
-                run.Error = e.Message;
-                throw;
-            }
-            finally
-            {
-                run.FinishedAt = DateTimeOffset.UtcNow;
-                await db.SaveChangesAsync(CancellationToken.None);
-            }
-            LastCheckedAt = DateTimeOffset.UtcNow;
-            return run;
+            return await CheckAsync(force, full, ct);
         }
         finally
         {
+            try
+            {
+                if (refreshMarket && !ct.IsCancellationRequested) await PriceEndpoints.RefreshMarketAsync(scopes, ct); // not while shutting down
+            }
+            catch (Exception e)
+            {
+                logger.LogError(e, "Market movers refresh failed"); // the previous movers stay
+            }
             _gate.Release();
         }
+    }
+
+    private async Task<CatalogueSyncRun?> CheckAsync(bool force, bool? full, CancellationToken ct)
+    {
+        var (updatedAt, open) = await GetBulkFileAsync(ct);
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<DeckinoDbContext>();
+
+        var imported = await db.CatalogueSyncRuns.AnyAsync(
+            r => r.BulkUpdatedAt == updatedAt && r.FinishedAt != null && r.Error == null, ct);
+        if (imported && !force)
+        {
+            logger.LogInformation("Catalogue is up to date with bulk data from {UpdatedAt}", updatedAt);
+            LastCheckedAt = DateTimeOffset.UtcNow;
+            return null;
+        }
+
+        var run = new CatalogueSyncRun { StartedAt = DateTimeOffset.UtcNow, BulkUpdatedAt = updatedAt };
+        db.CatalogueSyncRuns.Add(run);
+        await db.SaveChangesAsync(ct);
+        logger.LogInformation("Catalogue sync {RunId} started for bulk data from {UpdatedAt}", run.Id, updatedAt);
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(ImportDeadline);
+            await using var stream = await open(deadline.Token);
+            var icons = await GetSetIconsAsync(deadline.Token);
+            var pricesChanged = await ImportAsync(db, stream, icons, run, full ?? imported, deadline.Token);
+            logger.LogInformation(
+                "Catalogue sync {RunId} finished: {Read} read, {Digital} digital skipped, {Inserted} inserted, {Updated} updated, {Missing} missing upstream, {Prices} prices changed",
+                run.Id, run.CardsRead, run.DigitalSkipped, run.Inserted, run.Updated, run.MissingUpstream, pricesChanged);
+        }
+        catch (Exception e)
+        {
+            run.Error = e.Message;
+            throw;
+        }
+        finally
+        {
+            run.FinishedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync(CancellationToken.None);
+        }
+        LastCheckedAt = DateTimeOffset.UtcNow;
+        return run;
     }
 
     private async Task<(DateTimeOffset UpdatedAt, Func<CancellationToken, Task<Stream>> Open)> GetBulkFileAsync(
@@ -145,15 +155,39 @@ public sealed class CatalogueSync(
 
     // Streams the gzipped JSONL into a temp table, then upserts it in one transaction:
     // a failure anywhere leaves the previous catalogue untouched. Returns how many printings' prices changed.
+    // Each printing's card columns are fingerprinted (card_prices.card_hash), and only the printings whose fingerprint
+    // changed carry them into the temp table and get compared with (and written to) their wide cards row: on a normal
+    // day a handful, so the import reads and writes the narrow card_prices rows instead of the whole cards table.
+    // full: every printing counts as changed (compared with its cards row, and regrouped), the repair for rows that no
+    // longer match their fingerprint. What forcing a file that was already imported does (the admin's "Import now").
     private static async Task<int> ImportAsync(
-        DeckinoDbContext db, Stream gzipped, Dictionary<string, string> icons, CatalogueSyncRun run, CancellationToken ct)
+        DeckinoDbContext db, Stream gzipped, Dictionary<string, string> icons, CatalogueSyncRun run, bool full,
+        CancellationToken ct)
     {
         db.Database.SetCommandTimeout(TimeSpan.FromMinutes(10));
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var connection = (NpgsqlConnection)db.Database.GetDbConnection();
-        var columns = string.Join(", ", Columns.Select(c => c.Name));
         var cardColumns = string.Join(", ", CardColumns.Select(c => c.Name));
         var priceColumns = string.Join(", ", PriceColumns.Select(c => c.Name));
+        var columns = $"{cardColumns}, {string.Join(", ", NarrowColumns.Select(c => c.Name))}, card_hash";
+
+        var hashes = new Dictionary<Guid, Guid>();
+        if (!full)
+        {
+            await using var stored = new NpgsqlCommand("SELECT id, card_hash FROM card_prices WHERE card_hash IS NOT NULL", connection);
+            await using var result = await stored.ExecuteReaderAsync(ct);
+            while (await result.ReadAsync(ct)) hashes[result.GetGuid(0)] = result.GetGuid(1);
+        }
+
+        // The cards whose default printing may have changed: those whose data changed (and any a printing moved out of),
+        // those with a printing released since the last import (the default prefers released printings; imports run
+        // twice a day, as Scryfall publishes), and those whose missing flag changes below.
+        var since = await db.CatalogueSyncRuns
+            .Where(r => r.Id != run.Id && r.FinishedAt != null && r.Error == null)
+            .MaxAsync(r => (DateTimeOffset?)r.StartedAt, ct);
+        var releasedAfter = since is null ? DateOnly.MinValue : DateOnly.FromDateTime(since.Value.UtcDateTime).AddDays(-1);
+        var releasedBy = DateOnly.FromDateTime(DateTime.UtcNow).AddDays(1); // a day either side: PostgreSQL's CURRENT_DATE
+        var regroup = new HashSet<Guid>();
 
         var createImportTable =
             $"CREATE TEMP TABLE card_import ON COMMIT DROP AS SELECT {columns} FROM cards JOIN card_prices USING (id) WITH NO DATA";
@@ -172,17 +206,32 @@ public sealed class CatalogueSync(
                     continue;
                 }
                 run.CardsRead++;
-                await importer.StartRowAsync(ct);
                 var row = card.ToCard();
                 row.SetIcon = icons.GetValueOrDefault(row.SetCode);
-                foreach (var (_, type, value) in Columns)
-                {
-                    if (value(row) is { } v) await importer.WriteAsync(v, type, ct);
-                    else await importer.WriteNullAsync(ct);
-                }
+                var values = CardColumns.Select(c => c.Value(row)).ToArray();
+                // With the default printing rule in it: a deploy that changes the rule regroups every card once.
+                object?[] fingerprinted = [DefaultPrintingOrder, .. values[1..]];
+                var hash = new Guid(MD5.HashData(JsonSerializer.SerializeToUtf8Bytes(fingerprinted)));
+                var isChanged = !hashes.TryGetValue(row.Id, out var storedHash) || storedHash != hash;
+                if (isChanged || (row.ReleasedAt > releasedAfter && row.ReleasedAt <= releasedBy)) regroup.Add(row.OracleId);
+
+                // An unchanged printing sends its key, prices and rank only, and no fingerprint: the rest stays null.
+                await importer.StartRowAsync(ct);
+                for (var i = 0; i < CardColumns.Length; i++) await WriteAsync(i == 0 || isChanged ? values[i] : null, CardColumns[i].Type);
+                foreach (var (_, type, value) in NarrowColumns) await WriteAsync(value(row), type);
+                await WriteAsync(isChanged ? hash : null, NpgsqlDbType.Uuid);
             }
             await importer.CompleteAsync(ct);
+
+            async Task WriteAsync(object? value, NpgsqlDbType type)
+            {
+                if (value is null) await importer.WriteNullAsync(ct);
+                else await importer.WriteAsync(value, type, ct);
+            }
         }
+        await db.Database.ExecuteSqlRawAsync("ANALYZE card_import", ct); // temp tables get no statistics otherwise
+        // A changed printing may move to another Oracle ID (Scryfall merges and splits cards): the one it leaves too.
+        await RegroupAsync("SELECT c.oracle_id FROM cards c JOIN card_import i USING (id) WHERE i.card_hash IS NOT NULL");
 
         var changed = string.Join(", ", CardColumns.Skip(1).Select(c => $"{c.Name} = excluded.{c.Name}"));
         var current = string.Join(", ", CardColumns.Skip(1).Select(c => $"cards.{c.Name}"));
@@ -191,7 +240,7 @@ public sealed class CatalogueSync(
                          $"""
                           WITH upserted AS (
                             INSERT INTO cards ({cardColumns}, is_default_printing, is_missing_upstream)
-                            SELECT {cardColumns}, false, false FROM card_import
+                            SELECT {cardColumns}, false, false FROM card_import WHERE card_hash IS NOT NULL
                             ON CONFLICT (id) DO UPDATE SET {changed}
                             WHERE ({current}) IS DISTINCT FROM ({incoming})
                             RETURNING xmax = 0 AS inserted)
@@ -233,11 +282,12 @@ public sealed class CatalogueSync(
             pricesChanged = await prices.ExecuteNonQueryAsync(ct);
         }
 
-        // Not a price, so not in the history: on its own, after the upsert above has given new printings their row.
+        // Not prices, so not in the history: on their own, after the upsert above has given new printings their row.
         await db.Database.ExecuteSqlRawAsync(
             """
-            UPDATE card_prices p SET edhrec_rank = i.edhrec_rank FROM card_import i
-            WHERE p.id = i.id AND p.edhrec_rank IS DISTINCT FROM i.edhrec_rank
+            UPDATE card_prices p SET edhrec_rank = i.edhrec_rank, card_hash = COALESCE(i.card_hash, p.card_hash)
+            FROM card_import i
+            WHERE p.id = i.id AND (p.edhrec_rank, p.card_hash) IS DISTINCT FROM (i.edhrec_rank, COALESCE(i.card_hash, p.card_hash))
             """, ct);
 
         // Days past the history window go, except each printing's latest row from before it: the price the window
@@ -251,17 +301,41 @@ public sealed class CatalogueSync(
                WHERE n.scryfall_id = s.scryfall_id AND n.provider = s.provider AND n.date > s.date AND n.date <= {oldest})
              """, ct);
 
-        // Printings that vanished upstream are flagged, never deleted.
-        await db.Database.ExecuteSqlRawAsync(
+        // Printings that vanished upstream are flagged, never deleted (every printing has a card_prices row), and
+        // unflagged if they come back. NOT EXISTS, not EXCEPT: the planner expects an EXCEPT to keep every printing,
+        // and then reads the whole cards table.
+        await RegroupAsync(
             """
-            UPDATE cards SET is_missing_upstream = m.missing
-            FROM (SELECT c.id, i.id IS NULL AS missing FROM cards c LEFT JOIN card_import i ON i.id = c.id) m
-            WHERE cards.id = m.id AND cards.is_missing_upstream <> m.missing
-            """, ct);
+            UPDATE cards SET is_missing_upstream = true FROM card_prices p
+            WHERE cards.id = p.id AND NOT cards.is_missing_upstream AND NOT EXISTS (SELECT 1 FROM card_import i WHERE i.id = p.id)
+            RETURNING cards.oracle_id
+            """);
+        await RegroupAsync(
+            """
+            UPDATE cards SET is_missing_upstream = false FROM card_import i
+            WHERE cards.id = i.id AND cards.is_missing_upstream
+            RETURNING cards.oracle_id
+            """);
         run.MissingUpstream = await db.Cards.CountAsync(c => c.IsMissingUpstream, ct);
-        await db.Database.ExecuteSqlRawAsync(DefaultPrintingSql, ct);
+
+        if (regroup.Count > 0)
+        {
+            await using var defaults = new NpgsqlCommand(DefaultPrintingSql, connection)
+            {
+                CommandTimeout = 600,
+                Parameters = { new("oracle_ids", regroup.ToArray()) },
+            };
+            await defaults.ExecuteNonQueryAsync(ct);
+        }
         await transaction.CommitAsync(ct);
         return pricesChanged;
+
+        async Task RegroupAsync(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, connection) { CommandTimeout = 600 };
+            await using var result = await command.ExecuteReaderAsync(ct);
+            while (await result.ReadAsync(ct)) regroup.Add(result.GetGuid(0));
+        }
     }
 
     // The default printing rule, in one place: per Oracle ID, the latest released printing that is English, not
@@ -282,7 +356,7 @@ public sealed class CatalogueSync(
         $"""
         UPDATE cards SET is_default_printing = (cards.id = d.id)
         FROM (
-          SELECT DISTINCT ON (oracle_id) oracle_id, id FROM cards
+          SELECT DISTINCT ON (oracle_id) oracle_id, id FROM cards WHERE oracle_id = ANY(@oracle_ids)
           ORDER BY oracle_id, {DefaultPrintingOrder}
         ) d
         WHERE cards.oracle_id = d.oracle_id AND cards.is_default_printing <> (cards.id = d.id)
@@ -341,8 +415,9 @@ public sealed class CatalogueSync(
         ("tix", NpgsqlDbType.Numeric, c => c.Price.Tix),
     ];
 
-    private static readonly (string Name, NpgsqlDbType Type, Func<Card, object?> Value)[] Columns =
-        [.. CardColumns, .. PriceColumns, ("edhrec_rank", NpgsqlDbType.Integer, c => c.Price.EdhrecRank)];
+    // Sent for every printing, changed or not.
+    private static readonly (string Name, NpgsqlDbType Type, Func<Card, object?> Value)[] NarrowColumns =
+        [.. PriceColumns, ("edhrec_rank", NpgsqlDbType.Integer, c => c.Price.EdhrecRank)];
 }
 
 // Degraded (still HTTP 200, so deploys aren't blocked) when the catalogue hasn't been checked for 12 hours (three

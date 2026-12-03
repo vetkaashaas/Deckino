@@ -43,7 +43,9 @@ async function collectionAndDeck(request: APIRequestContext) {
 
 test('a user keeps a wishlist and fills it with what a deck is missing', async ({ page }, testInfo) => {
   await signedIn(page)
-  const { deckId } = await collectionAndDeck(page.request)
+  const { deckId, bolt } = await collectionAndDeck(page.request)
+  // The default printing moves to each newer release, so the filter uses whichever set it is today.
+  const boltSet: string = (await (await page.request.get(`/api/cards/${bolt.id}`)).json()).setCode
 
   // The wishlist: add, change quantity and printing, remove.
   await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Collection' }).click()
@@ -126,7 +128,7 @@ test('a user keeps a wishlist and fills it with what a deck is missing', async (
   await filter.fill('thal')
   await expect(list).toHaveCount(1)
   await expect(wishlistRow(page, 'Thalia, Guardian of Thraben')).toBeVisible()
-  await filter.fill('FDC')
+  await filter.fill(boltSet.toUpperCase())
   await expect(wishlistRow(page, 'Lightning Bolt')).toBeVisible()
   await filter.fill('black lotus')
   await expect(page.getByText('Nothing on your wishlist matches “black lotus”.')).toBeVisible()

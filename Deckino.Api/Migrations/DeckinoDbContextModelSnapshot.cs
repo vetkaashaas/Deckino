@@ -402,8 +402,8 @@ namespace Deckino.Api.Migrations
                     b.HasIndex("OracleId")
                         .HasDatabaseName("ix_cards_oracle_id");
 
-                    b.HasIndex("SetCode")
-                        .HasDatabaseName("ix_cards_set_code");
+                    b.HasIndex("SetCode", "SetName", "ReleasedAt", "SetIcon")
+                        .HasDatabaseName("ix_cards_set_code_set_name_released_at_set_icon");
 
                     b.HasIndex(new[] { "Id" }, "DefaultPrinting")
                         .HasDatabaseName("ix_cards_default_printing")

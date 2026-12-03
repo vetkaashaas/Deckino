@@ -41,7 +41,8 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
         {
             card.Property(c => c.Id).ValueGeneratedNever(); // the Scryfall ID
             card.HasIndex(c => c.OracleId);
-            card.HasIndex(c => c.SetCode);
+            // A set's printings, and the set list (/api/sets) from the index alone: under 1 MB instead of every wide row.
+            card.HasIndex(c => new { c.SetCode, c.SetName, c.ReleasedAt, c.SetIcon });
             card.HasIndex(c => c.Name).HasMethod("gin").HasOperators("gin_trgm_ops");
             card.HasIndex(c => c.IllustrationIds).HasMethod("gin"); // printings by scanned artwork
             // The default printings without reading the wide rows: the market movers read ~6 MB here instead of the

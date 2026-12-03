@@ -51,7 +51,7 @@ public static class CardEndpoints
         var ids = await db.Database.SqlQuery<Guid>(
             $"""
              SELECT id AS "Value" FROM (
-               SELECT DISTINCT ON (oracle_id) id, name, mana_value, released_at, edhrec_rank FROM cards
+               SELECT DISTINCT ON (oracle_id) id, name, mana_value, released_at FROM cards
                WHERE ({setCode} = '' AND is_default_printing OR set_code = {setCode})
                  AND ({name} = '' OR name ILIKE '%' || {nameLike} || '%' OR {name} <% name)
                  AND ({typeLike} = '' OR type_line ILIKE '%' || {typeLike} || '%')

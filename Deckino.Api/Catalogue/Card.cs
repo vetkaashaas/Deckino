@@ -43,16 +43,16 @@ public class Card
     public Guid[] IllustrationIds { get; set; } = [];
     // The tokens (and emblems) the card makes: Scryfall's all_parts with component "token". The playtest's token tray.
     public Guid[] TokenIds { get; set; } = [];
-    public int? EdhrecRank { get; set; } // how often EDHREC sees the card played (1 = most); breaks ties in name search
     public bool IsDefaultPrinting { get; set; } // exactly one per OracleId, see CatalogueSync.DefaultPrintingSql
     public bool IsMissingUpstream { get; set; }
 
     public CardImages? FrontImages => Images ?? Faces.FirstOrDefault()?.Images;
 }
 
-// A printing's prices today; their history is in card_price_snapshots.
+// A printing's prices today (their history is in card_price_snapshots), and its other daily-changing value.
 public class CardPrice
 {
+    public int? EdhrecRank { get; set; } // how often EDHREC sees the card played (1 = most); breaks ties in name search
     public decimal? Usd { get; set; }
     public decimal? UsdFoil { get; set; }
     public decimal? UsdEtched { get; set; }

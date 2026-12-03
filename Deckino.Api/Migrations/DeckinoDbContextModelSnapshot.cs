@@ -256,10 +256,6 @@ namespace Deckino.Api.Migrations
                         .HasColumnType("boolean")
                         .HasColumnName("digital");
 
-                    b.Property<int?>("EdhrecRank")
-                        .HasColumnType("integer")
-                        .HasColumnName("edhrec_rank");
-
                     b.PrimitiveCollection<string[]>("Finishes")
                         .IsRequired()
                         .HasColumnType("text[]")
@@ -836,6 +832,10 @@ namespace Deckino.Api.Migrations
                             b1.Property<Guid>("Id")
                                 .HasColumnType("uuid")
                                 .HasColumnName("id");
+
+                            b1.Property<int?>("EdhrecRank")
+                                .HasColumnType("integer")
+                                .HasColumnName("edhrec_rank");
 
                             b1.Property<decimal?>("Eur")
                                 .HasColumnType("numeric")

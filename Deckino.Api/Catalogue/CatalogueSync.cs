@@ -224,6 +224,13 @@ public sealed class CatalogueSync(
             pricesChanged = await prices.ExecuteNonQueryAsync(ct);
         }
 
+        // Not a price, so not in the history: on its own, after the upsert above has given new printings their row.
+        await db.Database.ExecuteSqlRawAsync(
+            """
+            UPDATE card_prices p SET edhrec_rank = i.edhrec_rank FROM card_import i
+            WHERE p.id = i.id AND p.edhrec_rank IS DISTINCT FROM i.edhrec_rank
+            """, ct);
+
         // Days past the history window go, except each printing's latest row from before it: the price the window
         // starts with.
         var oldest = today.AddDays(-PriceEndpoints.HistoryDays);
@@ -311,7 +318,6 @@ public sealed class CatalogueSync(
         ("oversized", NpgsqlDbType.Boolean, c => c.Oversized),
         ("finishes", NpgsqlDbType.Array | NpgsqlDbType.Text, c => c.Finishes),
         ("illustration_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, c => c.IllustrationIds),
-        ("edhrec_rank", NpgsqlDbType.Integer, c => c.EdhrecRank),
         ("token_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, c => c.TokenIds),
     ];
 
@@ -326,7 +332,8 @@ public sealed class CatalogueSync(
         ("tix", NpgsqlDbType.Numeric, c => c.Price.Tix),
     ];
 
-    private static readonly (string Name, NpgsqlDbType Type, Func<Card, object?> Value)[] Columns = [.. CardColumns, .. PriceColumns];
+    private static readonly (string Name, NpgsqlDbType Type, Func<Card, object?> Value)[] Columns =
+        [.. CardColumns, .. PriceColumns, ("edhrec_rank", NpgsqlDbType.Integer, c => c.Price.EdhrecRank)];
 }
 
 // Degraded (still HTTP 200, so deploys aren't blocked) when the catalogue hasn't been checked for 12 hours (three

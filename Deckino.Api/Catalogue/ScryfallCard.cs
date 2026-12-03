@@ -109,9 +109,9 @@ public sealed record ScryfallCard(
                 Eur = Prices?.Eur,
                 EurFoil = Prices?.EurFoil,
                 Tix = Prices?.Tix,
+                EdhrecRank = EdhrecRank,
             },
             IllustrationIds = faces.Select(f => f.IllustrationId).Prepend(IllustrationId).OfType<Guid>().Distinct().ToArray(),
-            EdhrecRank = EdhrecRank,
             TokenIds = AllParts?.Where(p => (p.Component == "token" || p.TypeLine?.StartsWith("Emblem") == true) && p.Id != Id).Select(p => p.Id).Distinct().ToArray() ?? [],
         };
     }

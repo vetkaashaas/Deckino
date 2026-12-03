@@ -170,30 +170,48 @@ impl CardCatalogueLookup {
 
     /// Every paper printing of a card, newest first, for picking the exact one in a photo.
     /// One paper printing per artwork of a card, newest first: Identify Card picks the art, Set Annotation the set.
-    /// Each artwork is shown by the first of `preferred` among its printings, else its newest printing.
+    /// Every face's artwork gets its own entry, shown with that face's image (a reversible card's back, a transform
+    /// card's other side), even when it repeats a printing. Each artwork is shown by the first of `preferred` among
+    /// its printings, else its newest printing with a downloaded image.
     pub async fn artwork_printings(
         &self,
         oracle_id: &str,
         preferred: [Option<&str>; 2],
     ) -> Result<Vec<CataloguePrinting>> {
         let connection = self.database.open()?;
-        let mut statement = connection.prepare(&format!(
-            "SELECT PrintingId, SetCode, SetName, CollectorNumber, ArtPath FROM (
-                SELECT c.scryfall_id AS PrintingId, c.set_code AS SetCode, s.name AS SetName,
-                       c.collector_number AS CollectorNumber,
-                       {PRINTING_ART} AS ArtPath,
-                       c.released_at AS ReleasedAt,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY COALESCE(c.illustration_id, c.scryfall_id)
-                           ORDER BY CASE lower(c.scryfall_id) WHEN lower($first) THEN 0 WHEN lower($second) THEN 1
-                                    ELSE 2 END,
-                                    c.released_at DESC, c.set_code, length(c.collector_number), c.collector_number
-                       ) AS ArtRank
+        // `+c.is_paper` keeps SQLite on the oracle id index: 3 ms instead of 90.
+        let mut statement = connection.prepare(
+            "WITH printings AS (
+                SELECT c.scryfall_id, c.set_code, s.name AS set_name, c.collector_number, c.released_at,
+                       c.illustration_id
                 FROM cards c LEFT JOIN sets s ON s.code = c.set_code
-                WHERE c.oracle_id = $oracleId AND c.is_paper = 1)
+                WHERE c.oracle_id = $oracleId AND +c.is_paper = 1),
+            faces AS (
+                SELECT i.scryfall_id, i.face_index, i.illustration_id,
+                       CASE WHEN i.status = 'downloaded' THEN i.file_path END AS path
+                FROM printings p JOIN card_images i ON i.scryfall_id = p.scryfall_id
+                UNION ALL
+                SELECT i.scryfall_id, i.face_index, i.illustration_id,
+                       CASE WHEN i.status = 'downloaded' THEN i.file_path END
+                FROM printings p JOIN printing_images i ON i.scryfall_id = p.scryfall_id
+                -- Printings without a cached image: their front's artwork, from the card itself.
+                UNION ALL
+                SELECT scryfall_id, 0, illustration_id, NULL FROM printings)
+            SELECT PrintingId, SetCode, SetName, CollectorNumber, ArtPath FROM (
+                SELECT p.scryfall_id AS PrintingId, p.set_code AS SetCode, p.set_name AS SetName,
+                       p.collector_number AS CollectorNumber, f.path AS ArtPath, p.released_at AS ReleasedAt,
+                       f.face_index AS FaceIndex,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY COALESCE(f.illustration_id, p.scryfall_id || ':' || f.face_index)
+                           ORDER BY CASE lower(p.scryfall_id) WHEN lower($first) THEN 0 WHEN lower($second) THEN 1
+                                    ELSE 2 END,
+                                    f.path IS NULL, p.released_at DESC, p.set_code, length(p.collector_number),
+                                    p.collector_number, f.face_index
+                       ) AS ArtRank
+                FROM printings p JOIN faces f ON f.scryfall_id = p.scryfall_id)
             WHERE ArtRank = 1
-            ORDER BY ReleasedAt DESC, SetCode, length(CollectorNumber), CollectorNumber",
-        ))?;
+            ORDER BY ReleasedAt DESC, SetCode, length(CollectorNumber), CollectorNumber, FaceIndex",
+        )?;
         self.read_printings(
             &mut statement,
             named_params! {"$oracleId": oracle_id, "$first": preferred[0], "$second": preferred[1]},

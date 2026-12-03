@@ -1246,8 +1246,8 @@ impl CardIdentificationPage {
                 return div().flex_1().min_w_0().into_any_element();
             };
             let art = self.art(printing.art_path.as_ref(), cx);
-            let selected =
-                self.selected_printing.as_ref().is_some_and(|chosen| chosen.printing_id == printing.printing_id);
+            // By tile: a printing's faces can be two tiles.
+            let selected = self.selected_printing.as_ref().is_some_and(|chosen| Rc::ptr_eq(chosen, &printing));
             let tooltip: SharedString = printing.set_name.clone().unwrap_or_else(|| printing.label.clone()).into();
             let label = printing.label.clone();
             div()

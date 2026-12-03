@@ -29,7 +29,7 @@ import {
   type Frame,
 } from 'react-native-vision-camera';
 import { useResizer } from 'react-native-vision-camera-resizer';
-import { runOnJS } from 'react-native-worklets';
+import { createSynchronizable, runOnJS } from 'react-native-worklets';
 
 import { DebugHud, type HudStats } from '@/components/debug-hud';
 import {
@@ -104,6 +104,28 @@ const VOTER_CONFIG: TemporalVoterConfig = {
   marginThreshold: Number.NEGATIVE_INFINITY,
   voteMaxAgeMs: 1500,
 };
+
+// Battery: frames are analysed 10 times a second while something is happening, and about 3 times a second once
+// nothing has changed for SETTLE_MS (no card in view, or the locked card still in view). A card showing up, leaving,
+// or recognized as anything but the locked card speeds it up again at once; a new card waits at most one slow frame.
+const FAST_INTERVAL_MS = 100;
+const SLOW_INTERVAL_MS = 300;
+const SETTLE_MS = 2000;
+const analysisInterval = createSynchronizable(FAST_INTERVAL_MS);
+/** One scanner screen at a time, like `timeline`. */
+const pace = { activeAt: 0, empty: true, settled: false };
+function keepPace(active: boolean) {
+  const now = Date.now();
+  if (active) pace.activeAt = now;
+  const interval = now - pace.activeAt < SETTLE_MS ? FAST_INTERVAL_MS : SLOW_INTERVAL_MS;
+  if (analysisInterval.getDirty() !== interval) analysisInterval.setBlocking(interval);
+}
+
+/** What the frame shows, as far as the scan frame's colour and hint care (a string, so React skips repeats). */
+type FrameLook = 'none' | 'card' | 'invalid_quadrilateral' | 'ambiguous_card_geometry';
+/** The same lock (status and card) keeps the old state, so a locked card doesn't re-render the screen every frame. */
+const sameLock = (a: LockState, b: LockState) =>
+  a.status === 'locked' ? b.status === 'locked' && a.guess.oracleId === b.guess.oracleId : b.status !== 'locked';
 
 interface FrameRuntimeState {
   lastAnalyzedAt: number;
@@ -271,12 +293,19 @@ export default function ScanScreen() {
     return () => clearTimeout(timer);
   }, [restarting]);
   const cameraOn = isFocused && appActive && !restarting;
+  // Back on the tab (or in the app), the first card is looked for at full speed.
+  useEffect(() => {
+    if (cameraOn) keepPace(true);
+  }, [cameraOn]);
   const cameraRef = useRef<ComponentRef<typeof Camera>>(null);
   const [viewSize, setViewSize] = useState({ width: 0, height: 0 });
   const [guideArea, setGuideArea] = useState<GuideArea | null>(null);
   const [bottomEdge, setBottomEdge] = useState<number | null>(null);
   // The scanner sheet's settings, kept across starts (preferences.ts); release builds have no sheet.
   const showHud = debugTools && preferences.debugHud;
+  // Timings and scores are kept in state only while the HUD shows them: otherwise each frame would re-render the screen.
+  const showHudRef = useRef(showHud);
+  showHudRef.current = showHud;
   const showCornerLabels = debugTools && preferences.debugCornerLabels;
   // High accuracy: the corner refiner runs on each frame sent to recognition (two small
   // model runs). Off, recognition uses the extractor's corners as they are.
@@ -289,6 +318,7 @@ export default function ScanScreen() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [hud, setHud] = useState<HudStats | null>(null);
   const [extraction, setExtraction] = useState<ExtractionResult | null>(null);
+  const [look, setLook] = useState<FrameLook>('none');
   const [overlayPoints, setOverlayPoints] = useState<OverlayPoint[] | null>(
     null,
   );
@@ -332,23 +362,17 @@ export default function ScanScreen() {
   const [visit] = useState(createVisitTracker);
   const [visitNote, setVisitNote] = useState(visit.note);
   const [named, setNamed] = useState<{ oracleId: string; name: string } | null>(null);
+  // The visit tracker hears every analysed frame and lock straight from the scan loops (drainJobs, drainRecognition);
+  // only a card to add comes through state, so frames that change nothing don't re-render the screen.
+  const [addition, setAddition] = useState<Parameters<typeof scanToTray>[0] | null>(null);
   useEffect(() => {
-    if (lock.status !== 'locked') return;
-    const { oracleId, cardName: name, illustrationId } = lock.guess;
-    const add = visit.locked(oracleId, Date.now());
-    setVisitNote(visit.note);
-    if (!add) return;
-    setNamed({ oracleId, name });
+    if (addition === null) return;
+    setNamed({ oracleId: addition.oracleId, name: addition.name });
     announce();
     if (timeline) timeline.named ??= Date.now();
-    void scanToTray({ oracleId, name, illustrationId });
+    void scanToTray(addition);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [lock, visit]);
-  useEffect(() => {
-    if (extraction === null) return;
-    visit.frame(extraction.rejectionReason === 'presence_below_threshold', Date.now());
-    setVisitNote(visit.note);
-  }, [extraction, visit]);
+  }, [addition]);
   // A card joining the tray (from the camera, or deckino://e2e-scan) flies into it. Only a new card: + and an undone
   // removal don't (tray keys only grow), nor one that joined once the signal came back.
   const tray = useTray();
@@ -483,12 +507,29 @@ export default function ScanScreen() {
       firstFrameLogged.current = true;
       console.log(`camera: first analysed frame ${stats.width}x${stats.height}`);
     }
-    setHud(stats);
+    if (showHudRef.current) setHud(stats);
   }, []);
   const logGpuProbe = useCallback((lines: string) => console.log(lines), []);
   const applyExtraction = useCallback(
-    (result: ExtractionResult) => setExtraction(result),
-    [],
+    (result: ExtractionResult) => {
+      if (showHudRef.current) setExtraction(result);
+      const reason = result.rejectionReason;
+      setLook(
+        result.accepted
+          ? 'card'
+          : reason === 'invalid_quadrilateral' || reason === 'ambiguous_card_geometry'
+            ? reason
+            : 'none',
+      );
+      const empty = reason === 'presence_below_threshold';
+      visit.frame(empty, Date.now());
+      setVisitNote(visit.note);
+      const changed = empty !== pace.empty;
+      pace.empty = empty;
+      if (empty) pace.settled = false;
+      keepPace(changed || (result.accepted && !pace.settled));
+    },
+    [visit],
   );
   const enableCpuResize = useCallback((reason: string) => {
     console.warn(`Deckino: falling back to CPU resize (${reason})`);
@@ -668,8 +709,10 @@ export default function ScanScreen() {
         const identified = await identify(recognizer, titleRef.current, job.image, corners);
         const recognized = identified.recognition;
         const decision = recognized.decision;
-        setRecognition(recognized);
-        setRefineMs(refinedIn);
+        if (showHudRef.current) {
+          setRecognition(recognized);
+          setRefineMs(refinedIn);
+        }
         const guess: CardGuess | null =
           identified.oracleId === null
             ? null
@@ -682,7 +725,14 @@ export default function ScanScreen() {
               };
         if (guess !== null) preloadScan(guess);
         const lockState = voterRef.current(guess, Date.now());
-        setLock(lockState);
+        setLock((current) => (sameLock(current, lockState) ? current : lockState));
+        if (lockState.status === 'locked') {
+          const { oracleId, cardName: name, illustrationId } = lockState.guess;
+          if (visit.locked(oracleId, Date.now())) setAddition({ oracleId, name, illustrationId });
+          setVisitNote(visit.note);
+        }
+        pace.settled = lockState.status === 'locked' && guess !== null && guess.oracleId === lockState.guess.oracleId;
+        keepPace(!pace.settled);
         const done = Date.now();
         const previous = timeline;
         if (previous?.added !== undefined && guess !== null && guess.oracleId !== previous.added) {
@@ -746,7 +796,7 @@ export default function ScanScreen() {
         void drainRecognition();
       }
     }
-  }, []);
+  }, [visit]);
 
   const drainJobs = useCallback(async () => {
     if (busyRef.current) {
@@ -818,7 +868,8 @@ export default function ScanScreen() {
         } else {
           latestRecognition.current = null;
           setRecognition(null);
-          setLock(voterRef.current(null, Date.now()));
+          const lockState = voterRef.current(null, Date.now());
+          setLock((current) => (sameLock(current, lockState) ? current : lockState));
         }
       }
     } catch (error) {
@@ -844,7 +895,7 @@ export default function ScanScreen() {
   const onFrame = useCallback(
     (frame: Frame) => {
       'worklet';
-      const analysisIntervalMs = 100;
+      const analysisIntervalMs = analysisInterval.getDirty();
       const hudIntervalMs = 500;
       const runtime = globalThis as typeof globalThis & {
         __deckinoPipeline?: FrameRuntimeState;
@@ -1097,11 +1148,11 @@ export default function ScanScreen() {
   let tone: ScanTone = 'idle';
   let hint: string | null = null;
   if (cameraError !== null) hint = "Camera didn't start. Close other apps using it.";
-  else if (extraction?.rejectionReason === 'invalid_quadrilateral') hint = 'Fit the whole card in the frame';
-  else if (extraction?.rejectionReason === 'ambiguous_card_geometry') hint = 'One card at a time';
+  else if (look === 'invalid_quadrilateral') hint = 'Fit the whole card in the frame';
+  else if (look === 'ambiguous_card_geometry') hint = 'One card at a time';
   if (seenOracleId) tone = 'locked';
   else if (hint !== null) tone = 'rejected';
-  else if (extraction?.accepted) tone = 'detecting';
+  else if (look === 'card') tone = 'detecting';
   if (!hasPermission && !canRequestPermission) {
     return (
       <SafeAreaView style={styles.center}>

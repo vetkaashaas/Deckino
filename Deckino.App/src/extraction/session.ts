@@ -5,6 +5,10 @@ interface SessionAttempt {
   options: InferenceSession.SessionOptions;
 }
 
+// ORT's worker threads busy-wait between runs by default, burning CPU (and battery) for nothing at 10 frames a
+// second. `extra` reaches ORT through our onnxruntime-react-native patch (patches/); upstream ignores it.
+const NO_SPINNING = { 'session.intra_op.allow_spinning': '0' };
+
 const ATTEMPTS: SessionAttempt[] = [
   {
     label: 'xnnpack',
@@ -14,6 +18,7 @@ const ATTEMPTS: SessionAttempt[] = [
       intraOpNumThreads: 4,
       enableCpuMemArena: true,
       enableMemPattern: true,
+      extra: NO_SPINNING,
     },
   },
   {
@@ -27,6 +32,7 @@ const ATTEMPTS: SessionAttempt[] = [
       intraOpNumThreads: 2,
       enableCpuMemArena: true,
       enableMemPattern: true,
+      extra: NO_SPINNING,
     },
   },
   {
@@ -34,6 +40,7 @@ const ATTEMPTS: SessionAttempt[] = [
     options: {
       executionProviders: [{ name: 'cpu', useArena: true }],
       graphOptimizationLevel: 'all',
+      extra: NO_SPINNING,
     },
   },
 ];

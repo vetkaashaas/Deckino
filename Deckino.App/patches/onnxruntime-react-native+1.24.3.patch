@@ -60,3 +60,30 @@ index 0000000..f2acd0e
 +    },
 +  },
 +};
+diff --git a/node_modules/onnxruntime-react-native/cpp/SessionUtils.cpp b/node_modules/onnxruntime-react-native/cpp/SessionUtils.cpp
+--- a/node_modules/onnxruntime-react-native/cpp/SessionUtils.cpp
++++ b/node_modules/onnxruntime-react-native/cpp/SessionUtils.cpp
+@@ -101,6 +101,23 @@ void parseSessionOptions(Runtime& runtime, const Value& optionsValue,
+       }
+     }
+ 
++    // extra: session config entries as flat string pairs, e.g.
++    // { 'session.intra_op.allow_spinning': '0' } (Deckino patch; upstream ignores `extra`).
++    if (options.hasProperty(runtime, "extra")) {
++      auto prop = options.getProperty(runtime, "extra");
++      if (prop.isObject()) {
++        auto extra = prop.asObject(runtime);
++        auto keys = extra.getPropertyNames(runtime);
++        for (size_t i = 0; i < keys.size(runtime); i++) {
++          auto key = keys.getValueAtIndex(runtime, i).asString(runtime).utf8(runtime);
++          auto value = extra.getProperty(runtime, key.c_str());
++          if (value.isString()) {
++            sessionOptions.AddConfigEntry(key.c_str(), value.asString(runtime).utf8(runtime).c_str());
++          }
++        }
++      }
++    }
++
+     // interOpNumThreads
+     if (options.hasProperty(runtime, "interOpNumThreads")) {
+       auto prop = options.getProperty(runtime, "interOpNumThreads");

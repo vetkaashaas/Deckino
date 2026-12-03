@@ -987,6 +987,7 @@ impl CardIdentificationPage {
         let Some(card) = value else { return };
         let lookup = self.services.card_catalogue_lookup.clone();
         let oracle_id = card.oracle_id.clone();
+        let matched = card.printing_id.clone();
         // The label on disk, not the queue's copy: Set Annotation may have picked the printing since the queue loaded.
         let photo = self.current.as_ref().map(|item| item.photo.image_path.clone());
         let store = photo.as_ref().map(|path| self.services.store_for(path).clone());
@@ -996,8 +997,15 @@ impl CardIdentificationPage {
                     tokio::task::spawn_blocking(move || store.try_load_identity(&path)).await.ok().flatten()
                 }
                 _ => None,
-            };
-            lookup.printings(&oracle_id).await.map(|printings| (printings, saved))
+            }
+            .filter(|identity| identity.oracle_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&oracle_id)))
+            .and_then(|identity| identity.printing_id);
+            // One choice per artwork, shown by the saved printing, else the model's match: confirming the card again
+            // must not swap a set picked on Set Annotation.
+            lookup
+                .artwork_printings(&oracle_id, [saved.as_deref(), matched.as_deref()])
+                .await
+                .map(|printings| (printings, saved))
         });
         cx.spawn(async move |this, cx| {
             let result = printings.await;
@@ -1021,13 +1029,6 @@ impl CardIdentificationPage {
                     );
                 }
                 page.printings = page.all_printings.clone();
-                // The printing already saved for this card comes first: confirming the card again must not swap a set
-                // picked on Set Annotation for the model's match.
-                let saved = saved
-                    .filter(|identity| {
-                        identity.oracle_id.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&card.oracle_id))
-                    })
-                    .and_then(|identity| identity.printing_id.clone());
                 let find = |id: Option<&str>| {
                     id.and_then(|id| {
                         page.all_printings.iter().find(|printing| printing.printing_id.eq_ignore_ascii_case(id)).cloned()
@@ -1477,7 +1478,7 @@ impl Render for CardIdentificationPage {
         let saved_printing_text = match &self.selected_printing {
             Some(printing) => printing.label.clone(),
             None if self.has_printing_choice() => {
-                format!("Pick the printing in the photo · {} printings", n0(self.all_printings.len()))
+                format!("Pick the artwork in the photo · {} artworks", n0(self.all_printings.len()))
             }
             None => String::new(),
         };

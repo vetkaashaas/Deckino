@@ -169,17 +169,35 @@ impl CardCatalogueLookup {
     }
 
     /// Every paper printing of a card, newest first, for picking the exact one in a photo.
-    pub async fn printings(&self, oracle_id: &str) -> Result<Vec<CataloguePrinting>> {
+    /// One paper printing per artwork of a card, newest first: Identify Card picks the art, Set Annotation the set.
+    /// Each artwork is shown by the first of `preferred` among its printings, else its newest printing.
+    pub async fn artwork_printings(
+        &self,
+        oracle_id: &str,
+        preferred: [Option<&str>; 2],
+    ) -> Result<Vec<CataloguePrinting>> {
         let connection = self.database.open()?;
         let mut statement = connection.prepare(&format!(
-            "SELECT c.scryfall_id AS PrintingId, c.set_code AS SetCode, s.name AS SetName,
-                   c.collector_number AS CollectorNumber,
-                   {PRINTING_ART} AS ArtPath
-            FROM cards c LEFT JOIN sets s ON s.code = c.set_code
-            WHERE c.oracle_id = $oracleId AND c.is_paper = 1
-            ORDER BY c.released_at DESC, c.set_code, length(c.collector_number), c.collector_number",
+            "SELECT PrintingId, SetCode, SetName, CollectorNumber, ArtPath FROM (
+                SELECT c.scryfall_id AS PrintingId, c.set_code AS SetCode, s.name AS SetName,
+                       c.collector_number AS CollectorNumber,
+                       {PRINTING_ART} AS ArtPath,
+                       c.released_at AS ReleasedAt,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY COALESCE(c.illustration_id, c.scryfall_id)
+                           ORDER BY CASE lower(c.scryfall_id) WHEN lower($first) THEN 0 WHEN lower($second) THEN 1
+                                    ELSE 2 END,
+                                    c.released_at DESC, c.set_code, length(c.collector_number), c.collector_number
+                       ) AS ArtRank
+                FROM cards c LEFT JOIN sets s ON s.code = c.set_code
+                WHERE c.oracle_id = $oracleId AND c.is_paper = 1)
+            WHERE ArtRank = 1
+            ORDER BY ReleasedAt DESC, SetCode, length(CollectorNumber), CollectorNumber",
         ))?;
-        self.read_printings(&mut statement, named_params! {"$oracleId": oracle_id})
+        self.read_printings(
+            &mut statement,
+            named_params! {"$oracleId": oracle_id, "$first": preferred[0], "$second": preferred[1]},
+        )
     }
 
     /// Whether every paper printing is in the catalogue (Set Identifier's "Sync printings"), not only one per artwork.

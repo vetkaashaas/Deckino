@@ -25,7 +25,12 @@ pub struct Updates {
     check_failed: bool, // logs the first failed check only, not one a minute while offline
     downloaded: bool,
     downloading: bool,
+    failed: Option<String>, // the version the last restart meant to install, when this is still the old one
 }
+
+/// Written just before the restart into an update, read at the next start: still the old version means the install
+/// failed, and saying so beats offering the same update again as if nothing happened.
+const UPDATE_ATTEMPT_FILE: &str = "update-attempt.txt";
 
 fn version(update: &UpdateInfo) -> String {
     update.TargetFullRelease.Version.to_string()
@@ -40,9 +45,26 @@ impl Updates {
             check_failed: false,
             downloaded: false,
             downloading: false,
+            failed: None,
         });
         let weak = updates.downgrade();
         updates.update(cx, |this, cx| {
+            let attempt = this.services.paths.data_root.join(UPDATE_ATTEMPT_FILE);
+            if let Ok(target) = std::fs::read_to_string(&attempt) {
+                let _ = std::fs::remove_file(&attempt);
+                let target = target.trim().to_string();
+                if this.services.toolbox_update.current_version() != format!("v{target}") {
+                    this.services.log.error(
+                        "update",
+                        &format!(
+                            "The update to v{target} did not install: something held the install folder. Velopack's \
+                             log says what: %LOCALAPPDATA%\\velopack\\velopack_Deckino.Toolbox.log."
+                        ),
+                        None,
+                    );
+                    this.failed = Some(target);
+                }
+            }
             this.status.update(cx, |status, _| {
                 status.on_click = Some(Rc::new(move |_, cx| {
                     let _ = weak.update(cx, |this, cx| this.click(cx));
@@ -97,6 +119,14 @@ impl Updates {
         updates
     }
 
+    fn label(&self, current: &str) -> String {
+        match &self.failed {
+            // A start the restart didn't make applies the downloaded update before anything else runs.
+            Some(target) => format!("{current} · v{target} didn't install; close and reopen the Toolbox"),
+            None => current.to_string(),
+        }
+    }
+
     fn set(&self, cx: &mut App, edit: impl FnOnce(&mut UpdateStatus)) {
         self.status.update(cx, |status, cx| {
             edit(status);
@@ -136,8 +166,9 @@ impl Updates {
                         let text = format!("Update to v{}", version(&update));
                         this.update = Some(update);
                         this.downloaded = false;
+                        let label = this.label(&current);
                         this.set(cx, |status| {
-                            status.version_status = current.clone().into();
+                            status.version_status = label.into();
                             status.button_text = Some(text.into());
                             status.button_enabled = true;
                         });
@@ -146,7 +177,7 @@ impl Updates {
                         let text = if this.downloaded {
                             format!("{current} · or it installs at the next start")
                         } else {
-                            current.clone()
+                            this.label(&current)
                         };
                         this.set(cx, |status| status.version_status = text.into());
                     }
@@ -266,17 +297,20 @@ impl Updates {
 
     fn restart(&mut self, update: &UpdateInfo, cx: &mut Context<Self>) {
         self.services.log.information("update", &format!("Restarting into v{}.", version(update)));
+        // Services stop before Update.exe starts, and the process exits right after. Update.exe can't open this
+        // process to wait for it ("Access is denied"), so it renames the install folder about a second later and gives
+        // up after ten: a slow stop (a dataset sync finishing its pass) held the folder past that, the apply failed,
+        // and the old version restarted and offered the update again (2026.1203.1427 on the laptop).
+        crate::stop_services(&self.services);
         if let Err(error) = self.services.toolbox_update.install_after_exit(update) {
             self.services.log.error("update", "Starting the update failed.", Some(&error));
+            let current = self.services.toolbox_update.current_version();
+            self.set(cx, |status| {
+                status.version_status = format!("{current} · update failed to start; restart the Toolbox").into()
+            });
             return;
         }
-        // The Python helpers would otherwise hold the install folder (remove_window skips the close handler).
-        crate::stop_services(&self.services);
-        // Deferred: this runs inside the window's own click, and GPUI can't update a window mid-dispatch.
-        cx.defer(|cx| {
-            for window in cx.windows() {
-                let _ = window.update(cx, |_, window, _| window.remove_window());
-            }
-        });
+        let _ = std::fs::write(self.services.paths.data_root.join(UPDATE_ATTEMPT_FILE), version(update));
+        std::process::exit(0);
     }
 }

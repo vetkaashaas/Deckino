@@ -77,6 +77,49 @@ if ($missingFiles) { throw "Publish is missing required files: $($missingFiles -
 Push-Location $codeRoot
 try {
     dotnet tool restore | Out-Null
+    if (-not $SkipUpload) {
+        # The Toolbox's own bucket connection (DPAPI), readable only by this Windows user.
+        $credentialsPath = Join-Path $env:LOCALAPPDATA "Deckino\dataset-sync.credentials"
+        if (-not (Test-Path -LiteralPath $credentialsPath)) {
+            throw "No bucket connection on this PC. Save one on the Toolbox's Dataset Sync page, or pass -SkipUpload."
+        }
+        Add-Type -AssemblyName System.Security
+        $clear = [Security.Cryptography.ProtectedData]::Unprotect(
+            [IO.File]::ReadAllBytes($credentialsPath),
+            [Text.Encoding]::UTF8.GetBytes("Deckino.CameraDatasetSync.v1"),
+            [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $bucket = [Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
+        $bucketArgs = @("--endpoint", $bucket.Endpoint, "--bucket", $bucket.Bucket, "--region", $bucket.Region, "--prefix", "toolbox")
+        if (-not $bucket.ForcePathStyle) { $bucketArgs += "--disablePathStyle" }
+
+        # The delta is built against the newest release in publish\releases, and installs patch the newest release the
+        # bucket has: when they differ every install fails to patch and loops on the update (2026.1201.736). Check first.
+        if (-not $NoDelta) {
+            $remoteRoot = Join-Path ([IO.Path]::GetTempPath()) "deckino-toolbox-feed-$version"
+            # The keys go through the environment (the AWS SDK reads them), not the command line other processes can read.
+            $env:AWS_ACCESS_KEY_ID = $bucket.AccessKeyId
+            $env:AWS_SECRET_ACCESS_KEY = $bucket.SecretAccessKey
+            try { dotnet vpk download s3 --outputDir $remoteRoot @bucketArgs }
+            finally { Remove-Item Env:AWS_ACCESS_KEY_ID, Env:AWS_SECRET_ACCESS_KEY -ErrorAction SilentlyContinue }
+            if ($LASTEXITCODE -ne 0) { throw "vpk download failed with exit code $LASTEXITCODE." }
+            $newest = { param($folder) Get-ChildItem $folder -Filter "Deckino.Toolbox-*-full.nupkg" -ErrorAction SilentlyContinue |
+                ForEach-Object { [version]($_.Name -replace '^Deckino\.Toolbox-(.+)-full\.nupkg$', '$1') } |
+                Sort-Object | Select-Object -Last 1 }
+            $remoteNewest = & $newest $remoteRoot
+            $localNewest = & $newest $releasesRoot
+            if (-not $remoteNewest) { throw "Could not find the bucket's newest Toolbox release." }
+            if ($localNewest -ne $remoteNewest) {
+                $hint = if (-not $localNewest -or $localNewest -lt $remoteNewest) { "Copy it in from $remoteRoot" } else { "Remove the newer stray release" }
+                throw "The bucket's newest release is $remoteNewest but publish\releases has $localNewest. A delta built on it would make installs loop on the update. $hint, or pass -NoDelta."
+            }
+            $remoteFile = Join-Path $remoteRoot "Deckino.Toolbox-$remoteNewest-full.nupkg"
+            $localFile = Join-Path $releasesRoot "Deckino.Toolbox-$remoteNewest-full.nupkg"
+            if ((Get-FileHash $remoteFile -Algorithm SHA1).Hash -ne (Get-FileHash $localFile -Algorithm SHA1).Hash) {
+                throw "publish\releases' copy of $remoteNewest differs from the bucket's. A delta built on it would make installs loop on the update. Replace it with $remoteFile, or pass -NoDelta."
+            }
+            Remove-Item -LiteralPath $remoteRoot -Recurse -Force
+        }
+    }
     dotnet vpk pack `
         --packId Deckino.Toolbox `
         --packVersion $version `
@@ -90,31 +133,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "vpk pack failed with exit code $LASTEXITCODE." }
 
     if (-not $SkipUpload) {
-        # The Toolbox's own bucket connection (DPAPI), readable only by this Windows user.
-        $credentialsPath = Join-Path $env:LOCALAPPDATA "Deckino\dataset-sync.credentials"
-        if (-not (Test-Path -LiteralPath $credentialsPath)) {
-            throw "No bucket connection on this PC. Save one on the Toolbox's Dataset Sync page, or pass -SkipUpload."
-        }
-        Add-Type -AssemblyName System.Security
-        $clear = [Security.Cryptography.ProtectedData]::Unprotect(
-            [IO.File]::ReadAllBytes($credentialsPath),
-            [Text.Encoding]::UTF8.GetBytes("Deckino.CameraDatasetSync.v1"),
-            [Security.Cryptography.DataProtectionScope]::CurrentUser)
-        $bucket = [Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
-        $uploadArgs = @(
-            "vpk", "upload", "s3",
-            "--outputDir", $releasesRoot,
-            "--endpoint", $bucket.Endpoint,
-            "--bucket", $bucket.Bucket,
-            "--region", $bucket.Region,
-            "--prefix", "toolbox",
-            "--keepMaxReleases", "5"
-        )
-        if (-not $bucket.ForcePathStyle) { $uploadArgs += "--disablePathStyle" }
-        # The keys go through the environment (the AWS SDK reads them), not the command line other processes can read.
         $env:AWS_ACCESS_KEY_ID = $bucket.AccessKeyId
         $env:AWS_SECRET_ACCESS_KEY = $bucket.SecretAccessKey
-        try { dotnet @uploadArgs }
+        try { dotnet vpk upload s3 --outputDir $releasesRoot @bucketArgs --keepMaxReleases 5 }
         finally { Remove-Item Env:AWS_ACCESS_KEY_ID, Env:AWS_SECRET_ACCESS_KEY -ErrorAction SilentlyContinue }
         if ($LASTEXITCODE -ne 0) { throw "vpk upload failed with exit code $LASTEXITCODE." }
     }

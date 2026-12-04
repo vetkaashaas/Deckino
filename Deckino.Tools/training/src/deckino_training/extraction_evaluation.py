@@ -328,7 +328,7 @@ def calibration_report(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     report = {"policy": "accepted-precision, negative-acceptance, correct-warp-coverage",
               "validation_positives": positives, "validation_negatives": negatives,
               "minimum_accepted_precision": .99, "maximum_negative_acceptance": .01,
-              "provisional": negatives < 200, "candidates": [], "constraints_met": False,
+              "provisional": negatives < 200, "candidates_evaluated": 0, "constraints_met": False,
               "presence_threshold": .5, "ambiguity_margin_threshold": 0.,
               "calibrated": False, "status": "missing_presence_class"}
     if not positives or not negatives:
@@ -340,22 +340,25 @@ def calibration_report(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     thresholds = sorted({.5, 0., 1., *scores, *((a + b) / 2 for a, b in zip(scores, scores[1:]))})
     margins = sorted({0., *(max(0., float(item.get("ambiguity_margin", 1e9))) for item in predictions)})
     margin_thresholds = sorted({0., *margins, *((a + b) / 2 for a, b in zip(margins, margins[1:]))})
-    best = None
+    # Only the eligible cutoffs tied on the best coverage are kept: the full grid is (2n)² entries of every metric,
+    # which reached 5.8 GB of evaluation.json at 726 validation photos and broke the export.
+    best, tied = None, []
     for threshold in thresholds:
         for margin in margin_thresholds:
             metrics = summarize(predictions, threshold, margin)
+            report["candidates_evaluated"] += 1
             precision = metrics["accepted_extraction_precision"]
             eligible = (precision is not None and metrics["accepted"] > 0
                         and precision >= .99 and metrics["negative_acceptance_rate"] <= .01)
-            report["candidates"].append({"threshold": threshold, "ambiguity_margin_threshold": margin,
-                                         "constraints_met": eligible, **metrics})
             if eligible:
-                key = (metrics["correct_warp_coverage"], metrics["accepted_warp_coverage"],
-                       threshold, margin)
-                if best is None or key > best:
-                    best = key
+                coverage = (metrics["correct_warp_coverage"], metrics["accepted_warp_coverage"])
+                if best is None or coverage > best:
+                    best, tied = coverage, []
+                if coverage == best:
+                    tied.append((threshold, margin))
     if best is not None:
-        presence, margin = _middle_of_ties(predictions, report["candidates"], best)
+        report["tied_candidates"] = len(tied)
+        presence, margin = _middle_of_ties(predictions, tied, best)
         report.update(presence_threshold=presence, ambiguity_margin_threshold=margin,
                       calibrated=True, constraints_met=True, status="selected")
     else:
@@ -366,8 +369,8 @@ def calibration_report(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     return report
 
 
-def _middle_of_ties(predictions: Sequence[dict[str, Any]], candidates: Sequence[dict[str, Any]],
-                    best: tuple[float, float, float, float]) -> tuple[float, float]:
+def _middle_of_ties(predictions: Sequence[dict[str, Any]], tied: Sequence[tuple[float, float]],
+                    best: tuple[float, float]) -> tuple[float, float]:
     """The middle of the cutoffs that tie with `best` on validation (presence in logits).
 
     Every tied cutoff is equally good on validation, but the strictest sits just under the least confident validation
@@ -375,20 +378,19 @@ def _middle_of_ties(predictions: Sequence[dict[str, Any]], candidates: Sequence[
     tied, 5 benchmark cards lost). Without a no-card photo that would get through, the low end is the best-scoring
     no-card photo's presence instead of 0.
     """
-    tied = [item for item in candidates if item["constraints_met"]
-            and (item["correct_warp_coverage"], item["accepted_warp_coverage"]) == best[:2]]
+    strictest = max(tied)
     logit = lambda p: math.log(min(max(p, 1e-12), 1 - 1e-12) / (1 - min(max(p, 1e-12), 1 - 1e-12)))
-    high = max(item["threshold"] for item in tied)
-    low = min(item["threshold"] for item in tied)
+    high = max(threshold for threshold, _ in tied)
+    low = min(threshold for threshold, _ in tied)
     if low <= 0:
         low = min(high, max(item["presence_probability"] for item in predictions if not item["actual_present"]))
     presence = 1 / (1 + math.exp(-(logit(low) + logit(high)) / 2))
-    margin = (min(item["ambiguity_margin_threshold"] for item in tied) + best[3]) / 2
+    margin = (min(margin for _, margin in tied) + strictest[1]) / 2
     # The tied cutoffs have formed a rectangle so far, so the middle ties too; when not, keep the strictest.
     metrics = summarize(predictions, presence, margin)
-    if ((metrics["correct_warp_coverage"], metrics["accepted_warp_coverage"]) != best[:2]
+    if ((metrics["correct_warp_coverage"], metrics["accepted_warp_coverage"]) != best
             or (metrics["accepted_extraction_precision"] or 0) < .99 or metrics["negative_acceptance_rate"] > .01):
-        return best[2], best[3]
+        return strictest
     return presence, margin
 
 

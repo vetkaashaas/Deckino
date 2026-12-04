@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -790,12 +791,13 @@ impl TrainingResultExporter {
             check(cancel)?;
             let lower = entry.to_lowercase();
             let bytes = if entry.starts_with("logs/") || lower.ends_with(".json") || lower.ends_with(".jsonl") {
-                redact_absolute_paths(&read_text(path)?).into_bytes()
+                redact_absolute_paths(&drop_calibration_grids(&read_text(path)?)).into_bytes()
             } else {
                 std::fs::read(path).with_context(|| format!("Reading {} failed", path.display()))?
             };
             checksums.insert(entry.clone(), hex::encode(Sha256::digest(&bytes)));
-            archive.start_file(entry.as_str(), options)?;
+            // Zip64 only where an entry needs it (evaluation.json passed 4 GiB at 726 validation photos).
+            archive.start_file(entry.as_str(), options.large_file(bytes.len() as u64 >= u32::MAX as u64))?;
             archive.write_all(&bytes)?;
         }
         let dataset_version = match sources
@@ -1176,6 +1178,15 @@ pub(crate) fn sha256_file(path: &Path, cancel: &CancellationToken) -> Result<Str
 
 pub(crate) fn is_safe_model_version(version: &str) -> bool {
     !version.trim().is_empty() && version.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Extraction runs evaluated before 2026-12-04 stored every presence × margin cutoff calibration tried, (2n)² flat rows
+/// of metrics: 5.8 GB of evaluation.json at 726 validation photos. Nothing reads them, so bundles leave them out.
+fn drop_calibration_grids(value: &str) -> Cow<'_, str> {
+    static GRID: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""candidates":\s*\[\s*\{[^{}]*"ambiguity_margin_threshold"[^\[\]]*\]"#).expect("valid pattern")
+    });
+    GRID.replace_all(value, r#""candidates": []"#)
 }
 
 fn redact_absolute_paths(value: &str) -> String {

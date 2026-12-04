@@ -340,22 +340,29 @@ def calibration_report(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     thresholds = sorted({.5, 0., 1., *scores, *((a + b) / 2 for a, b in zip(scores, scores[1:]))})
     margins = sorted({0., *(max(0., float(item.get("ambiguity_margin", 1e9))) for item in predictions)})
     margin_thresholds = sorted({0., *margins, *((a + b) / 2 for a, b in zip(margins, margins[1:]))})
-    # Only the eligible cutoffs tied on the best coverage are kept: the full grid is (2n)² entries of every metric,
-    # which reached 5.8 GB of evaluation.json at 726 validation photos and broke the export.
+    # Every (presence, margin) cutoff pair, counted at once: summarize() per pair was (2n)² calls of O(n) each, 47
+    # minutes per report at 726 validation photos. Counting the same _accepted() rule as matrices picks the same
+    # cutoffs. Only the eligible pairs tied on the best coverage are kept (the full grid was 5.8 GB of JSON).
+    report["candidates_evaluated"] = len(thresholds) * len(margin_thresholds)
+    present = np.array([float(item["presence_probability"]) for item in predictions])[:, None] >= np.array(thresholds)
+    present &= np.array([bool(item["quad_valid"]) for item in predictions])[:, None]
+    margin_ok = (np.array([float(item.get("ambiguity_margin", math.inf)) for item in predictions])
+                 >= np.array(margin_thresholds)[:, None]).astype(np.float64)
+    actual = np.array([bool(item["actual_present"]) for item in predictions])
+    warped = actual & np.array([item.get("warp_error") is not None and item["warp_error"] <= .03 for item in predictions])
+    accepted = margin_ok @ present                             # [margin, threshold] counts
+    accepted_positive = margin_ok @ (present & actual[:, None])
+    successful = margin_ok @ (present & warped[:, None])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        eligible = ((accepted > 0) & (accepted_positive / accepted >= .99)
+                    & ((accepted - accepted_positive) / negatives <= .01))
     best, tied = None, []
-    for threshold in thresholds:
-        for margin in margin_thresholds:
-            metrics = summarize(predictions, threshold, margin)
-            report["candidates_evaluated"] += 1
-            precision = metrics["accepted_extraction_precision"]
-            eligible = (precision is not None and metrics["accepted"] > 0
-                        and precision >= .99 and metrics["negative_acceptance_rate"] <= .01)
-            if eligible:
-                coverage = (metrics["correct_warp_coverage"], metrics["accepted_warp_coverage"])
-                if best is None or coverage > best:
-                    best, tied = coverage, []
-                if coverage == best:
-                    tied.append((threshold, margin))
+    if eligible.any():
+        # Coverage ratios share the denominator, so ranking (successful, accepted positive) counts ranks them too.
+        key = np.where(eligible, successful * (positives + 1) + accepted_positive, -1)
+        rows, columns = np.nonzero(key == key.max())
+        tied = [(thresholds[column], margin_thresholds[row]) for row, column in zip(rows, columns)]
+        best = (int(successful[rows[0], columns[0]]) / positives, int(accepted_positive[rows[0], columns[0]]) / positives)
     if best is not None:
         report["tied_candidates"] = len(tied)
         presence, margin = _middle_of_ties(predictions, tied, best)

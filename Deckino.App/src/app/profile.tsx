@@ -235,7 +235,8 @@ function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon:
   'use no memo';
   const update = useAvailableUpdate(kind); // renders again whenever a check or download moves on
   const model = modelInfo(kind);
-  const note = model.next ? 'Newer version ready for next time' : model.updated ? 'Updated' : null;
+  // A download takes over at the next start: show it already, so a check after the download doesn't look like nothing.
+  const note = model.next ? 'Downloaded · restart Deckino to use it' : model.updated ? 'Updated' : null;
   return (
     <>
       <View style={styles.model}>
@@ -244,7 +245,7 @@ function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon:
           <Text style={type.body}>{title}</Text>
           {note ? <Text style={type.caption}>{note}</Text> : null}
         </View>
-        <Text style={type.label}>{trainedOn(model.version)}</Text>
+        <Text style={type.label}>{trainedOn(model.next ?? model.version)}</Text>
       </View>
       {update ? (
         <Button
@@ -269,7 +270,7 @@ const megabytes = (bytes: number) => `${Math.max(1, Math.round(bytes / 1_000_000
 async function startUpdate(kind: ModelKind, bytes: number) {
   const download = () =>
     void downloadUpdate(kind).then(
-      () => showToast({ message: 'Update downloaded. Deckino uses it next time it starts.' }),
+      () => showToast({ message: 'Update downloaded. Restart Deckino to use it.' }),
       () => showToast({ message: "Couldn't download the update. Check for updates again, then tap Update." }),
     );
   if (await onWifi()) {
@@ -283,7 +284,7 @@ async function startUpdate(kind: ModelKind, bytes: number) {
 }
 
 const checkMessages: Record<ModelCheck, string> = {
-  updated: 'Scanning models updated. Deckino uses them next time it starts.',
+  updated: 'New scanning models downloaded. Restart Deckino to use them.',
   available: 'Updates are available.',
   'up-to-date': 'Scanning models are up to date.',
   failed: "Couldn't check for new scanning models. Try again later.",

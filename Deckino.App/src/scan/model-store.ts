@@ -281,6 +281,12 @@ async function checkForUpdates(
       writeState(kind, { ...state, active: null });
       notes.push(`${kind}: back to bundled from the next start`);
       check = 'updated';
+    } else if (modelInfo(kind).next !== null) {
+      // Downloaded earlier (the start's check on Wi-Fi) but not running yet: not "up to date" until a restart.
+      notes.push(`${kind}: ${state.active} downloaded, used from the next start`);
+      check = 'updated';
+    } else if (release !== null && state.bad.includes(release.modelVersion)) {
+      notes.push(`${kind}: ${release.modelVersion} would not load, using the bundled model`);
     } else {
       notes.push(`${kind}: ${release === null ? 'none published' : 'up to date'}`);
     }

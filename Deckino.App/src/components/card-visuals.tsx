@@ -90,17 +90,15 @@ export function formatPrice(value: number | null, currency: 'usd' | 'eur'): stri
 }
 
 /**
- * A list row's card name, with ×2 beside it when there are copies, and a yellow dot when the printing might be
- * another one (the screen's banner says what it means). On one line, so the rows keep one height.
+ * A list row's card name, with ×2 beside it when there are copies. On one line, so the rows keep one height.
  */
-export function CardName({ name, count = 1, unsure = false }: { name: string; count?: number; unsure?: boolean }) {
+export function CardName({ name, count = 1 }: { name: string; count?: number }) {
   return (
     <View style={styles.nameLine}>
       <Text style={[type.body, styles.nameText]} numberOfLines={1}>
         {name}
       </Text>
       {count > 1 ? <Text style={styles.count}>×{count}</Text> : null}
-      {unsure ? <View style={styles.unsure} accessible accessibilityLabel="Might be a different printing" /> : null}
     </View>
   );
 }
@@ -206,7 +204,6 @@ const styles = StyleSheet.create({
   nameLine: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   nameText: { flexShrink: 1, fontWeight: '500' },
   count: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.lavender },
-  unsure: { width: 8, height: 8, borderRadius: 4, backgroundColor: colors.warning },
   cardFrame: {
     width: '100%',
     aspectRatio: CARD_RATIO,

@@ -31,7 +31,6 @@ export const finishLabel = (finish: Finish) => FINISH_LABELS[finish];
 
 export function CardSheet({
   initial,
-  unchecked,
   removeLabel,
   onSave,
   onRemove,
@@ -40,8 +39,6 @@ export function CardSheet({
   maxCopies = () => 99,
 }: {
   initial: SheetValues;
-  /** A scanned card nobody has checked: say so above the printings. */
-  unchecked: boolean;
   removeLabel: string;
   onSave: (values: SheetValues) => void;
   onRemove: () => void;
@@ -110,12 +107,6 @@ export function CardSheet({
             </Pressable>
           </View>
         </View>
-
-        {unchecked ? (
-          <Text style={[type.label, styles.hint]}>
-            Some printings share this picture. Pick the one whose set symbol matches your card.
-          </Text>
-        ) : null}
 
         <View style={styles.panel}>
           {sections && values.section ? (

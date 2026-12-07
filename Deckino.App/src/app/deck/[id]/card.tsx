@@ -64,7 +64,6 @@ export default function DeckCardScreen() {
   return (
     <CardSheet
       initial={{ printing: entry.card, finish, copies: entry.quantity, section }}
-      unchecked={false}
       removeLabel="Remove from deck"
       sections={sections}
       maxCopies={maxCopies}

@@ -27,8 +27,6 @@ export interface TrayCard {
   finish?: Finish;
   condition?: Condition;
   language?: string;
-  /** The user saved the card sheet, so the printing was seen; otherwise the binder says to check it. */
-  confirmed: boolean;
   /** Looked up once the signal came back: it joins quietly, as it was named when it was scanned. */
   late?: boolean;
 }
@@ -138,7 +136,7 @@ let nextKey = tray.reduce((max, card) => Math.max(max, Number(card.key) + 1), Da
 
 /** A scanned card drops in at the end. */
 export function addToTray(printing: BinderPrinting, late = false) {
-  set([...tray, { key: String(nextKey++), printing, copies: 1, confirmed: false, ...(late && { late }) }]);
+  set([...tray, { key: String(nextKey++), printing, copies: 1, ...(late && { late }) }]);
 }
 
 /** Looks a recognized card's printing up (the price, picture and set) and adds it; 'waiting' when there is no signal. */
@@ -262,7 +260,7 @@ export async function saveTray(target: TrayTarget): Promise<boolean> {
           added = await addCards(
             target.id,
             cards.map((card) => ({
-              card: { scryfallId: card.printing.id, ...valuesOf(card), printingConfirmed: card.confirmed },
+              card: { scryfallId: card.printing.id, ...valuesOf(card) },
               copies: card.copies,
             })),
           );

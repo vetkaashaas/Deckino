@@ -72,13 +72,11 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
     ? groups.filter((g) => g.copies[0].card.name.toLowerCase().includes(search.trim().toLowerCase()))
     : groups;
   const value = binder.cards.reduce((sum, c) => sum + (copyPrice(c.card.prices, c.finish, currency) ?? 0), 0);
-  const unchecked = binder.cards.filter((c) => !c.printingConfirmed).length;
-  const firstUnchecked = groups.find((g) => !g.copies[0].printingConfirmed);
   const chosen = groups.filter((g) => selected?.has(g.key)).flatMap((g) => g.copies);
   if (selected?.size && chosen.length === 0) setSelected(null); // they were moved away: nothing left to act on
 
-  const open = (group: CardGroup, check = false) =>
-    router.push({ pathname: '/binder/[id]/card', params: { id: binder.id, ids: group.copies.map((c) => c.id).join(','), check: check ? '1' : '' } });
+  const open = (group: CardGroup) =>
+    router.push({ pathname: '/binder/[id]/card', params: { id: binder.id, ids: group.copies.map((c) => c.id).join(',') } });
   const toggle = (group: CardGroup) =>
     setSelected((current) => {
       const next = new Set(current);
@@ -107,19 +105,6 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
             <Text style={type.label}>
               {cardCount(binder.cards.length)} · {formatPrice(value, currency)}
             </Text>
-            {unchecked > 0 && firstUnchecked ? (
-              <Pressable
-                onPress={() => open(firstUnchecked, true)}
-                accessibilityRole="button"
-                style={({ pressed }) => [styles.banner, pressed && { opacity: 0.8 }]}
-              >
-                <Icon name="info" size={20} tintColor={colors.warning} />
-                <Text style={[type.body, styles.flex]}>
-                  {unchecked === 1 ? '1 card might be' : `${unchecked} cards might be`} a different printing
-                </Text>
-                <Text style={styles.bannerAction}>Check</Text>
-              </Pressable>
-            ) : null}
             {binder.cards.length > 0 ? (
               <View style={styles.tools}>
                 <View style={styles.searchBox}>

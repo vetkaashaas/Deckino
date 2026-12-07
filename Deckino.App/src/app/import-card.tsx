@@ -13,7 +13,6 @@ export default function ImportCardScreen() {
   return (
     <CardSheet
       initial={{ printing: line.card!, finish: line.finish, copies: line.quantity, section: edit.section }}
-      unchecked={false}
       removeLabel="Remove from list"
       sections={edit.sections}
       maxCopies={(values) => (values.section === 'commander' ? 1 : 99)}

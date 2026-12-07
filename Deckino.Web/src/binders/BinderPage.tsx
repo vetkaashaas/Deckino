@@ -68,7 +68,7 @@ function CopyRow({ group, selected, onSelect, onOpen }: { group: CardGroup; sele
     <li className={classes.row} aria-label={copy.card.name}>
       <Checkbox aria-label={`Select ${copy.card.name}`} checked={selected} onChange={(e) => onSelect(e.currentTarget.checked)} />
       <UnstyledButton className={classes.open} onClick={onOpen} aria-label={`Edit ${copy.card.name}`}>
-        <CopyCells count={group.copies.length} {...copy} unchecked={!copy.printingConfirmed} open />
+        <CopyCells count={group.copies.length} {...copy} open />
       </UnstyledButton>
     </li>
   )
@@ -143,8 +143,8 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
     const ids = rows.flatMap((g) => g.copies.map((c) => c.id))
     if (!(await run(() => sendJson('POST', `${url}/cards/remove`, { cardIds: ids })))) return false
     const cards = rows.flatMap(({ copies }) => {
-      const { scryfallId, finish, condition, language, notes, printingConfirmed } = copies[0]
-      const card = { scryfallId, finish, condition, language, notes, printingConfirmed }
+      const { scryfallId, finish, condition, language, notes } = copies[0]
+      const card = { scryfallId, finish, condition, language, notes }
       return Array.from({ length: Math.ceil(copies.length / 100) }, (_, i) => ({ card, copies: Math.min(100, copies.length - i * 100) }))
     })
     showToast({
@@ -154,14 +154,12 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
     return true
   }
 
-  // A row's copies changed together: fewer copies drop the last ones, more add alike ones. Saving marks the
-  // printing checked (the API does for any edit), so an unchanged save of a scanned card confirms it.
+  // A row's copies changed together: fewer copies drop the last ones, more add alike ones.
   async function saveGroup(group: CardGroup, values: PanelValues) {
     const copies = group.copies
     const first = copies[0]
     const card = toRequest(values)
     const same =
-      first.printingConfirmed &&
       card.scryfallId === first.scryfallId &&
       card.finish === first.finish &&
       card.condition === first.condition &&
@@ -215,7 +213,6 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
 
   const selectedGroups = groups.filter((g) => selected.has(g.key))
   const selectedIds = selectedGroups.flatMap((g) => g.copies.map((c) => c.id))
-  const unchecked = binder.cards.filter((c) => !c.printingConfirmed).length
   const cover = binder.cards[0]?.card
   const count = binder.cards.length
   const value = binder.cards.reduce((sum, c) => sum + (entryPrice(c, currency) ?? 0), 0)
@@ -344,13 +341,6 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
           </Group>
         </div>
 
-        {unchecked > 0 && (
-          <Alert color="warning" mb="lg" title={`${unchecked} scanned ${unchecked === 1 ? 'card might be' : 'cards might be'} a different printing`}>
-            The app matched the artwork, which several sets can share. Open each card marked Check printing, compare
-            the set symbol and save the right printing.
-          </Alert>
-        )}
-
         <Group mb="md">
           <SegmentedControl
             aria-label="View"
@@ -453,7 +443,6 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
             language: editedGroup.copies[0].language,
             notes: editedGroup.copies[0].notes ?? '',
           }}
-          unchecked={!editedGroup.copies[0].printingConfirmed}
           maxCopies={() => editedGroup.copies.length + 100} // never fewer than it has; the API adds 100 at a time
           removeLabel="Remove from binder"
           moveTo={targets}

@@ -24,7 +24,6 @@ export default function WishlistCardScreen() {
   return (
     <CardSheet
       initial={{ printing: entry.card, copies: entry.quantity }}
-      unchecked={false}
       removeLabel="Remove from wishlist"
       onSave={(values) =>
         void attempt(() => updateWanted(id, { scryfallId: values.printing.id, quantity: values.copies })).then(

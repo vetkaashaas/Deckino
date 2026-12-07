@@ -29,7 +29,6 @@ export interface PanelValues {
 
 export function CardPanel({
   initial,
-  unchecked = false,
   saveLabel = 'Save',
   removeLabel,
   sections,
@@ -41,8 +40,6 @@ export function CardPanel({
   onClose,
 }: {
   initial: PanelValues
-  /** A scanned card nobody has checked: say so by the printing. */
-  unchecked?: boolean
   saveLabel?: string
   removeLabel?: string
   sections?: { value: string; label: string }[]
@@ -128,11 +125,6 @@ export function CardPanel({
           </div>
         </div>
 
-        {unchecked && (
-          <Text size="sm" c="warning">
-            Some printings share this picture. Pick the one whose set symbol matches your card.
-          </Text>
-        )}
         {error && (
           <Alert color="danger" role="alert">
             {error}

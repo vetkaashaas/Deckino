@@ -1,12 +1,11 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { expect, type APIRequestContext, type APIResponse } from '@playwright/test'
 import { local, newUser, registerVerified, test, type User } from './accounts'
-import { findCard, signedIn } from './pages'
-import { milestone } from './screenshot'
+import { findCard } from './pages'
 
-// App Phases A4 and A5: the app saves a scan tray to a binder in one request (POST /cards/batch), undoes it
-// (POST /cards/remove), and cards whose printing nobody checked say so on the website. The API test writes every
-// call's status to e2e-results/scan-to-binder/<test>.txt (no ids, so two runs diff clean).
+// App Phases A4 and A5: the app saves a scan tray to a binder in one request (POST /cards/batch) and undoes it
+// (POST /cards/remove). The API test writes every call's status to e2e-results/scan-to-binder/<test>.txt (no ids, so
+// two runs diff clean).
 test.skip(!local, 'creates accounts')
 
 test.beforeAll(async ({ playwright }, testInfo) => {
@@ -72,9 +71,7 @@ test('the app adds a scan tray in one request, undoes it, and only its own binde
   expect(saved.status()).toBe(200)
   const { binder: detail, added } = (await saved.json()) as { binder: Detail; added: string[] }
   expect(added).toHaveLength(4)
-  const unchecked = detail.cards.filter((c) => !c.printingConfirmed).map((c) => c.card.name)
-  log.note(`unchecked after adding: ${unchecked.join(', ')}`)
-  expect(unchecked).toEqual(['Lightning Bolt', 'Lightning Bolt'])
+  expect(detail.cards.every((c) => c.printingConfirmed)).toBe(true)
   expect(detail.cards[0].card.rarity).toBeTruthy() // the set strip's symbol colour
 
   // The binder list has each binder's value, in the currency asked for.
@@ -100,28 +97,4 @@ test('the app adds a scan tray in one request, undoes it, and only its own binde
   const undone = await log.call('undo the tray', request.post(`/api/binders/${binder}/cards/remove`, { headers: mine, data: { cardIds: added } }))
   expect(((await undone.json()) as Detail).cards).toHaveLength(0)
   await log.save()
-})
-
-test('the website flags scanned cards whose printing nobody checked, and saving the card confirms them', async ({ page }, testInfo) => {
-  await signedIn(page)
-  const created = await page.request.post('/api/binders', { data: { name: 'Scanned' } })
-  const binder: string = (await created.json()).id
-  const bolt = await findCard(page.request, 'Lightning Bolt')
-  const scanned = { scryfallId: bolt.id, finish: bolt.finish, condition: 'NM', language: 'en', printingConfirmed: false }
-  expect((await page.request.post(`/api/binders/${binder}/cards/batch`, { data: { cards: [{ card: scanned, copies: 2 }] } })).status()).toBe(200)
-
-  await page.goto(`/binders/${binder}`)
-  await expect(page.getByText('2 scanned cards might be a different printing')).toBeVisible()
-  const row = page.getByRole('list', { name: 'Cards' }).getByRole('listitem', { name: 'Lightning Bolt', exact: true })
-  await expect(row.getByText('Check printing')).toBeVisible()
-  await milestone(page, testInfo, 'a5-01-website-check-printing')
-
-  await row.getByRole('button', { name: 'Edit Lightning Bolt' }).click()
-  const panel = page.getByRole('dialog', { name: 'Lightning Bolt' })
-  await expect(panel.getByText('Pick the one whose set symbol matches your card.')).toBeVisible()
-  await panel.getByRole('button', { name: 'Save' }).click()
-  await expect(page.getByText('might be a different printing')).toBeHidden()
-  await expect(row.getByText('Check printing')).toBeHidden()
-  const detail = (await (await page.request.get(`/api/binders/${binder}`)).json()) as Detail
-  expect(detail.cards.every((c) => c.printingConfirmed)).toBe(true)
 })

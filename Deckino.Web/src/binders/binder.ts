@@ -31,7 +31,7 @@ export const languages = [
 export const languageLabel = (code: string) => languages.find((l) => l.value === code)?.label ?? code
 
 export type BinderSummary = Api.BinderSummary // value: in the currency asked for (?currency=), USD by default
-export type BinderCard = Api.BinderCardDetail // printingConfirmed false: scanned in the app, and nobody has checked the printing yet
+export type BinderCard = Api.BinderCardDetail
 export type BinderDetail = Api.BinderDetail
 export type PublicBinderCard = Api.PublicBinderCard
 export type PublicBinder = Api.PublicBinder
@@ -45,7 +45,7 @@ export interface CardGroup {
 export function groupCopies(cards: BinderCard[]): CardGroup[] {
   const groups = new Map<string, BinderCard[]>()
   for (const c of cards) {
-    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? '', c.printingConfirmed].join('|')
+    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? ''].join('|')
     groups.set(key, [...(groups.get(key) ?? []), c])
   }
   return [...groups]

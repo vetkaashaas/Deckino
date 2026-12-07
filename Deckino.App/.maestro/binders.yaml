@@ -1,5 +1,5 @@
 appId: com.deckino.app.preview
-name: A4 and A5 - scan to a tray signed out, sign in, save it to a new binder, check printings, add by name, change, select, undo, settings, delete
+name: A4 and A5 - scan to a tray signed out, sign in, save it to a new binder, add by name, change, select, undo, settings, delete
 env:
   API: http://localhost:5890 # the E2E API as this PC sees it (the emulator reaches it at 10.0.2.2)
 ---
@@ -73,7 +73,7 @@ env:
 - takeScreenshot: a5-03-tray
 - tapOn: "Lightning Bolt"
 - extendedWaitUntil:
-    visible: "Some printings share this picture.*"
+    visible: "Card details"
     timeout: 15000
 - takeScreenshot: a5-04-tray-card-sheet
 - scrollUntilVisible:
@@ -90,26 +90,14 @@ env:
     timeout: 3000
 - takeScreenshot: a5-05-added
 
-# The binder says the Forests might be another printing; Check walks through them
 # Tapped by position: on the scanner Maestro waits for a settled screen before aiming at text, which the
 # spinning logo never gives it, and the toast is gone after 8 s.
 - tapOn:
     point: "50%,85%" # the toast
 - extendedWaitUntil:
-    visible: "2 cards might be a different printing"
-    timeout: 15000
-- takeScreenshot: a4-01-binder-check
-- tapOn: "2 cards might be a different printing"
-- extendedWaitUntil:
-    visible: "Forest"
-    timeout: 15000
-- scrollUntilVisible:
-    element: "Save"
-- tapOn: "Save"
-- extendedWaitUntil:
     visible: "Add by name"
     timeout: 15000
-- assertNotVisible: ".*might be a different printing"
+- takeScreenshot: a4-01-binder
 
 # Add by name, with the defaults said once
 - tapOn: "Add by name"

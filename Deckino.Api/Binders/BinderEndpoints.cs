@@ -367,8 +367,6 @@ public static class BinderEndpoints
         card.Finish = request.Finish!.Value.Code();
         card.Language = request.Language!;
         card.Notes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim();
-        // Anything but an unchecked scan was chosen by a person: the website, search, import, or an edit.
-        card.PrintingConfirmed = request.PrintingConfirmed ?? true;
     }
 
     private static Task<Binder?> FindAsync(DeckinoDbContext db, Guid id, ClaimsPrincipal user, CancellationToken ct)
@@ -384,7 +382,9 @@ public static class BinderEndpoints
         return new BinderDetail(
             binder.Id, binder.Name, binder.IsPublic, binder.IsSelling, binder.CreatedAt, binder.UpdatedAt,
             rows.Select(r => new BinderCardDetail(
-                r.Id, r.ScryfallId, Codes.Parse<Finish>(r.Finish), Codes.Parse<Condition>(r.Condition), r.Language, r.Notes, r.PrintingConfirmed, DeckCard.From(cards[r.ScryfallId]))).ToList());
+                r.Id, r.ScryfallId, Codes.Parse<Finish>(r.Finish), Codes.Parse<Condition>(r.Condition), r.Language, r.Notes,
+                true, // Kept for Android <= 0.1.3 clients; drop once everyone has updated.
+                DeckCard.From(cards[r.ScryfallId]))).ToList());
     }
 
     private static Task<Dictionary<Guid, Card>> LoadCardsAsync(DeckinoDbContext db, IEnumerable<Guid> scryfallIds, CancellationToken ct)

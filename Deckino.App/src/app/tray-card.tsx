@@ -20,10 +20,9 @@ export default function TrayCardScreen() {
         copies: card.copies,
         ...(scanTo === null ? { finish, condition, language } : scanTo.kind === 'deck' ? { finish } : {}),
       }}
-      unchecked={!card.confirmed}
       removeLabel="Remove from tray"
       onSave={(values) => {
-        changeTrayCard(key, { ...values, confirmed: true });
+        changeTrayCard(key, values);
         router.back();
       }}
       onRemove={() => {

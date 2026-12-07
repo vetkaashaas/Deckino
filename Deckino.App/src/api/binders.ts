@@ -18,7 +18,7 @@ export type BinderPrinting = Pick<
   'id' | 'oracleId' | 'name' | 'setCode' | 'setName' | 'collectorNumber' | 'image' | 'smallImage' | 'finishes' | 'prices' | 'rarity' | 'illustrationId'
 >;
 export type BinderSummary = Api.BinderSummary; // value: in the currency asked for
-export type BinderCard = Api.BinderCardDetail; // printingConfirmed false: scanned, and nobody has checked the printing yet
+export type BinderCard = Api.BinderCardDetail;
 export type BinderDetail = Api.BinderDetail;
 export type PriceMover = Api.PriceMover;
 export type CollectionPrices = Api.CollectionPrices;
@@ -85,7 +85,7 @@ export function finishFor(finishes: Finish[], preferred: Finish): Finish {
   return finishes.includes('nonfoil') ? 'nonfoil' : (finishes[0] ?? 'nonfoil');
 }
 
-// Identical copies (same printing, finish, condition, language, notes, checked or not) shown as one row with a count.
+// Identical copies (same printing, finish, condition, language, notes) shown as one row with a count.
 export interface CardGroup {
   key: string;
   copies: BinderCard[];
@@ -94,7 +94,7 @@ export interface CardGroup {
 export function groupCopies(cards: BinderCard[]): CardGroup[] {
   const groups = new Map<string, BinderCard[]>();
   for (const c of cards) {
-    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? '', c.printingConfirmed].join('|');
+    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? ''].join('|');
     groups.set(key, [...(groups.get(key) ?? []), c]);
   }
   return [...groups]

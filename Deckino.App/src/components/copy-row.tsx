@@ -50,7 +50,7 @@ export function GroupRow({
         <CardImage uri={copy.card.smallImage ?? copy.card.image} name="" />
       </View>
       <View style={styles.flex}>
-        <CardName name={copy.card.name} count={count} unsure={!copy.printingConfirmed} />
+        <CardName name={copy.card.name} count={count} />
         <SetSymbol setCode={copy.card.setCode} rarity={copy.card.rarity} size={14} withCode detail={describe(copy)} />
       </View>
       <Text style={styles.price}>{formatPrice(price === null ? null : price * count, currency)}</Text>

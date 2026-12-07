@@ -15,7 +15,6 @@ export function CopyCells({
   condition,
   language,
   notes,
-  unchecked = false,
   open = false,
 }: {
   count: number
@@ -24,7 +23,6 @@ export function CopyCells({
   condition: Condition
   language: string
   notes?: string | null
-  unchecked?: boolean
   open?: boolean
 }) {
   const [currency] = useCurrency()
@@ -45,11 +43,6 @@ export function CopyCells({
         </Text>
       </span>
       <Group gap={6} className={classes.badges}>
-        {unchecked && (
-          <Badge size="sm" color="warning" variant="light" title="Scanned in the app: the set may be a different one">
-            Check printing
-          </Badge>
-        )}
         {finish !== 'nonfoil' && (
           <Badge size="sm" variant="gradient">
             {finishLabels[finish]}

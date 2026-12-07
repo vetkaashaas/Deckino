@@ -1,0 +1,13 @@
+You're in, {{name}}
+
+Thanks for offering to help test Deckino! Your Google account has been added to the Android closed beta on Google Play.
+
+Join the beta on Google Play:
+{{link}}
+
+How to install:
+1. Open the link above on your Android phone while signed into {{email}} (otherwise Google Play will say the app isn't available).
+2. Tap "Become a tester", then follow the Play Store link to install Deckino.
+3. Create an account in the app. Everything you scan or build will also sync with https://deckino.com.
+
+If anything breaks, scans weirdly, or just annoys you, hit reply to this email or message me on WhatsApp. Honest feedback helps a ton right now.

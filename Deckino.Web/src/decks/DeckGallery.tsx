@@ -7,7 +7,7 @@ import { formatPrice, type Currency } from '../components/currency'
 import { useRemembered } from '../components/useRemembered'
 import { CardButton, type CardActions } from './CardButton'
 import { arrangeSection, countCards, entryKey, entryPrice, finishLabels, jumpId, tokensJumpId, type DeckCard, type DeckEntry, type DeckOrder, type DeckSections, type SectionName } from './deck'
-import { TypeLabel } from './DeckParts'
+import { CardFlags, TypeLabel } from './DeckParts'
 import classes from './DeckGallery.module.css'
 import pageClasses from './DeckPage.module.css'
 import { Icon } from '../components/Icon'
@@ -40,7 +40,7 @@ export function GallerySizeControl({ size, onChange }: { size: number; onChange:
 
 // One card, whole: its count, and on hover − and + for the quantity (where more than one copy is allowed). A click
 // opens it in the card panel. Underneath, its name (a click copies it), then its price.
-function GalleryCard({ entry, actions, currency }: { entry: DeckEntry; actions?: CardActions; currency: Currency }) {
+function GalleryCard({ entry, format, actions, currency }: { entry: DeckEntry; format?: string; actions?: CardActions; currency: Currency }) {
   const { card } = entry
   const foil = entry.finish !== 'nonfoil'
   const face = <CardImage src={card.image} alt={card.name} foil={foil} lazy />
@@ -101,6 +101,7 @@ function GalleryCard({ entry, actions, currency }: { entry: DeckEntry; actions?:
               {finishLabels[entry.finish]}
             </Badge>
           )}
+          <CardFlags card={card} format={format} />
         </div>
       </div>
     </li>
@@ -110,12 +111,14 @@ function GalleryCard({ entry, actions, currency }: { entry: DeckEntry; actions?:
 // A section as a gallery of whole cards, in the chosen groups: the view for seeing a deck the way it looks on the table.
 export function DeckGallery({
   section,
+  format,
   entries,
   order,
   actions,
   size = 160,
 }: {
   section: SectionName
+  format?: string
   entries: DeckEntry[]
   order: DeckOrder
   actions?: CardActions
@@ -133,7 +136,7 @@ export function DeckGallery({
           )}
           <ul className={classes.grid} style={{ '--card-size': `${size}px` } as CSSProperties}>
             {group.entries.map((entry) => (
-              <GalleryCard key={entryKey(entry)} entry={entry} actions={actions} currency={order.currency} />
+              <GalleryCard key={entryKey(entry)} entry={entry} format={format} actions={actions} currency={order.currency} />
             ))}
           </ul>
         </div>

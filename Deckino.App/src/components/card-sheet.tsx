@@ -3,8 +3,9 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 
-import { copyPrice, finishFor, type BinderPrinting, type Condition, type Finish } from '@/api/binders';
+import { copyPrice, finishFor, isBannedIn, type BinderPrinting, type Condition, type Finish } from '@/api/binders';
 import type { Printing } from '@/api/cards';
+import { formatLabel } from '@/api/decks';
 import { CardImage, formatPrice, SetSymbol } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
 import { PrintingButton } from '@/components/printing-picker';
@@ -31,6 +32,7 @@ export const finishLabel = (finish: Finish) => FINISH_LABELS[finish];
 
 export function CardSheet({
   initial,
+  format = 'commander',
   removeLabel,
   onSave,
   onRemove,
@@ -39,6 +41,7 @@ export function CardSheet({
   maxCopies = () => 99,
 }: {
   initial: SheetValues;
+  format?: string;
   removeLabel: string;
   onSave: (values: SheetValues) => void;
   onRemove: () => void;
@@ -55,6 +58,8 @@ export function CardSheet({
   const { printing } = values;
   const price = copyPrice(printing.prices, values.finish ?? finishFor(printing.finishes, 'nonfoil'), currency);
   const most = maxCopies(values);
+  const banned = isBannedIn(printing, format);
+  const gameChanger = Boolean(printing.gameChanger) && (format === 'commander' || format === 'casual');
 
   function choosePrinting(next: Printing) {
     change({
@@ -105,6 +110,22 @@ export function CardSheet({
               <Text style={styles.detailsLabel}>Card details</Text>
               <Icon name="chevron_right" size={18} tintColor={colors.violet} />
             </Pressable>
+            {banned || gameChanger ? (
+              <View style={styles.flags}>
+                {banned ? (
+                  <View style={[styles.flag, styles.flagBanned]}>
+                    <Icon name="block" size={14} tintColor={colors.danger} />
+                    <Text style={[styles.flagText, { color: colors.danger }]}>Banned in {formatLabel(format)}</Text>
+                  </View>
+                ) : null}
+                {gameChanger ? (
+                  <View style={[styles.flag, styles.flagGc]}>
+                    <Icon name="diamond" size={14} tintColor={colors.warning} />
+                    <Text style={[styles.flagText, { color: colors.warning }]}>Game Changer</Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
           </View>
         </View>
 
@@ -267,7 +288,11 @@ const styles = StyleSheet.create({
   },
   details: { flexDirection: 'row', alignItems: 'center', gap: 2, marginTop: 8 },
   detailsLabel: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.lavender },
-  hint: { color: colors.warning },
+  flags: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 },
+  flag: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill },
+  flagBanned: { backgroundColor: 'rgba(232, 93, 117, 0.16)' },
+  flagGc: { backgroundColor: 'rgba(242, 210, 122, 0.14)' },
+  flagText: { fontFamily: fonts.body, fontSize: 12, fontWeight: '600' },
   row: {
     flexDirection: 'row',
     alignItems: 'center',

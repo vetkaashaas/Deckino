@@ -12,6 +12,7 @@ import Animated, {
 } from 'react-native-reanimated';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { isBannedIn } from '@/api/binders';
 import { CardImage, CardName, formatPrice, SetSymbol } from '@/components/card-visuals';
 import { DefaultsLine } from '@/components/defaults-line';
 import { Icon, type IconName } from '@/components/icon';
@@ -108,7 +109,12 @@ const TrayRow = memo(function TrayRow({
           <CardImage uri={card.printing.smallImage ?? card.printing.image} name="" />
         </View>
         <View style={styles.flex}>
-          <CardName name={card.printing.name} count={card.copies} />
+          <CardName
+            name={card.printing.name}
+            count={card.copies}
+            banned={isBannedIn(card.printing, 'commander')}
+            gameChanger={Boolean(card.printing.gameChanger)}
+          />
           <SetSymbol setCode={card.printing.setCode} rarity={card.printing.rarity} size={14} withCode />
         </View>
         <Text style={styles.price}>{formatPrice(price === null ? null : price * card.copies, currency)}</Text>

@@ -7,6 +7,7 @@ import { conditions, languages, type Condition } from '../binders/binder'
 import { printingLabel } from '../cards/api'
 import { PrintingPicker } from '../cards/PrintingPicker'
 import { defaultFinish, entryPrice, finishLabels, toDeckCard, type DeckCard, type Finish } from '../decks/deck'
+import { CardFlags } from '../decks/DeckParts'
 import { CardImage } from './CardImage'
 import { formatPrice, useCurrency } from './currency'
 import { Icon } from './Icon'
@@ -29,6 +30,7 @@ export interface PanelValues {
 
 export function CardPanel({
   initial,
+  format = 'commander',
   saveLabel = 'Save',
   removeLabel,
   sections,
@@ -40,6 +42,7 @@ export function CardPanel({
   onClose,
 }: {
   initial: PanelValues
+  format?: string
   saveLabel?: string
   removeLabel?: string
   sections?: { value: string; label: string }[]
@@ -122,6 +125,9 @@ export function CardPanel({
             <Anchor component={Link} to={`/cards/${card.id}`} size="sm" fw={600}>
               Card details
             </Anchor>
+            <Group gap={6} mt={4}>
+              <CardFlags card={card} format={format} withLabel />
+            </Group>
           </div>
         </div>
 

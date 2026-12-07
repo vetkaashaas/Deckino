@@ -1,5 +1,7 @@
 // Shapes returned by Deckino.Api/Binders/BinderEndpoints.cs (generated.ts), and how binder pages show physical cards.
 import { useRemembered } from '../components/useRemembered'
+import type { Currency } from '../components/currency'
+import { entryPrice } from '../decks/deck'
 import type * as Api from '../generated'
 
 export type Condition = Api.Condition
@@ -51,6 +53,56 @@ export function groupCopies(cards: BinderCard[]): CardGroup[] {
   return [...groups]
     .map(([key, copies]) => ({ key, copies }))
     .sort((a, b) => a.copies[0].card.name.localeCompare(b.copies[0].card.name) || a.key.localeCompare(b.key))
+}
+
+export const binderSortings = [
+  { value: 'name', label: 'Name', ascending: 'A–Z', descending: 'Z–A', startDescending: false },
+  { value: 'added', label: 'Date added', ascending: 'Oldest first', descending: 'Newest first', startDescending: true },
+  { value: 'price', label: 'Price', ascending: 'Lowest first', descending: 'Highest first', startDescending: true },
+  { value: 'manaValue', label: 'Mana value', ascending: 'Low to high', descending: 'High to low', startDescending: false },
+] as const
+
+export type BinderSorting = (typeof binderSortings)[number]['value']
+
+export function useBinderSort() {
+  const [sort, setSort] = useRemembered<BinderSorting>('deckino.binderSort', binderSortings.map((s) => s.value), 'name')
+  const [direction, setDirection] = useRemembered('deckino.binderSortDirection', ['ascending', 'descending'] as const, 'ascending')
+  return {
+    sort,
+    descending: direction === 'descending',
+    setSort: (next: BinderSorting) => {
+      setSort(next)
+      setDirection(binderSortings.find((s) => s.value === next)!.startDescending ? 'descending' : 'ascending')
+    },
+    reverse: () => setDirection(direction === 'descending' ? 'ascending' : 'descending'),
+  }
+}
+
+export function sortGroups(groups: CardGroup[], sort: BinderSorting, descending: boolean, currency: Currency): CardGroup[] {
+  const dir = descending ? -1 : 1
+  const keyOf = (g: CardGroup): number | string | null => {
+    const first = g.copies[0]
+    if (sort === 'name') return first.card.name
+    if (sort === 'added') {
+      let newest = 0
+      for (const c of g.copies) {
+        const t = Date.parse(c.createdAt)
+        if (t > newest) newest = t
+      }
+      return newest
+    }
+    if (sort === 'price') return entryPrice(first, currency)
+    return first.card.manaValue
+  }
+  return [...groups].sort((a, b) => {
+    const ka = keyOf(a)
+    const kb = keyOf(b)
+    if (ka === null && kb === null) return a.copies[0].card.name.localeCompare(b.copies[0].card.name)
+    if (ka === null) return 1
+    if (kb === null) return -1
+    const cmp = typeof ka === 'string' && typeof kb === 'string' ? ka.localeCompare(kb) : (ka as number) - (kb as number)
+    return cmp * dir || a.copies[0].card.name.localeCompare(b.copies[0].card.name) || a.key.localeCompare(b.key)
+  })
 }
 
 // What cards added to a binder start as (set on the Account page, remembered in this browser), as the app's

@@ -99,7 +99,7 @@ export default function PublicBinderScreen() {
 const groups = (cards: PublicBinder['cards']) =>
   cards.map((c) => ({
     count: c.count,
-    group: { key: `${c.scryfallId}-${c.finish}-${c.condition}-${c.language}`, copies: [{ ...c, id: '', notes: null, printingConfirmed: true }] },
+    group: { key: `${c.scryfallId}-${c.finish}-${c.condition}-${c.language}`, copies: [{ ...c, id: '', notes: null, printingConfirmed: true, createdAt: '' }] },
   }));
 
 const styles = StyleSheet.create({

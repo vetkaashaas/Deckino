@@ -123,7 +123,7 @@ function Deck({ owner, legality, deck }: { owner: string; legality: string[]; de
           </View>
         }
         renderSectionHeader={({ section }) => <PartTitle title={section.title} />}
-        renderItem={({ item }) => <EntryRow entry={item} onPress={() => router.push(`/card/${item.scryfallId}`)} />}
+        renderItem={({ item }) => <EntryRow entry={item} format={deck.format} onPress={() => router.push(`/card/${item.scryfallId}`)} />}
       />
       <View style={[styles.bar, { paddingBottom: 12 + insets.bottom }]}>
         {signedIn ? (

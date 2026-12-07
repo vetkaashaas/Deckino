@@ -157,14 +157,14 @@ public static class CardEndpoints
             .Select(c => new
             {
                 c.Id, c.SetCode, c.SetName, c.CollectorNumber, c.ReleasedAt, c.Lang, c.Price, c.IsDefaultPrinting, c.Images, c.Faces,
-                c.Rarity, c.Finishes, c.IllustrationIds,
+                c.Rarity, c.Finishes, c.IllustrationIds, c.BannedFormats, c.GameChanger,
             })
             .ToListAsync(ct);
         return printings.Select(c => (c, images: c.Images ?? c.Faces.FirstOrDefault()?.Images)).Select(p => new PrintingDetail(
             p.c.Id, p.c.SetCode, p.c.SetName, p.c.CollectorNumber, p.c.ReleasedAt, p.c.Lang, p.c.Price.Usd, p.c.Price.Eur, p.c.IsDefaultPrinting,
             p.images?.Normal,
             p.c.Rarity, Codes.Finishes(p.c.Finishes), CardPrices.From(p.c.Price), p.c.IllustrationIds,
-            p.images?.Small)).ToList();
+            p.images?.Small, p.c.BannedFormats, p.c.GameChanger)).ToList();
     }
 
     private static Task<List<SetSummary>> GetSetsAsync(DeckinoDbContext db, CancellationToken ct) =>
@@ -200,7 +200,8 @@ public record CardDetail(
     string? Power, string? Toughness, string? Loyalty, string? FlavorText, string[] Colors, string[] ColorIdentity,
     string SetCode, string SetName, string CollectorNumber, string Rarity, string? Artist, DateOnly ReleasedAt,
     string Lang, Finish[] Finishes, string? Image, string? SmallImage, List<string> Images, string? ArtCrop, List<CardFaceDetail> Faces, CardPrices Prices,
-    int? SingletonCopies, bool CanBeCommander, Guid? IllustrationId, List<PrintingSummary> Printings)
+    int? SingletonCopies, bool CanBeCommander, Guid? IllustrationId, List<PrintingSummary> Printings,
+    string[] BannedFormats, bool GameChanger)
 {
     public static CardDetail From(Card c, List<PrintingSummary> printings) => new(
         c.Id, c.OracleId, c.Name, c.ManaCost, c.ManaValue, c.TypeLine, c.OracleText,
@@ -217,7 +218,7 @@ public record CardDetail(
         CardPrices.From(c.Price),
         DeckLegality.SingletonCopies(c), DeckLegality.CanBeCommander(c),
         c.IllustrationIds.Length > 0 ? c.IllustrationIds[0] : null, // as DeckCard's
-        printings);
+        printings, c.BannedFormats, c.GameChanger);
 }
 
 public record CardFaceDetail(
@@ -238,7 +239,8 @@ public record PrintingSummary(
 public record PrintingDetail(
     Guid Id, string SetCode, string SetName, string CollectorNumber, DateOnly ReleasedAt, string Lang,
     decimal? Usd, decimal? Eur, bool IsDefault, string? Image,
-    string Rarity, Finish[] Finishes, CardPrices Prices, Guid[] IllustrationIds, string? SmallImage);
+    string Rarity, Finish[] Finishes, CardPrices Prices, Guid[] IllustrationIds, string? SmallImage,
+    string[] BannedFormats, bool GameChanger);
 
 // Icon: the set symbol's file at svgs.scryfall.io/sets/<icon>.svg; null until the next catalogue sync.
 public record SetSummary(string Code, string Name, string? Icon);

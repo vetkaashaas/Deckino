@@ -7,7 +7,7 @@ import { useAuth } from '../account/auth'
 import { ArtHeader } from '../components/ArtHeader'
 import { formatPrice, useCurrency } from '../components/currency'
 import { ManaSymbols } from '../components/ManaSymbols'
-import { countCards, deckLook, deckText, entryPrice, formatLabel, sectionLabel, toRequest, type DeckDetail, type PublicDeck } from './deck'
+import { countCards, deckLook, deckText, entryPrice, formatLabel, gameChangerCount, sectionLabel, toRequest, type DeckDetail, type PublicDeck } from './deck'
 import { DeckHero, DeckJumps, DeckOrderMenu, DeckSection, LegalityAlert, useDeckOrder } from './DeckParts'
 import { sticky, useStuck } from '../components/sticky'
 import { DeckGallery, DeckTokens, GallerySizeControl, useDeckTokens, useGallerySize } from './DeckGallery'
@@ -186,6 +186,7 @@ export default function PublicDeckPage() {
   const all = [...deck.commander, ...deck.mainboard, ...deck.sideboard]
   const value = all.reduce((sum, e) => sum + (entryPrice(e, currency) ?? 0) * e.quantity, 0)
   const cardCount = countCards(deck.commander) + countCards(deck.mainboard)
+  const gameChangers = deck.format === 'commander' ? gameChangerCount(deck) : 0
   const sections = (['commander', 'mainboard', 'sideboard'] as const).filter((s) => deck[s].length > 0)
   const isOwner = account?.username === owner
 
@@ -231,6 +232,11 @@ export default function PublicDeckPage() {
               {deck.sideboard.length > 0 && ` + ${countCards(deck.sideboard)} ${sectionLabel('sideboard', deck.format).toLowerCase()}`}
             </span>
             <span data-testid="deck-value">≈ {formatPrice(value, currency)}</span>
+            {gameChangers > 0 && (
+              <Badge size="sm" color="warning" variant="light" leftSection={<Icon name="diamond" size={12} />}>
+                {gameChangers} {gameChangers === 1 ? 'Game Changer' : 'Game Changers'}
+              </Badge>
+            )}
           </Group>
           {deck.format !== 'casual' && (
             <Group mt={phone ? 'xs' : 'md'}>
@@ -289,7 +295,7 @@ export default function PublicDeckPage() {
               view === 'stacks' ? (
                 <DeckStacks section={name} entries={deck[name]} order={order} />
               ) : view === 'gallery' ? (
-                <DeckGallery section={name} entries={deck[name]} order={order} size={gallerySize} />
+                <DeckGallery section={name} format={deck.format} entries={deck[name]} order={order} size={gallerySize} />
               ) : undefined
             }
             order={order}

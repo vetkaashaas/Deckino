@@ -86,7 +86,7 @@ function Cards({ deck, refetch }: { deck: DeckDetail; refetch: () => Promise<unk
             <Text style={[type.body, styles.hint]}>Tap a legendary creature below and choose Commander.</Text>
           ) : null
         }
-        renderItem={({ item, section }) => <EntryRow entry={item} onPress={() => open(section.section, item)} />}
+        renderItem={({ item, section }) => <EntryRow entry={item} format={deck.format} onPress={() => open(section.section, item)} />}
       />
 
       <View style={[styles.bar, { paddingBottom: 12 + insets.bottom }]}>

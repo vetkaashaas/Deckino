@@ -393,6 +393,7 @@ public sealed class CatalogueSync(
         ("legal_formats", NpgsqlDbType.Array | NpgsqlDbType.Text, c => c.LegalFormats),
         ("banned_formats", NpgsqlDbType.Array | NpgsqlDbType.Text, c => c.BannedFormats),
         ("restricted_formats", NpgsqlDbType.Array | NpgsqlDbType.Text, c => c.RestrictedFormats),
+        ("game_changer", NpgsqlDbType.Boolean, c => c.GameChanger),
         ("images", NpgsqlDbType.Jsonb, c => c.Images is null ? null : JsonSerializer.Serialize(c.Images)),
         ("faces", NpgsqlDbType.Jsonb, c => JsonSerializer.Serialize(c.Faces)),
         ("full_art", NpgsqlDbType.Boolean, c => c.FullArt),

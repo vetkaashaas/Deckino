@@ -63,6 +63,7 @@ export default function DeckCardScreen() {
 
   return (
     <CardSheet
+      format={deck.format}
       initial={{ printing: entry.card, finish, copies: entry.quantity, section }}
       removeLabel="Remove from deck"
       sections={sections}

@@ -39,7 +39,8 @@ public sealed record ScryfallCard(
     ScryfallPrices? Prices,
     Guid? IllustrationId,
     int? EdhrecRank,
-    ScryfallPart[]? AllParts)
+    ScryfallPart[]? AllParts,
+    bool GameChanger = false)
 {
     public static readonly JsonSerializerOptions Json = new()
     {
@@ -83,6 +84,7 @@ public sealed record ScryfallCard(
             LegalFormats = FormatsWith("legal"),
             BannedFormats = FormatsWith("banned"),
             RestrictedFormats = FormatsWith("restricted"),
+            GameChanger = GameChanger,
             Images = ImageUris?.ToImages(),
             Faces = faces.Select(f => new CardFace
             {

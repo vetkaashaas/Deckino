@@ -66,7 +66,18 @@ export function toDeckCard(card: CardDetail): DeckCard {
     rarity: card.rarity,
     illustrationId: card.illustrationId,
     backImage: card.images.length > 1 ? card.images[1] : null, // a double-faced card's back
+    bannedFormats: card.bannedFormats,
+    gameChanger: card.gameChanger,
   }
+}
+
+export function isBannedIn(card: { bannedFormats?: string[] | null }, format = 'commander'): boolean {
+  return format !== 'casual' && (card.bannedFormats?.includes(format) ?? false)
+}
+
+export function gameChangerCount(deck: DeckSections): number {
+  const all = [...deck.commander, ...deck.mainboard, ...deck.sideboard]
+  return all.reduce((sum, e) => sum + (e.card.gameChanger ? e.quantity : 0), 0)
 }
 
 export const defaultFinish = (card: DeckCard): Finish => (card.finishes.includes('nonfoil') ? 'nonfoil' : card.finishes[0])

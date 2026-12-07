@@ -1,16 +1,19 @@
 import { useState } from 'react';
-import { FlatList, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { FlatList, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
+  BINDER_SORTS,
   cardCount,
   copyPrice,
   groupCopies,
   removeCards,
   restoreCards,
+  sortGroups,
   useBinder,
   type BinderDetail,
+  type BinderSort,
   type CardGroup,
 } from '@/api/binders';
 import { formatPrice } from '@/components/card-visuals';
@@ -64,13 +67,23 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
   const insets = useSafeAreaInsets();
   const { currency } = usePreferences();
   const [search, setSearch] = useState('');
+  const [sort, setSort] = useState<BinderSort>('name');
+  const [descending, setDescending] = useState(false);
   const [selected, setSelected] = useState<Set<string> | null>(null); // null: not selecting
   const refreshControl = usePullToRefresh(refetch);
 
-  const groups = groupCopies(binder.cards);
+  const groups = sortGroups(groupCopies(binder.cards), sort, descending, currency);
   const shown = search.trim()
     ? groups.filter((g) => g.copies[0].card.name.toLowerCase().includes(search.trim().toLowerCase()))
     : groups;
+  const pickSort = (next: BinderSort) => {
+    if (next === sort) {
+      setDescending((d) => !d);
+    } else {
+      setSort(next);
+      setDescending(BINDER_SORTS.find((s) => s.value === next)!.startDescending);
+    }
+  };
   const value = binder.cards.reduce((sum, c) => sum + (copyPrice(c.card.prices, c.finish, currency) ?? 0), 0);
   const chosen = groups.filter((g) => selected?.has(g.key)).flatMap((g) => g.copies);
   if (selected?.size && chosen.length === 0) setSelected(null); // they were moved away: nothing left to act on
@@ -128,6 +141,31 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
                   <Text style={styles.selectLabel}>{selected ? 'Done' : 'Select'}</Text>
                 </Pressable>
               </View>
+            ) : null}
+            {groups.length > 1 ? (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.sortRow}>
+                {BINDER_SORTS.map((option) => {
+                  const active = sort === option.value;
+                  return (
+                    <Pressable
+                      key={option.value}
+                      onPress={() => pickSort(option.value)}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      style={({ pressed }) => [styles.sortChip, active && styles.sortChipActive, pressed && { opacity: 0.8 }]}
+                    >
+                      <Text style={[styles.sortLabel, active && styles.sortLabelActive]}>{option.label}</Text>
+                      {active ? (
+                        <Icon
+                          name={descending ? 'arrow_downward' : 'arrow_upward'}
+                          size={14}
+                          tintColor={colors.text}
+                        />
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
             ) : null}
           </View>
         }
@@ -208,17 +246,24 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   list: { padding: 20, gap: 8 },
   header: { gap: 12, marginBottom: 4 },
-  banner: {
+  sortRow: { flexDirection: 'row', gap: 8, paddingVertical: 2 },
+  sortChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    padding: 14,
-    borderRadius: radius.md,
-    backgroundColor: 'rgba(242, 210, 122, 0.12)',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surface,
     borderWidth: 1,
-    borderColor: 'rgba(242, 210, 122, 0.35)',
+    borderColor: colors.glassBorder,
   },
-  bannerAction: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.warning },
+  sortChipActive: {
+    backgroundColor: colors.violet,
+    borderColor: colors.violet,
+  },
+  sortLabel: { fontFamily: fonts.body, fontSize: 13, fontWeight: '500', color: colors.textMuted },
+  sortLabelActive: { color: colors.text, fontWeight: '600' },
   tools: { flexDirection: 'row', alignItems: 'center', gap: 12 },
   searchBox: {
     flex: 1,

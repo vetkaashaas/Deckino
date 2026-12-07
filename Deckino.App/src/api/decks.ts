@@ -30,6 +30,11 @@ export type DeckDetail = Api.DeckDetail;
 export type DeckSections = Pick<DeckDetail, SectionName>;
 export type DeckSummary = Api.DeckSummary;
 
+export function gameChangerCount(deck: DeckSections): number {
+  const all = [...deck.commander, ...deck.mainboard, ...deck.sideboard];
+  return all.reduce((sum, e) => sum + (e.card.gameChanger ? e.quantity : 0), 0);
+}
+
 /** An entry as the API takes it: the card by id only. */
 export type EntryRequest = Pick<DeckEntry, 'scryfallId' | 'quantity' | 'finish'>;
 export type Sections = Record<SectionName, EntryRequest[]>;

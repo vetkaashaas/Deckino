@@ -40,6 +40,7 @@ import {
   entryKey,
   entryPrice,
   formats,
+  gameChangerCount,
   isSingleton,
   maxCopies,
   putEntry,
@@ -598,6 +599,11 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
               {draft.sideboard.length > 0 && ` + ${countCards(draft.sideboard)} ${sideLabel}`}
             </span>
             <span data-testid="deck-value">≈ {formatPrice(value, currency)}</span>
+            {draft.format === 'commander' && gameChangerCount(draft) > 0 && (
+              <Badge size="sm" color="warning" variant="light" leftSection={<Icon name="diamond" size={12} />}>
+                {gameChangerCount(draft)} {gameChangerCount(draft) === 1 ? 'Game Changer' : 'Game Changers'}
+              </Badge>
+            )}
             {all.length > 0 && <DeckStatsSummary deck={draft} open={statsOpen} onToggle={toggleStats} />}
           </Group>
           <Group gap="sm" mt="md" align="flex-start">
@@ -693,7 +699,7 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
                 draft[name].length === 0 || view === 'list' ? undefined : view === 'stacks' ? (
                   <DeckStacks section={name} entries={draft[name]} order={order} actions={stackActions(name)} />
                 ) : (
-                  <DeckGallery section={name} entries={draft[name]} actions={stackActions(name)} order={order} size={gallerySize} />
+                  <DeckGallery section={name} format={draft.format} entries={draft[name]} actions={stackActions(name)} order={order} size={gallerySize} />
                 )
               }
               order={order}
@@ -706,6 +712,7 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
 
       {editing && edited && (
         <CardPanel
+          format={draft.format}
           key={`${editing.section}:${editing.key}`}
           initial={{ card: edited.card, copies: edited.quantity, finish: edited.finish, section: editing.section }}
           sections={[editing.section, ...moveTargets(editing.section, edited).map((t) => t.to)].map((s) => ({

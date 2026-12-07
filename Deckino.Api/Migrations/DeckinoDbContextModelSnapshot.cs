@@ -263,6 +263,10 @@ namespace Deckino.Api.Migrations
                         .HasColumnType("boolean")
                         .HasColumnName("full_art");
 
+                    b.Property<bool>("GameChanger")
+                        .HasColumnType("boolean")
+                        .HasColumnName("game_changer");
+
                     b.PrimitiveCollection<Guid[]>("IllustrationIds")
                         .IsRequired()
                         .HasColumnType("uuid[]")

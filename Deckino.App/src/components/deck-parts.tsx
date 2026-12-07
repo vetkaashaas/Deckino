@@ -2,11 +2,13 @@ import { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
 
+import { isBannedIn } from '@/api/binders';
 import {
   countCards,
   deckCover,
   deckValue,
   formatLabel,
+  gameChangerCount,
   groupByType,
   playedCount,
   sectionLabel,
@@ -48,6 +50,7 @@ export function DeckFacts({ deck, warnings }: { deck: DeckDetail; warnings: stri
   const { currency } = usePreferences();
   const cover = deckCover(deck);
   const count = playedCount(deck);
+  const gameChangers = deck.format === 'commander' ? gameChangerCount(deck) : 0;
   const identity = new Set((deck.commander.length > 0 ? deck.commander : deck.mainboard).flatMap((e) => e.card.colorIdentity));
   const pips = ['W', 'U', 'B', 'R', 'G'].filter((c) => identity.has(c));
   const checked = count > 0 && deck.format !== 'casual' && warnings !== undefined;
@@ -57,6 +60,7 @@ export function DeckFacts({ deck, warnings }: { deck: DeckDetail; warnings: stri
       <View style={styles.info}>
         <Text style={[type.label, styles.flex]}>
           {formatLabel(deck.format)} · {count} {count === 1 ? 'card' : 'cards'} · {formatPrice(deckValue(deck, currency), currency)}
+          {gameChangers > 0 ? ` · ${gameChangers} GC` : ''}
         </Text>
         {checked ? <Legality format={formatLabel(deck.format)} warnings={warnings} /> : null}
         <ManaCost cost={pips.map((c) => `{${c}}`).join('')} size={18} />
@@ -110,7 +114,9 @@ export function PartTitle({ title }: { title: string }) {
   );
 }
 
-export function EntryRow({ entry, onPress }: { entry: DeckEntry; onPress: () => void }) {
+export function EntryRow({ entry, format = 'commander', onPress }: { entry: DeckEntry; format?: string; onPress: () => void }) {
+  const banned = isBannedIn(entry.card, format);
+  const gameChanger = Boolean(entry.card.gameChanger) && (format === 'commander' || format === 'casual');
   return (
     <Pressable
       onPress={onPress}
@@ -122,7 +128,7 @@ export function EntryRow({ entry, onPress }: { entry: DeckEntry; onPress: () => 
         <CardImage uri={entry.card.smallImage ?? entry.card.image} name="" />
       </View>
       <View style={styles.flex}>
-        <CardName name={entry.card.name} count={entry.quantity} />
+        <CardName name={entry.card.name} count={entry.quantity} banned={banned} gameChanger={gameChanger} />
       </View>
       <ManaCost cost={entry.card.manaCost} size={14} />
     </Pressable>

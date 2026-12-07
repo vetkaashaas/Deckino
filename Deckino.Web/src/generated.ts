@@ -2970,6 +2970,8 @@ export interface components {
             language: string;
             notes: null | string;
             printingConfirmed: boolean;
+            /** Format: date-time */
+            createdAt: string;
             card: components["schemas"]["DeckCard"];
         };
         BinderCardRequest: {
@@ -3060,6 +3062,8 @@ export interface components {
             /** Format: uuid */
             illustrationId: null | string;
             printings: components["schemas"]["PrintingSummary"][];
+            bannedFormats: string[];
+            gameChanger: boolean;
         };
         CardFaceDetail: {
             name: string;
@@ -3193,6 +3197,9 @@ export interface components {
             /** Format: uuid */
             illustrationId: null | string;
             backImage?: null | string;
+            bannedFormats?: null | string[];
+            /** @default false */
+            gameChanger: boolean;
         };
         DeckCardsRequest: {
             commander: null | components["schemas"]["DeckEntryRequest"][];
@@ -3400,6 +3407,8 @@ export interface components {
             prices: components["schemas"]["CardPrices"];
             illustrationIds: string[];
             smallImage: null | string;
+            bannedFormats: string[];
+            gameChanger: boolean;
         };
         PrintingSummary: {
             /** Format: uuid */

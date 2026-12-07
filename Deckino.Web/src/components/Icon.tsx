@@ -4,6 +4,7 @@ import arrowDownward from '@material-symbols/svg-400/outlined/arrow_downward.svg
 import arrowUpward from '@material-symbols/svg-400/outlined/arrow_upward.svg'
 import add from '@material-symbols/svg-400/outlined/add.svg'
 import backgroundGridSmall from '@material-symbols/svg-400/outlined/background_grid_small.svg'
+import block from '@material-symbols/svg-400/outlined/block.svg'
 import check from '@material-symbols/svg-400/outlined/check.svg'
 import checkCircle from '@material-symbols/svg-400/outlined/check_circle.svg'
 import chevronRight from '@material-symbols/svg-400/outlined/chevron_right.svg'
@@ -14,6 +15,7 @@ import contentCopy from '@material-symbols/svg-400/outlined/content_copy.svg'
 import contentPaste from '@material-symbols/svg-400/outlined/content_paste.svg'
 import crown from '@material-symbols/svg-400/outlined/crown.svg'
 import del from '@material-symbols/svg-400/outlined/delete.svg'
+import diamond from '@material-symbols/svg-400/outlined/diamond.svg'
 import documentScanner from '@material-symbols/svg-400/outlined/document_scanner.svg'
 import download from '@material-symbols/svg-400/outlined/download.svg'
 import driveFileMove from '@material-symbols/svg-400/outlined/drive_file_move.svg'
@@ -83,6 +85,7 @@ const icons = {
   arrow_upward: arrowUpward,
   add,
   background_grid_small: backgroundGridSmall,
+  block,
   check,
   check_circle: checkCircle,
   chevron_right: chevronRight,
@@ -93,6 +96,7 @@ const icons = {
   content_paste: contentPaste,
   crown,
   delete: del,
+  diamond,
   document_scanner: documentScanner,
   download,
   drive_file_move: driveFileMove,

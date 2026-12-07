@@ -16,7 +16,6 @@ public static class BinderEndpoints
     private const int MaxNotesLength = 500;
     private const int MaxCopies = 100; // per "add N copies"
     private const int MaxCardsPerBinder = 10_000;
-    private const int MaxLinesPerAdd = 500; // different cards in one POST /cards/batch (a scan session)
 
     public static void MapBinderEndpoints(this WebApplication app)
     {
@@ -216,7 +215,7 @@ public static class BinderEndpoints
         if (binder is null) return TypedResults.NotFound();
         var lines = request.Cards ?? [];
         if (lines.Count == 0 || lines.Any(c => c?.Card is null)) return CardsError("Choose the cards to add.");
-        if (lines.Count > MaxLinesPerAdd) return CardsError($"Add at most {MaxLinesPerAdd} different cards at a time.");
+        if (lines.Count > MaxCardsPerBinder) return CardsError($"A binder holds at most {MaxCardsPerBinder} cards.");
         if (lines.Any(c => c!.Copies is < 1 or > MaxCopies)) return CardsError($"Add 1 to {MaxCopies} copies of a card at a time.");
         if (await db.BinderCards.CountAsync(c => c.BinderId == id, ct) + lines.Sum(c => c!.Copies) > MaxCardsPerBinder)
         {
@@ -384,6 +383,7 @@ public static class BinderEndpoints
             rows.Select(r => new BinderCardDetail(
                 r.Id, r.ScryfallId, Codes.Parse<Finish>(r.Finish), Codes.Parse<Condition>(r.Condition), r.Language, r.Notes,
                 true, // Kept for Android <= 0.1.3 clients; drop once everyone has updated.
+                r.CreatedAt,
                 DeckCard.From(cards[r.ScryfallId]))).ToList());
     }
 
@@ -416,7 +416,7 @@ public record BinderDetail(
     Guid Id, string Name, bool IsPublic, bool IsSelling, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, List<BinderCardDetail> Cards);
 
 public record BinderCardDetail(
-    Guid Id, Guid ScryfallId, Finish Finish, Condition Condition, string Language, string? Notes, bool PrintingConfirmed, DeckCard Card);
+    Guid Id, Guid ScryfallId, Finish Finish, Condition Condition, string Language, string? Notes, bool PrintingConfirmed, DateTimeOffset CreatedAt, DeckCard Card);
 
 public record PublicBinder(Guid Id, string Name, string Owner, bool IsSelling, List<PublicBinderCard> Cards);
 

@@ -3,6 +3,7 @@ import { Pressable, StyleSheet, Text, View, type StyleProp, type ViewStyle } fro
 import { Image } from 'expo-image';
 
 import { useSetIcon, type CardSummary } from '@/api/cards';
+import { Icon } from '@/components/icon';
 import { usePreferences } from '@/preferences';
 import { colors, fonts, gradients, rarityColors, type } from '@/theme';
 
@@ -90,15 +91,35 @@ export function formatPrice(value: number | null, currency: 'usd' | 'eur'): stri
 }
 
 /**
- * A list row's card name, with ×2 beside it when there are copies. On one line, so the rows keep one height.
+ * A list row's card name, with ×2 beside it when there are copies, plus Banned / Game Changer icons when applicable.
  */
-export function CardName({ name, count = 1 }: { name: string; count?: number }) {
+export function CardName({
+  name,
+  count = 1,
+  banned = false,
+  gameChanger = false,
+}: {
+  name: string;
+  count?: number;
+  banned?: boolean;
+  gameChanger?: boolean;
+}) {
   return (
     <View style={styles.nameLine}>
       <Text style={[type.body, styles.nameText]} numberOfLines={1}>
         {name}
       </Text>
       {count > 1 ? <Text style={styles.count}>×{count}</Text> : null}
+      {banned ? (
+        <View accessible accessibilityLabel="Banned">
+          <Icon name="block" size={15} tintColor={colors.danger} />
+        </View>
+      ) : null}
+      {gameChanger ? (
+        <View accessible accessibilityLabel="Commander Game Changer">
+          <Icon name="diamond" size={15} tintColor={colors.warning} />
+        </View>
+      ) : null}
     </View>
   );
 }

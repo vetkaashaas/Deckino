@@ -2670,6 +2670,7 @@
           "language",
           "notes",
           "printingConfirmed",
+          "createdAt",
           "card"
         ],
         "type": "object",
@@ -2699,6 +2700,10 @@
           },
           "printingConfirmed": {
             "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
           },
           "card": {
             "$ref": "#/components/schemas/DeckCard"
@@ -2922,7 +2927,9 @@
           "singletonCopies",
           "canBeCommander",
           "illustrationId",
-          "printings"
+          "printings",
+          "bannedFormats",
+          "gameChanger"
         ],
         "type": "object",
         "properties": {
@@ -3081,6 +3088,15 @@
             "items": {
               "$ref": "#/components/schemas/PrintingSummary"
             }
+          },
+          "bannedFormats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "gameChanger": {
+            "type": "boolean"
           }
         }
       },
@@ -3641,6 +3657,19 @@
               "null",
               "string"
             ]
+          },
+          "bannedFormats": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "gameChanger": {
+            "type": "boolean",
+            "default": false
           }
         }
       },
@@ -4421,7 +4450,9 @@
           "finishes",
           "prices",
           "illustrationIds",
-          "smallImage"
+          "smallImage",
+          "bannedFormats",
+          "gameChanger"
         ],
         "type": "object",
         "properties": {
@@ -4492,6 +4523,15 @@
               "null",
               "string"
             ]
+          },
+          "bannedFormats": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "gameChanger": {
+            "type": "boolean"
           }
         }
       },

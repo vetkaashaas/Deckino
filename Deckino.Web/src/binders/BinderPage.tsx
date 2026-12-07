@@ -33,9 +33,12 @@ import { formatPrice, useCurrency } from '../components/currency'
 import { showToast } from '../components/toast'
 import { entryPrice, toDeckCard, type Finish } from '../decks/deck'
 import {
+  binderSortings,
   conditions,
   groupCopies,
   languages,
+  sortGroups,
+  useBinderSort,
   useDefaultCondition,
   useDefaultLanguage,
   type BinderDetail,
@@ -86,6 +89,7 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
   const [busy, setBusy] = useState(false)
   const [copied, copiedNote] = useDisclosure()
   const [currency] = useCurrency()
+  const binderSort = useBinderSort()
 
   useEffect(() => {
     getJson('/api/binders')
@@ -93,7 +97,8 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
       .catch(() => setOthers([]))
   }, [initial.id])
 
-  const groups = groupCopies(binder.cards)
+  const groups = sortGroups(groupCopies(binder.cards), binderSort.sort, binderSort.descending, currency)
+  const activeSort = binderSortings.find((s) => s.value === binderSort.sort)!
   const url = `/api/binders/${binder.id}` as const
 
   // Every change saves straight away and returns the binder as it now is. One at a time: each waits for the one
@@ -341,7 +346,7 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
           </Group>
         </div>
 
-        <Group mb="md">
+        <Group mb="md" justify="space-between" wrap="wrap" gap="sm">
           <SegmentedControl
             aria-label="View"
             size="xs"
@@ -355,6 +360,46 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
               { label: 'Text', value: 'text' },
             ]}
           />
+          {view === 'cards' && groups.length > 1 && (
+            <Group gap={4} wrap="nowrap">
+              <Menu position="bottom-end" withinPortal>
+                <Menu.Target>
+                  <Button
+                    variant="subtle"
+                    color="gray"
+                    size="xs"
+                    aria-label={`Sort by ${activeSort.label.toLowerCase()}`}
+                    leftSection={<Icon name="sort" size={16} />}
+                    rightSection={<Icon name="keyboard_arrow_down" size={14} />}
+                  >
+                    {activeSort.label}
+                  </Button>
+                </Menu.Target>
+                <Menu.Dropdown>
+                  <Menu.Label>Sort by</Menu.Label>
+                  {binderSortings.map((s) => (
+                    <Menu.Item
+                      key={s.value}
+                      leftSection={s.value === binderSort.sort ? <Icon name="check" size={14} /> : <span style={{ width: 14, display: 'inline-block' }} />}
+                      onClick={() => binderSort.setSort(s.value)}
+                    >
+                      {s.label}
+                    </Menu.Item>
+                  ))}
+                </Menu.Dropdown>
+              </Menu>
+              <ActionIcon
+                variant="subtle"
+                color="gray"
+                size="sm"
+                aria-label={`Order: ${binderSort.descending ? activeSort.descending : activeSort.ascending}. Reverse`}
+                title={binderSort.descending ? activeSort.descending : activeSort.ascending}
+                onClick={binderSort.reverse}
+              >
+                <Icon name={binderSort.descending ? 'arrow_downward' : 'arrow_upward'} size={16} />
+              </ActionIcon>
+            </Group>
+          )}
         </Group>
 
         {view === 'text' ? (

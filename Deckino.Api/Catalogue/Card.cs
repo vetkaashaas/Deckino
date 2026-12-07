@@ -31,6 +31,7 @@ public class Card
     public string[] LegalFormats { get; set; } = [];
     public string[] BannedFormats { get; set; } = [];
     public string[] RestrictedFormats { get; set; } = [];
+    public bool GameChanger { get; set; }
     public CardImages? Images { get; set; } // single-image layouts; double-faced cards have per-face images
     public List<CardFace> Faces { get; set; } = []; // empty for single-faced cards
     public bool FullArt { get; set; }

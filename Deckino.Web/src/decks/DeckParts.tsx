@@ -16,6 +16,7 @@ import {
   formatLabel,
   groupIcon,
   groupings,
+  isBannedIn,
   jumpId,
   sectionLabel,
   tokensJumpId,
@@ -78,8 +79,56 @@ export function LegalityAlert({
   )
 }
 
-// A card's name, and its finish when it isn't the normal one.
-export function CardName({ entry, link = false }: { entry: DeckEntry; link?: boolean }) {
+// Compact icon badges for Banned (in the deck's format, Commander by default) and Commander Game Changer.
+export function CardFlags({
+  card,
+  format = 'commander',
+  withLabel = false,
+}: {
+  card: { bannedFormats?: string[] | null; gameChanger?: boolean }
+  format?: string
+  withLabel?: boolean
+}) {
+  const banned = isBannedIn(card, format)
+  const gc = Boolean(card.gameChanger) && (format === 'commander' || format === 'casual')
+  if (!banned && !gc) return null
+  const bannedLabel = `Banned in ${formatLabel(format)}`
+  return (
+    <>
+      {banned && (
+        <Tooltip label={bannedLabel} withArrow disabled={withLabel}>
+          <Badge
+            size="xs"
+            color="danger"
+            variant="light"
+            aria-label={bannedLabel}
+            leftSection={<Icon name="block" size={12} />}
+            px={withLabel ? undefined : 5}
+          >
+            {withLabel ? bannedLabel : 'Banned'}
+          </Badge>
+        </Tooltip>
+      )}
+      {gc && (
+        <Tooltip label="Commander Game Changer" withArrow disabled={withLabel}>
+          <Badge
+            size="xs"
+            color="warning"
+            variant="light"
+            aria-label="Commander Game Changer"
+            leftSection={<Icon name="diamond" size={12} />}
+            px={withLabel ? undefined : 5}
+          >
+            {withLabel ? 'Game Changer' : 'GC'}
+          </Badge>
+        </Tooltip>
+      )}
+    </>
+  )
+}
+
+// A card's name, its finish when it isn't the normal one, and any Banned / Game Changer badges.
+export function CardName({ entry, format, link = false }: { entry: DeckEntry; format?: string; link?: boolean }) {
   const { card } = entry
   return (
     <span className={classes.name} data-preview>
@@ -95,13 +144,14 @@ export function CardName({ entry, link = false }: { entry: DeckEntry; link?: boo
           {finishLabels[entry.finish]}
         </Badge>
       )}
+      <CardFlags card={card} format={format} />
     </span>
   )
 }
 
 // A card's row, like a binder's: how many (a crown for the commander), its picture, the name over the printing, cost
 // and price, and on the owner's page a chevron for the card panel. The same on the owner's page and the public one.
-function EntryCells({ section, entry, currency, link }: { section: SectionName; entry: DeckEntry; currency: Currency; link: boolean }) {
+function EntryCells({ section, entry, format, currency, link }: { section: SectionName; entry: DeckEntry; format: string; currency: Currency; link: boolean }) {
   return (
     <>
       <span className={classes.quantityCell}>
@@ -115,7 +165,7 @@ function EntryCells({ section, entry, currency, link }: { section: SectionName; 
       </span>
       <img className={classes.thumb} src={entry.card.smallImage ?? entry.card.image ?? undefined} alt="" loading="lazy" data-preview />
       <CardPreview src={entry.card.image} name={entry.card.name} foil={entry.finish !== 'nonfoil'} />
-      <CardName entry={entry} link={link} />
+      <CardName entry={entry} format={format} link={link} />
       <Text span size="xs" c="dimmed" className={classes.printingText} data-preview>
         <span className={classes.long} data-testid="printing">
           {printingLabel(entry.card)}
@@ -177,10 +227,10 @@ export function DeckSection({
                   <li key={entryKey(entry)} className={onOpen ? undefined : classes.row} aria-label={entry.card.name}>
                     {onOpen ? (
                       <UnstyledButton className={classes.row} aria-label={`Edit ${entry.card.name}`} onClick={() => onOpen(entry)}>
-                        <EntryCells section={name} entry={entry} currency={order.currency} link={false} />
+                        <EntryCells section={name} entry={entry} format={format} currency={order.currency} link={false} />
                       </UnstyledButton>
                     ) : (
-                      <EntryCells section={name} entry={entry} currency={order.currency} link />
+                      <EntryCells section={name} entry={entry} format={format} currency={order.currency} link />
                     )}
                   </li>
                 ))}

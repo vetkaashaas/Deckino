@@ -15,8 +15,12 @@ export type CardPrices = Api.CardPrices;
 /** What a binder row uses of a printing (the API's DeckCard): the scanner makes these from a Printing too. */
 export type BinderPrinting = Pick<
   Api.DeckCard,
-  'id' | 'oracleId' | 'name' | 'setCode' | 'setName' | 'collectorNumber' | 'image' | 'smallImage' | 'finishes' | 'prices' | 'rarity' | 'illustrationId'
+  'id' | 'oracleId' | 'name' | 'setCode' | 'setName' | 'collectorNumber' | 'image' | 'smallImage' | 'finishes' | 'prices' | 'rarity' | 'illustrationId' | 'bannedFormats' | 'gameChanger'
 >;
+
+export function isBannedIn(card: { bannedFormats?: string[] | null }, format = 'commander'): boolean {
+  return format !== 'casual' && (card.bannedFormats?.includes(format) ?? false);
+}
 export type BinderSummary = Api.BinderSummary; // value: in the currency asked for
 export type BinderCard = Api.BinderCardDetail;
 export type BinderDetail = Api.BinderDetail;
@@ -100,6 +104,42 @@ export function groupCopies(cards: BinderCard[]): CardGroup[] {
   return [...groups]
     .map(([key, copies]) => ({ key, copies }))
     .sort((a, b) => a.copies[0].card.name.localeCompare(b.copies[0].card.name) || a.key.localeCompare(b.key));
+}
+
+export const BINDER_SORTS = [
+  { value: 'name', label: 'Name', startDescending: false },
+  { value: 'added', label: 'Date added', startDescending: true },
+  { value: 'price', label: 'Price', startDescending: true },
+  { value: 'manaValue', label: 'Mana value', startDescending: false },
+] as const;
+
+export type BinderSort = (typeof BINDER_SORTS)[number]['value'];
+
+export function sortGroups(groups: CardGroup[], sort: BinderSort, descending: boolean, currency: Currency): CardGroup[] {
+  const dir = descending ? -1 : 1;
+  const keyOf = (g: CardGroup): number | string | null => {
+    const first = g.copies[0];
+    if (sort === 'name') return first.card.name;
+    if (sort === 'added') {
+      let newest = 0;
+      for (const c of g.copies) {
+        const t = Date.parse(c.createdAt);
+        if (t > newest) newest = t;
+      }
+      return newest;
+    }
+    if (sort === 'price') return copyPrice(first.card.prices, first.finish, currency);
+    return first.card.manaValue;
+  };
+  return [...groups].sort((a, b) => {
+    const ka = keyOf(a);
+    const kb = keyOf(b);
+    if (ka === null && kb === null) return a.copies[0].card.name.localeCompare(b.copies[0].card.name);
+    if (ka === null) return 1;
+    if (kb === null) return -1;
+    const cmp = typeof ka === 'string' && typeof kb === 'string' ? ka.localeCompare(kb) : (ka as number) - (kb as number);
+    return cmp * dir || a.copies[0].card.name.localeCompare(b.copies[0].card.name) || a.key.localeCompare(b.key);
+  });
 }
 
 // Every change answers with the whole binder: it replaces the cached one, and the lists and totals refetch.

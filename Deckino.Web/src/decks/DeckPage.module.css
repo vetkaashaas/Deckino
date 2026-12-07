@@ -54,15 +54,33 @@
   }
 }
 
-/* Phones: the title gets the full width; the commander's card is in its section below. */
+/* Phones: keep a compact commander card beside the title so visitors see art immediately above the fold. */
 @media (max-width: 36em) {
+  .hero {
+    gap: var(--mantine-spacing-md);
+  }
+
   .hero[data-with-card] {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: 'text' 'actions';
+    grid-template-columns: 84px minmax(0, 1fr);
+    grid-template-areas: 'card text' 'actions actions';
+    align-items: start;
+    column-gap: var(--mantine-spacing-md);
   }
 
   .heroCard {
-    display: none;
+    margin-top: 2px;
+    margin-bottom: 0;
+    transform: rotate(-2deg);
+    filter: drop-shadow(0 12px 18px rgb(0 0 0 / 0.55));
+  }
+
+  .title {
+    font-size: 1.4rem;
+    line-height: 1.15;
+  }
+
+  .pips {
+    font-size: 1.05rem;
   }
 }
 
@@ -242,7 +260,11 @@
     flex-wrap: nowrap;
     min-width: 0;
     overflow-x: auto;
-    scrollbar-width: thin;
+    scrollbar-width: none;
+  }
+
+  .jumps::-webkit-scrollbar {
+    display: none;
   }
 }
 
@@ -276,9 +298,19 @@
 
 @media (max-width: 36em) {
   .facts {
-    column-gap: var(--mantine-spacing-sm);
+    column-gap: 10px;
+    font-size: var(--mantine-font-size-sm);
   }
 
+  .toolbar {
+    gap: 6px var(--mantine-spacing-sm);
+  }
+
+  .viewGroup {
+    margin-left: 0;
+    width: 100%;
+    justify-content: space-between;
+  }
 
   .addGroup {
     flex-basis: 100%;

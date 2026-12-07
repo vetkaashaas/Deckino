@@ -51,12 +51,18 @@ export function DeckStatsLine({ deck }: { deck: DeckSections & { format: string 
     <section className={classes.line} aria-label="Deck stats">
       <UnstyledButton className={classes.summary} aria-expanded={open} onClick={toggle}>
         <span className={classes.summaryText}>
-          {spells > 0 && <>Mana value {stats.averageManaValue.toFixed(2)} on average · </>}
+          {spells > 0 && (
+            <>
+              <span className={classes.long}>Mana value {stats.averageManaValue.toFixed(2)} on average · </span>
+              <span className={classes.short}>Avg MV {stats.averageManaValue.toFixed(2)} · </span>
+            </>
+          )}
           {stats.lands} {stats.lands === 1 ? 'land' : 'lands'} · {spells} {spells === 1 ? 'spell' : 'spells'}
         </span>
         <span className={classes.toggle}>
-          {open ? 'Hide stats' : 'Show stats'}
-          <Icon name="keyboard_arrow_down" size={20} className={classes.toggleChevron} data-open={open || undefined} />
+          <span className={classes.long}>{open ? 'Hide stats' : 'Show stats'}</span>
+          <span className={classes.short}>{open ? 'Hide' : 'Stats'}</span>
+          <Icon name="keyboard_arrow_down" size={18} className={classes.toggleChevron} data-open={open || undefined} />
         </span>
       </UnstyledButton>
       <Collapse expanded={open}>

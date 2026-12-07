@@ -69,7 +69,7 @@ export function usePlaytest() {
 
 // The Playtest button on a deck page, and the playtest itself. `storageKey` names the game in sessionStorage, so a
 // refresh picks it up again. `href` is the deck's page, which the playtest's title opens in a new tab.
-export function Playtest({ deck, storageKey, href }: { deck: PlayDeck; storageKey: string; href?: string }) {
+export function Playtest({ deck, storageKey, href, size }: { deck: PlayDeck; storageKey: string; href?: string; size?: 'xs' | 'sm' }) {
   const playtest = usePlaytest()
   const ready = canPlaytest(deck)
   return (
@@ -78,7 +78,10 @@ export function Playtest({ deck, storageKey, href }: { deck: PlayDeck; storageKe
         {/* data-disabled, not disabled: a disabled button never fires the events that show and hide its tooltip. */}
         <Button
           variant="default"
-          leftSection={<Icon name="playing_cards" size={18} />}
+          size={size}
+          px={size === 'xs' ? 'sm' : undefined}
+          style={size === 'xs' ? { flexShrink: 0 } : undefined}
+          leftSection={<Icon name="playing_cards" size={size === 'xs' ? 15 : 18} />}
           data-disabled={!ready || undefined}
           aria-disabled={!ready || undefined}
           onClick={() => ready && playtest.open()}

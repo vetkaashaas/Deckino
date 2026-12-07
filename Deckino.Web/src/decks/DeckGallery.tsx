@@ -1,5 +1,5 @@
 import { ActionIcon, Badge, CopyButton, Group, Title, Tooltip, UnstyledButton } from '@mantine/core'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type CSSProperties } from 'react'
 import { Link } from 'react-router'
 import { sendJson } from '../api'
 import { CardImage } from '../components/CardImage'
@@ -23,7 +23,7 @@ export const useGallerySize = () => useRemembered('deckino.gallerySize', sizes, 
 export function GallerySizeControl({ size, onChange }: { size: number; onChange: (size: number) => void }) {
   const at = sizes.indexOf(size)
   return (
-    <Group gap={2} wrap="nowrap" role="group" aria-label="Card size">
+    <Group gap={2} wrap="nowrap" role="group" aria-label="Card size" visibleFrom="xs">
       <Tooltip label="Smaller cards">
         <ActionIcon variant="subtle" color="gray" aria-label="Smaller cards" disabled={at <= 0} onClick={() => onChange(sizes[at - 1])}>
           <Icon name="zoom_out" size={18} />
@@ -131,7 +131,7 @@ export function DeckGallery({
               <TypeLabel label={group.label} size={16} /> <span className={classes.count}>{countCards(group.entries)}</span>
             </h3>
           )}
-          <ul className={classes.grid} style={{ gridTemplateColumns: `repeat(auto-fill, min(${size}px, 46%))` }}>
+          <ul className={classes.grid} style={{ '--card-size': `${size}px` } as CSSProperties}>
             {group.entries.map((entry) => (
               <GalleryCard key={entryKey(entry)} entry={entry} actions={actions} currency={order.currency} />
             ))}
@@ -171,7 +171,7 @@ export function DeckTokens({ tokens, currency, size = 160 }: { tokens: DeckCard[
       <Title order={2} className={pageClasses.sectionTitle}>
         Tokens <span className={pageClasses.count}>{tokens.length}</span>
       </Title>
-      <ul className={classes.grid} style={{ gridTemplateColumns: `repeat(auto-fill, min(${size}px, 46%))` }}>
+      <ul className={classes.grid} style={{ '--card-size': `${size}px` } as CSSProperties}>
         {tokens.map((card) => (
           <GalleryCard key={card.id} entry={{ scryfallId: card.id, quantity: 1, finish: 'nonfoil', card }} currency={currency} />
         ))}

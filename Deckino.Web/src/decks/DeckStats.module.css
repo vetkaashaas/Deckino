@@ -216,6 +216,38 @@
   font-variant-numeric: tabular-nums;
 }
 
+.short {
+  display: none;
+}
+
+@media (max-width: 36em) {
+  .line {
+    margin-bottom: var(--mantine-spacing-xs);
+  }
+
+  .summary {
+    gap: var(--mantine-spacing-xs);
+    padding: 8px 12px;
+  }
+
+  .summaryText {
+    font-size: var(--mantine-font-size-xs);
+  }
+
+  .long {
+    display: none;
+  }
+
+  .short {
+    display: inline;
+  }
+
+  .toggle {
+    padding: 3px 8px 3px 10px;
+    font-size: var(--mantine-font-size-xs);
+  }
+}
+
 /* A pill like a small button, with the arrow, so the line reads as something that opens. */
 .toggle {
   display: inline-flex;

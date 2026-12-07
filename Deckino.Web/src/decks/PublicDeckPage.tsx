@@ -1,4 +1,5 @@
-import { Alert, Badge, Button, Container, Group, SegmentedControl, Skeleton, Stack, Text, Title } from '@mantine/core'
+import { ActionIcon, Alert, Badge, Button, Container, Group, Menu, SegmentedControl, Skeleton, Stack, Text, Title } from '@mantine/core'
+import { useMediaQuery } from '@mantine/hooks'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { ApiError, getJson, sendJson } from '../api'
@@ -18,7 +19,7 @@ import { Icon } from '../components/Icon'
 import { Playtest } from '../goldfish/Playtest'
 
 // "Copy to my decks": the same cards, as a new private deck of the visitor's own.
-function CopyDeck({ deck }: { deck: DeckDetail }) {
+function CopyDeck({ deck, size }: { deck: DeckDetail; size?: 'xs' | 'sm' }) {
   const { account } = useAuth()
   const navigate = useNavigate()
   const [copying, setCopying] = useState(false)
@@ -26,8 +27,17 @@ function CopyDeck({ deck }: { deck: DeckDetail }) {
   if (account === undefined) return null
   if (account === null) {
     return (
-      <Button component={Link} to={`/login?returnTo=${encodeURIComponent(`/deck/${deck.id}`)}`} variant="gradient" leftSection={<Icon name="library_add" size={18} />}>
-        Log in to copy this deck
+      <Button
+        component={Link}
+        to={`/login?returnTo=${encodeURIComponent(`/deck/${deck.id}`)}`}
+        variant="gradient"
+        size={size}
+        px={size === 'xs' ? 'sm' : undefined}
+        aria-label="Log in to copy this deck"
+        leftSection={<Icon name="library_add" size={size === 'xs' ? 15 : 18} />}
+        style={size === 'xs' ? { flex: 1, minWidth: 0 } : undefined}
+      >
+        {size === 'xs' ? 'Log in to copy' : 'Log in to copy this deck'}
       </Button>
     )
   }
@@ -45,7 +55,15 @@ function CopyDeck({ deck }: { deck: DeckDetail }) {
   }
   return (
     <>
-      <Button variant="gradient" leftSection={<Icon name="library_add" size={18} />} loading={copying} onClick={copy}>
+      <Button
+        variant="gradient"
+        size={size}
+        px={size === 'xs' ? 'sm' : undefined}
+        leftSection={<Icon name="library_add" size={size === 'xs' ? 15 : 18} />}
+        style={size === 'xs' ? { flex: 1, minWidth: 0 } : undefined}
+        loading={copying}
+        onClick={copy}
+      >
         Copy to my decks
       </Button>
       {error && (
@@ -58,18 +76,22 @@ function CopyDeck({ deck }: { deck: DeckDetail }) {
 }
 
 // The decklist as text on the clipboard, in the layout Arena, MTGO and the other deck builders read.
+async function copyDecklistToClipboard(deckId: string) {
+  const text = fetch(`/api/public/decks/${deckId}/export`).then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
+  // Safari only allows a clipboard write started by the click itself, so the list goes in as a promise for it
+  // (ClipboardItem); browsers without it copy once the text has loaded.
+  if (typeof ClipboardItem !== 'undefined') {
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((t) => new Blob([t], { type: 'text/plain' })) })])
+  } else {
+    await navigator.clipboard.writeText(await text)
+  }
+}
+
 function CopyDecklist({ deckId }: { deckId: string }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
   async function copy() {
-    const text = fetch(`/api/public/decks/${deckId}/export`).then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
     try {
-      // Safari only allows a clipboard write started by the click itself, so the list goes in as a promise for it
-      // (ClipboardItem); browsers without it copy once the text has loaded.
-      if (typeof ClipboardItem !== 'undefined') {
-        await navigator.clipboard.write([new ClipboardItem({ 'text/plain': text.then((t) => new Blob([t], { type: 'text/plain' })) })])
-      } else {
-        await navigator.clipboard.writeText(await text)
-      }
+      await copyDecklistToClipboard(deckId)
       setState('copied')
       setTimeout(() => setState('idle'), 2000)
     } catch {
@@ -80,6 +102,36 @@ function CopyDecklist({ deckId }: { deckId: string }) {
     <Button variant="default" leftSection={state === 'copied' ? <Icon name="check" size={16} /> : <Icon name="content_paste" size={16} />} onClick={copy}>
       {state === 'copied' ? 'Decklist copied' : state === 'failed' ? "Couldn't copy: try again" : 'Copy decklist'}
     </Button>
+  )
+}
+
+function MoreExportMenu({ deckId }: { deckId: string }) {
+  const [copied, setCopied] = useState(false)
+  async function copy() {
+    try {
+      await copyDecklistToClipboard(deckId)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    } catch {
+      // ignore clipboard errors in menu
+    }
+  }
+  return (
+    <Menu position="bottom-end" withinPortal>
+      <Menu.Target>
+        <ActionIcon variant="default" size="sm" radius="xl" aria-label="More deck actions">
+          <Icon name="more_horiz" size={16} />
+        </ActionIcon>
+      </Menu.Target>
+      <Menu.Dropdown>
+        <Menu.Item leftSection={<Icon name={copied ? 'check' : 'content_paste'} size={16} />} onClick={copy}>
+          {copied ? 'Decklist copied' : 'Copy decklist'}
+        </Menu.Item>
+        <Menu.Item component="a" href={`/api/public/decks/${deckId}/export`} download leftSection={<Icon name="download" size={16} />}>
+          Download
+        </Menu.Item>
+      </Menu.Dropdown>
+    </Menu>
   )
 }
 
@@ -96,6 +148,7 @@ export default function PublicDeckPage() {
   const [view, setView] = useState<'list' | 'gallery' | 'stacks' | 'text'>('gallery')
   const [textStyle, setTextStyle] = useTextStyle()
   const [bar, stuck] = useStuck<HTMLDivElement>()
+  const phone = useMediaQuery('(max-width: 36em)')
   const tokens = useDeckTokens(found && found !== 'failed' ? found.deck : undefined)
 
   useEffect(() => {
@@ -142,14 +195,22 @@ export default function PublicDeckPage() {
         <DeckHero
           card={deck.commander[0]}
           actions={
-            <Group gap="sm">
-              <Playtest deck={deck} storageKey={`deck:${deck.id}`} href={`/deck/${deck.id}`} />
-              <CopyDecklist deckId={deck.id} />
-              <Button component="a" href={`/api/public/decks/${deck.id}/export`} download variant="subtle" color="gray" leftSection={<Icon name="download" size={16} />}>
-                Download
-              </Button>
-              {!isOwner && <CopyDeck deck={deck} />}
-            </Group>
+            phone ? (
+              <Group gap={6} wrap="nowrap" style={{ width: '100%' }}>
+                <Playtest deck={deck} storageKey={`deck:${deck.id}`} href={`/deck/${deck.id}`} size="xs" />
+                {!isOwner && <CopyDeck deck={deck} size="xs" />}
+                <MoreExportMenu deckId={deck.id} />
+              </Group>
+            ) : (
+              <Group gap="sm">
+                <Playtest deck={deck} storageKey={`deck:${deck.id}`} href={`/deck/${deck.id}`} />
+                <CopyDecklist deckId={deck.id} />
+                <Button component="a" href={`/api/public/decks/${deck.id}/export`} download variant="subtle" color="gray" leftSection={<Icon name="download" size={16} />}>
+                  Download
+                </Button>
+                {!isOwner && <CopyDeck deck={deck} />}
+              </Group>
+            )
           }
         >
           <Title order={1} className={classes.title}>
@@ -172,7 +233,7 @@ export default function PublicDeckPage() {
             <span data-testid="deck-value">≈ {formatPrice(value, currency)}</span>
           </Group>
           {deck.format !== 'casual' && (
-            <Group mt="md">
+            <Group mt={phone ? 'xs' : 'md'}>
               <LegalityAlert format={deck.format} warnings={legality} />
             </Group>
           )}

@@ -8,12 +8,22 @@
   padding-block: 56px 40px;
 }
 
+@media (max-width: 36em) {
+  .root {
+    padding-block: var(--mantine-spacing-md) var(--mantine-spacing-sm);
+  }
+
+  .root[data-has-art] {
+    padding-block: 20px 18px;
+  }
+}
+
 .art {
   position: absolute;
   inset: -48px;
   background-size: cover;
   background-position: center 30%;
-  filter: blur(22px) saturate(1.4) brightness(0.75);
+  filter: blur(18px) saturate(1.4) brightness(0.75);
 }
 
 /* Fade the art into the page, and darken behind the text on the left. */

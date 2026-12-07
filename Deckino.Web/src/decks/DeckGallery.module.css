@@ -19,15 +19,16 @@
 
 .grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  grid-template-columns: repeat(auto-fill, min(var(--card-size, 160px), 46%));
   gap: var(--mantine-spacing-lg) var(--mantine-spacing-md);
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-@media (max-width: 30em) {
+@media (max-width: 36em) {
   .grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: var(--mantine-spacing-md) var(--mantine-spacing-sm);
   }
 }

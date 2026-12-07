@@ -2,12 +2,21 @@ import { Alert, Button, Group, Stack, Text, Textarea } from '@mantine/core'
 import { useState } from 'react'
 import { ApiError, sendJson } from '../api'
 import { showToast } from '../components/toast'
+import type { Currency } from '../components/currency'
 import { cardLine, type Finish } from '../decks/deck'
 import type { BinderCard, BinderDetail, Condition } from './binder'
 import classes from '../import/ImportPage.module.css'
 
 type Problem = { line: number; text: string; problem: string }
-type NewCopy = { scryfallId: string; finish: Finish; condition: Condition; language: string; notes: string | null; printingConfirmed: boolean }
+type NewCopy = {
+  scryfallId: string
+  finish: Finish
+  condition: Condition
+  language: string
+  notes: string | null
+  purchasePrice: number | null
+  purchaseCurrency: Currency | null
+}
 
 const keyOf = (scryfallId: string, finish: Finish) => `${scryfallId}|${finish}`
 
@@ -23,13 +32,14 @@ function batch(copies: NewCopy[]) {
   )
 }
 
-const copyOf = ({ scryfallId, finish, condition, language, notes, printingConfirmed }: BinderCard): NewCopy => ({
+const copyOf = ({ scryfallId, finish, condition, language, notes, purchasePrice, purchaseCurrency }: BinderCard): NewCopy => ({
   scryfallId,
   finish,
   condition,
   language,
   notes: notes ?? null,
-  printingConfirmed,
+  purchasePrice: purchasePrice ?? null,
+  purchaseCurrency: purchaseCurrency ?? null,
 })
 
 // The whole binder as a list, one line per printing and finish, as the deck page's Text view: change counts, delete
@@ -84,7 +94,9 @@ export function BinderTextEditor({
       const adding = [...want].flatMap(([key, count]) => {
         const copies = have.get(key) ?? []
         const [scryfallId, finish] = key.split('|') as [string, Finish]
-        const like = copies[0] ? copyOf(copies[0]) : { scryfallId, finish, condition, language, notes: null, printingConfirmed: true }
+        const like = copies[0]
+          ? copyOf(copies[0])
+          : { scryfallId, finish, condition, language, notes: null, purchasePrice: null, purchaseCurrency: null }
         return Array.from({ length: Math.max(0, count - copies.length) }, () => like)
       })
       if (removed.length === 0 && adding.length === 0) return setText(null)

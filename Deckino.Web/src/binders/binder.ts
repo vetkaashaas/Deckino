@@ -1,7 +1,7 @@
 // Shapes returned by Deckino.Api/Binders/BinderEndpoints.cs (generated.ts), and how binder pages show physical cards.
 import { useRemembered } from '../components/useRemembered'
 import type { Currency } from '../components/currency'
-import { entryPrice } from '../decks/deck'
+import { entryPrice, type DeckCard, type Finish } from '../decks/deck'
 import type * as Api from '../generated'
 
 export type Condition = Api.Condition
@@ -47,7 +47,7 @@ export interface CardGroup {
 export function groupCopies(cards: BinderCard[]): CardGroup[] {
   const groups = new Map<string, BinderCard[]>()
   for (const c of cards) {
-    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? ''].join('|')
+    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? '', c.purchasePrice ?? '', c.purchaseCurrency ?? ''].join('|')
     groups.set(key, [...(groups.get(key) ?? []), c])
   }
   return [...groups]
@@ -55,10 +55,34 @@ export function groupCopies(cards: BinderCard[]): CardGroup[] {
     .sort((a, b) => a.copies[0].card.name.localeCompare(b.copies[0].card.name) || a.key.localeCompare(b.key))
 }
 
+export function copyProfit(
+  copy: { finish: Finish; card: DeckCard; purchasePrice?: number | null; purchaseCurrency?: Currency | null },
+  currency: Currency,
+): number | null {
+  if (copy.purchasePrice == null || copy.purchaseCurrency !== currency) return null
+  const market = entryPrice(copy, currency)
+  return market === null ? null : market - copy.purchasePrice
+}
+
+export function binderProfitSummary(cards: BinderCard[], currency: Currency): { tracked: number; costBasis: number; profit: number } {
+  let tracked = 0
+  let costBasis = 0
+  let profit = 0
+  for (const c of cards) {
+    const delta = copyProfit(c, currency)
+    if (delta === null) continue
+    tracked += 1
+    costBasis += c.purchasePrice!
+    profit += delta
+  }
+  return { tracked, costBasis, profit }
+}
+
 export const binderSortings = [
   { value: 'name', label: 'Name', ascending: 'A–Z', descending: 'Z–A', startDescending: false },
   { value: 'added', label: 'Date added', ascending: 'Oldest first', descending: 'Newest first', startDescending: true },
   { value: 'price', label: 'Price', ascending: 'Lowest first', descending: 'Highest first', startDescending: true },
+  { value: 'profit', label: 'Profit / Loss', ascending: 'Lowest first', descending: 'Highest first', startDescending: true },
   { value: 'manaValue', label: 'Mana value', ascending: 'Low to high', descending: 'High to low', startDescending: false },
 ] as const
 
@@ -92,6 +116,10 @@ export function sortGroups(groups: CardGroup[], sort: BinderSorting, descending:
       return newest
     }
     if (sort === 'price') return entryPrice(first, currency)
+    if (sort === 'profit') {
+      const unit = copyProfit(first, currency)
+      return unit === null ? null : unit * g.copies.length
+    }
     return first.card.manaValue
   }
   return [...groups].sort((a, b) => {

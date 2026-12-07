@@ -12,13 +12,13 @@ export default function TrayCardScreen() {
   const card = useTray().find((c) => c.key === key);
   const { scanTo } = usePreferences();
   if (!card) return null; // just removed
-  const { finish, condition, language } = valuesOf(card);
+  const { finish, condition, language, purchasePrice, purchaseCurrency } = valuesOf(card);
   return (
     <CardSheet
       initial={{
         printing: card.printing,
         copies: card.copies,
-        ...(scanTo === null ? { finish, condition, language } : scanTo.kind === 'deck' ? { finish } : {}),
+        ...(scanTo === null ? { finish, condition, language, purchasePrice, purchaseCurrency } : scanTo.kind === 'deck' ? { finish } : {}),
       }}
       removeLabel="Remove from tray"
       onSave={(values) => {

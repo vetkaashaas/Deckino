@@ -29,10 +29,11 @@ import { CardPanel, type PanelValues } from '../components/CardPanel'
 import { EditableTitle } from '../components/EditableTitle'
 import { ArtHeader } from '../components/ArtHeader'
 import { EmptyState } from '../components/EmptyState'
-import { formatPrice, useCurrency } from '../components/currency'
+import { formatPrice, signed, useCurrency } from '../components/currency'
 import { showToast } from '../components/toast'
 import { entryPrice, toDeckCard, type Finish } from '../decks/deck'
 import {
+  binderProfitSummary,
   binderSortings,
   conditions,
   groupCopies,
@@ -59,6 +60,8 @@ const toRequest = (v: PanelValues) => ({
   condition: v.condition!,
   language: v.language!,
   notes: v.notes ?? '',
+  purchasePrice: v.purchasePrice ?? null,
+  purchaseCurrency: v.purchasePrice != null ? (v.purchaseCurrency ?? null) : null,
 })
 
 // What's being changed in the card panel: a row's copies, or a card about to go in.
@@ -148,8 +151,8 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
     const ids = rows.flatMap((g) => g.copies.map((c) => c.id))
     if (!(await run(() => sendJson('POST', `${url}/cards/remove`, { cardIds: ids })))) return false
     const cards = rows.flatMap(({ copies }) => {
-      const { scryfallId, finish, condition, language, notes } = copies[0]
-      const card = { scryfallId, finish, condition, language, notes }
+      const { scryfallId, finish, condition, language, notes, purchasePrice, purchaseCurrency } = copies[0]
+      const card = { scryfallId, finish, condition, language, notes, purchasePrice, purchaseCurrency }
       return Array.from({ length: Math.ceil(copies.length / 100) }, (_, i) => ({ card, copies: Math.min(100, copies.length - i * 100) }))
     })
     showToast({
@@ -169,7 +172,9 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
       card.finish === first.finish &&
       card.condition === first.condition &&
       card.language === first.language &&
-      card.notes === (first.notes ?? '')
+      card.notes === (first.notes ?? '') &&
+      card.purchasePrice === (first.purchasePrice ?? null) &&
+      card.purchaseCurrency === (first.purchaseCurrency ?? null)
     await enqueue(async () => {
       let latest: BinderDetail | undefined
       try {
@@ -204,7 +209,11 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
       : finishes.includes('nonfoil')
         ? 'nonfoil'
         : finishes[0]
-    const values: PanelValues = { card: toDeckCard(card), finish, condition, language, notes: '', copies }
+    const deckCard = toDeckCard(card)
+    const market = entryPrice({ finish, card: deckCard }, currency)
+    const purchasePrice = market !== null ? Number(market.toFixed(2)) : null
+    const purchaseCurrency = purchasePrice !== null ? currency : null
+    const values: PanelValues = { card: deckCard, finish, condition, language, notes: '', purchasePrice, purchaseCurrency, copies }
     if (addAs.detailed) {
       setEditing({ kind: 'add', values })
       return
@@ -221,6 +230,8 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
   const cover = binder.cards[0]?.card
   const count = binder.cards.length
   const value = binder.cards.reduce((sum, c) => sum + (entryPrice(c, currency) ?? 0), 0)
+  const pnl = binderProfitSummary(binder.cards, currency)
+  const pnlPercent = pnl.costBasis > 0 ? (pnl.profit / pnl.costBasis) * 100 : null
   const publicPath = `/binder/${binder.id}`
   // The row being edited as it is now (a save or Undo may have changed the binder); gone once it's removed.
   const editedGroup = editing?.kind === 'edit' ? groups.find((g) => g.key === editing.group.key) : undefined
@@ -255,6 +266,17 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
                 {count} {count === 1 ? 'card' : 'cards'}
               </span>
               <span data-testid="binder-value">≈ {formatPrice(value, currency)}</span>
+              {pnl.tracked > 0 && (
+                <Badge
+                  size="sm"
+                  variant="light"
+                  color={pnl.profit >= 0 ? 'teal' : 'red'}
+                  title={`Paid ${formatPrice(pnl.costBasis, currency)} across ${pnl.tracked} tracked ${pnl.tracked === 1 ? 'card' : 'cards'}`}
+                >
+                  {signed(pnl.profit, currency)}
+                  {pnlPercent !== null ? ` (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(1)}%)` : ''} · {pnl.tracked} tracked
+                </Badge>
+              )}
             </Group>
           </div>
           <div className={classes.heroActions}>
@@ -487,6 +509,8 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
             condition: editedGroup.copies[0].condition,
             language: editedGroup.copies[0].language,
             notes: editedGroup.copies[0].notes ?? '',
+            purchasePrice: editedGroup.copies[0].purchasePrice ?? null,
+            purchaseCurrency: editedGroup.copies[0].purchaseCurrency ?? null,
           }}
           maxCopies={() => editedGroup.copies.length + 100} // never fewer than it has; the API adds 100 at a time
           removeLabel="Remove from binder"

@@ -93,8 +93,8 @@ public static class PriceEndpoints
     private static async Task<CollectionPrices> CollectionAsync(
         ClaimsPrincipal user, DeckinoDbContext db, string? currency, CancellationToken ct)
     {
-        var (money, value, change, movers) = await ValueAsync(user, db, currency, ct);
-        return new CollectionPrices(Codes.Parse<Currency>(money), value, change, movers.Take(MoverCount).ToList());
+        var (money, value, change, costBasis, profit, trackedCount, movers) = await ValueAsync(user, db, currency, ct);
+        return new CollectionPrices(Codes.Parse<Currency>(money), value, change, movers.Take(MoverCount).ToList(), costBasis, profit, trackedCount);
     }
 
     // Every card of the user's that moved this week, biggest change first, a page at a time.
@@ -102,7 +102,7 @@ public static class PriceEndpoints
     private static async Task<MoverPage> CollectionMoversAsync(
         ClaimsPrincipal user, DeckinoDbContext db, string? currency, int page = 1, CancellationToken ct = default)
     {
-        var (money, _, _, movers) = await ValueAsync(user, db, currency, ct);
+        var (money, _, _, _, _, _, movers) = await ValueAsync(user, db, currency, ct);
         return Page(Codes.Parse<Currency>(money), movers, page);
     }
 
@@ -113,7 +113,7 @@ public static class PriceEndpoints
     }
 
     // A card counts in the change only when it has a price on both days.
-    private static async Task<(string Money, decimal Value, decimal Change, List<PriceMover> Movers)> ValueAsync(
+    private static async Task<(string Money, decimal Value, decimal Change, decimal CostBasis, decimal Profit, int TrackedCount, List<PriceMover> Movers)> ValueAsync(
         ClaimsPrincipal user, DeckinoDbContext db, string? currency, CancellationToken ct)
     {
         var ownerId = Guid.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier)!);
@@ -121,7 +121,14 @@ public static class PriceEndpoints
         var owned = await db.BinderCards
             .Where(c => db.Binders.Any(b => b.Id == c.BinderId && b.OwnerId == ownerId))
             .GroupBy(c => new { c.ScryfallId, c.Finish })
-            .Select(g => new { g.Key.ScryfallId, g.Key.Finish, Count = g.Count() })
+            .Select(g => new
+            {
+                g.Key.ScryfallId,
+                g.Key.Finish,
+                Count = g.Count(),
+                TrackedCount = g.Count(c => c.PurchasePrice != null && c.PurchaseCurrency == money),
+                CostBasis = g.Where(c => c.PurchasePrice != null && c.PurchaseCurrency == money).Sum(c => c.PurchasePrice!.Value),
+            })
             .ToListAsync(ct);
         var ids = owned.Select(o => o.ScryfallId).Distinct().ToList();
         var cards = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToDictionaryAsync(c => c.Id, ct);
@@ -139,7 +146,8 @@ public static class PriceEndpoints
             .AsNoTracking()
             .ToDictionaryAsync(s => s.ScryfallId, ct);
 
-        decimal value = 0, change = 0;
+        decimal value = 0, change = 0, costBasis = 0, trackedValue = 0;
+        var trackedCount = 0;
         var movers = new List<PriceMover>();
         foreach (var o in owned)
         {
@@ -147,6 +155,12 @@ public static class PriceEndpoints
             var now = Price(o.Finish, money, c.Price.Usd, c.Price.UsdFoil, c.Price.UsdEtched, c.Price.Eur, c.Price.EurFoil);
             if (now is null) continue;
             value += now.Value * o.Count;
+            if (o.TrackedCount > 0)
+            {
+                trackedCount += o.TrackedCount;
+                costBasis += o.CostBasis;
+                trackedValue += now.Value * o.TrackedCount;
+            }
             if (!then.TryGetValue(o.ScryfallId, out var s)) continue;
             var before = Price(o.Finish, money, s.Usd, s.UsdFoil, s.UsdEtched, s.Eur, s.EurFoil);
             if (before is null or 0 || before == now) continue;
@@ -154,7 +168,7 @@ public static class PriceEndpoints
             movers.Add(new PriceMover(DeckCard.From(c), Codes.Parse<Finish>(o.Finish), o.Count, before.Value, now.Value,
                 (now.Value - before.Value) * o.Count, Math.Round((now.Value - before.Value) / before.Value * 100, 1)));
         }
-        return (money, value, change, movers.OrderByDescending(m => Math.Abs(m.Change))
+        return (money, value, change, costBasis, trackedValue - costBasis, trackedCount, movers.OrderByDescending(m => Math.Abs(m.Change))
             .ThenBy(m => m.Card.Name).ThenBy(m => m.Card.Id).ThenBy(m => m.Finish).ToList()); // the same order for every page
     }
 
@@ -249,7 +263,9 @@ public static class PriceEndpoints
 }
 
 public record PricePoint(DateOnly Date, decimal? Usd, decimal? UsdFoil, decimal? UsdEtched, decimal? Eur, decimal? EurFoil);
-public record CollectionPrices(Currency Currency, decimal Value, decimal WeekChange, List<PriceMover> Movers);
+public record CollectionPrices(
+    Currency Currency, decimal Value, decimal WeekChange, List<PriceMover> Movers,
+    decimal CostBasis = 0, decimal Profit = 0, int TrackedCount = 0);
 public record MarketMovers(Currency Currency, List<PriceMover> Rising, List<PriceMover> Falling);
 public record MoverPage(Currency Currency, List<PriceMover> Movers, bool HasMore);
 public record PriceMover(DeckCard Card, Finish Finish, int Count, decimal Before, decimal Now, decimal Change, decimal Percent);

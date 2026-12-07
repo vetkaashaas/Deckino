@@ -24,6 +24,11 @@ export function CollectionValue({ onPress, line }: { onPress?: () => void; line?
   // Against last week's value; an approximation, as only cards with a price on both days count in the change.
   const before = (prices.data?.value ?? 0) - change;
   const percent = before > 0 ? Math.abs(change / before) * 100 : null;
+  const trackedCount = prices.data?.trackedCount ?? 0;
+  const profit = prices.data?.profit ?? 0;
+  const costBasis = prices.data?.costBasis ?? 0;
+  const profitPercent = costBasis > 0 ? (profit / costBasis) * 100 : null;
+  const profitUp = profit >= 0;
   return (
     <Pressable
       onPress={failed ? () => void prices.refetch() : onPress}
@@ -56,6 +61,17 @@ export function CollectionValue({ onPress, line }: { onPress?: () => void; line?
           ) : (
             <Text style={type.label}>No change this week</Text>
           )}
+          {trackedCount > 0 ? (
+            <View style={styles.changeRow}>
+              <View style={[styles.pill, profitUp ? styles.pillUp : styles.pillDown]}>
+                <Text style={[styles.pillLabel, { color: profitUp ? colors.success : colors.danger }]}>
+                  {signedPrice(profit, currency)}
+                  {profitPercent !== null ? ` · ${profitPercent >= 0 ? '+' : ''}${profitPercent.toFixed(1)}%` : ''}
+                </Text>
+              </View>
+              <Text style={type.label}>since purchase ({trackedCount} tracked)</Text>
+            </View>
+          ) : null}
         </>
       ) : failed ? (
         <Text style={[type.label, { color: colors.danger }]}>{"Couldn't load the value. Tap to try again."}</Text>

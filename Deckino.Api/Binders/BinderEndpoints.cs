@@ -143,6 +143,7 @@ public static class BinderEndpoints
         if (card.Condition is null) return "choose a condition.";
         if (!Languages.Contains(card.Language)) return "choose a language.";
         if (card.Notes?.Trim().Length > MaxNotesLength) return $"notes use at most {MaxNotesLength} characters.";
+        if (card.PurchasePrice is < 0 or > 999_999.99m) return "use a purchase price between 0 and 999,999.99.";
         return null;
     }
 
@@ -353,6 +354,7 @@ public static class BinderEndpoints
         if (request.Condition is null) errors["condition"] = ["Choose a condition."];
         if (!Languages.Contains(request.Language)) errors["language"] = ["Choose a language."];
         if (request.Notes?.Trim().Length > MaxNotesLength) errors["notes"] = [$"Use at most {MaxNotesLength} characters."];
+        if (request.PurchasePrice is < 0 or > 999_999.99m) errors["purchasePrice"] = ["Use a price between 0 and 999,999.99."];
         var finishes = await db.Cards.Where(c => c.Id == request.ScryfallId).Select(c => c.Finishes).FirstOrDefaultAsync(ct);
         if (finishes is null) errors["scryfallId"] = ["That card doesn't exist."];
         else if (request.Finish is not { } finish || !finishes.Contains(finish.Code())) errors["finish"] = ["This printing doesn't come in that finish."];
@@ -366,6 +368,16 @@ public static class BinderEndpoints
         card.Finish = request.Finish!.Value.Code();
         card.Language = request.Language!;
         card.Notes = string.IsNullOrWhiteSpace(request.Notes) ? null : request.Notes.Trim();
+        if (request.PurchasePrice is { } paid)
+        {
+            card.PurchasePrice = Math.Round(paid, 2);
+            card.PurchaseCurrency = (request.PurchaseCurrency ?? Currency.Usd).Code();
+        }
+        else
+        {
+            card.PurchasePrice = null;
+            card.PurchaseCurrency = null;
+        }
     }
 
     private static Task<Binder?> FindAsync(DeckinoDbContext db, Guid id, ClaimsPrincipal user, CancellationToken ct)
@@ -384,6 +396,8 @@ public static class BinderEndpoints
                 r.Id, r.ScryfallId, Codes.Parse<Finish>(r.Finish), Codes.Parse<Condition>(r.Condition), r.Language, r.Notes,
                 true, // Kept for Android <= 0.1.3 clients; drop once everyone has updated.
                 r.CreatedAt,
+                r.PurchasePrice,
+                r.PurchaseCurrency is null ? null : Codes.Parse<Currency>(r.PurchaseCurrency),
                 DeckCard.From(cards[r.ScryfallId]))).ToList());
     }
 
@@ -402,7 +416,9 @@ public static class BinderEndpoints
 
 // Left out (= null): a new binder's defaults, or the value an update keeps.
 public record SaveBinderRequest(string? Name = null, bool? IsPublic = null, bool? IsSelling = null);
-public record BinderCardRequest(Guid ScryfallId, Finish? Finish, Condition? Condition, string? Language, string? Notes = null, bool? PrintingConfirmed = null);
+public record BinderCardRequest(
+    Guid ScryfallId, Finish? Finish, Condition? Condition, string? Language, string? Notes = null,
+    bool? PrintingConfirmed = null, decimal? PurchasePrice = null, Currency? PurchaseCurrency = null);
 public record AddBinderCardsRequest(BinderCardRequest? Card, int Copies = 1);
 public record AddManyBinderCardsRequest(List<AddBinderCardsRequest?>? Cards);
 public record RemoveBinderCardsRequest(List<Guid>? CardIds);
@@ -416,7 +432,8 @@ public record BinderDetail(
     Guid Id, string Name, bool IsPublic, bool IsSelling, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, List<BinderCardDetail> Cards);
 
 public record BinderCardDetail(
-    Guid Id, Guid ScryfallId, Finish Finish, Condition Condition, string Language, string? Notes, bool PrintingConfirmed, DateTimeOffset CreatedAt, DeckCard Card);
+    Guid Id, Guid ScryfallId, Finish Finish, Condition Condition, string Language, string? Notes, bool PrintingConfirmed,
+    DateTimeOffset CreatedAt, decimal? PurchasePrice, Currency? PurchaseCurrency, DeckCard Card);
 
 public record PublicBinder(Guid Id, string Name, string Owner, bool IsSelling, List<PublicBinderCard> Cards);
 

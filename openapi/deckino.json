@@ -2671,6 +2671,8 @@
           "notes",
           "printingConfirmed",
           "createdAt",
+          "purchasePrice",
+          "purchaseCurrency",
           "card"
         ],
         "type": "object",
@@ -2704,6 +2706,23 @@
           "createdAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "purchasePrice": {
+            "type": [
+              "null",
+              "number"
+            ],
+            "format": "double"
+          },
+          "purchaseCurrency": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Currency"
+              }
+            ]
           },
           "card": {
             "$ref": "#/components/schemas/DeckCard"
@@ -2759,6 +2778,23 @@
             "type": [
               "null",
               "boolean"
+            ]
+          },
+          "purchasePrice": {
+            "type": [
+              "null",
+              "number"
+            ],
+            "format": "double"
+          },
+          "purchaseCurrency": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Currency"
+              }
             ]
           }
         }
@@ -3435,6 +3471,21 @@
             "items": {
               "$ref": "#/components/schemas/PriceMover"
             }
+          },
+          "costBasis": {
+            "type": "number",
+            "format": "double",
+            "default": 0
+          },
+          "profit": {
+            "type": "number",
+            "format": "double",
+            "default": 0
+          },
+          "trackedCount": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0
           }
         }
       },

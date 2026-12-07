@@ -9,7 +9,7 @@ import { PrintingPicker } from '../cards/PrintingPicker'
 import { defaultFinish, entryPrice, finishLabels, toDeckCard, type DeckCard, type Finish } from '../decks/deck'
 import { CardFlags } from '../decks/DeckParts'
 import { CardImage } from './CardImage'
-import { formatPrice, useCurrency } from './currency'
+import { formatPrice, useCurrency, type Currency } from './currency'
 import { Icon } from './Icon'
 import classes from './CardPanel.module.css'
 
@@ -25,6 +25,8 @@ export interface PanelValues {
   condition?: Condition
   language?: string
   notes?: string
+  purchasePrice?: number | null
+  purchaseCurrency?: Currency | null
   section?: string
 }
 
@@ -165,6 +167,43 @@ export function CardPanel({
             searchable
             onChange={(language) => language && change({ language })}
           />
+        )}
+        {values.purchasePrice !== undefined && (
+          <div>
+            <Group justify="space-between" mb={4}>
+              <Text component="label" htmlFor="card-paid-input" size="sm" fw={500}>
+                Paid (per copy)
+              </Text>
+              {price !== null && (
+                <Anchor
+                  component="button"
+                  type="button"
+                  size="xs"
+                  onClick={() => change({ purchasePrice: Number(price.toFixed(2)), purchaseCurrency: currency })}
+                >
+                  Use market ({formatPrice(price, currency)})
+                </Anchor>
+              )}
+            </Group>
+            <NumberInput
+              id="card-paid-input"
+              description="Only you see this. Leave blank if unknown · 0 for pulled/gifted."
+              prefix={(values.purchaseCurrency ?? currency) === 'eur' ? '€' : '$'}
+              placeholder="Not tracked"
+              value={values.purchasePrice ?? ''}
+              min={0}
+              max={999999.99}
+              decimalScale={2}
+              allowNegative={false}
+              hideControls
+              onChange={(v) =>
+                change({
+                  purchasePrice: typeof v === 'number' && !Number.isNaN(v) ? v : null,
+                  purchaseCurrency: typeof v === 'number' && !Number.isNaN(v) ? (values.purchaseCurrency ?? currency) : null,
+                })
+              }
+            />
+          </div>
         )}
         {values.notes !== undefined && (
           <Textarea

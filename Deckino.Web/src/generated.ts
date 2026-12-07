@@ -2972,6 +2972,9 @@ export interface components {
             printingConfirmed: boolean;
             /** Format: date-time */
             createdAt: string;
+            /** Format: double */
+            purchasePrice: null | number;
+            purchaseCurrency: null | components["schemas"]["Currency"];
             card: components["schemas"]["DeckCard"];
         };
         BinderCardRequest: {
@@ -2982,6 +2985,9 @@ export interface components {
             language: null | string;
             notes?: null | string;
             printingConfirmed?: null | boolean;
+            /** Format: double */
+            purchasePrice?: null | number;
+            purchaseCurrency?: null | components["schemas"]["Currency"];
         };
         BinderDetail: {
             /** Format: uuid */
@@ -3144,6 +3150,21 @@ export interface components {
             /** Format: double */
             weekChange: number;
             movers: components["schemas"]["PriceMover"][];
+            /**
+             * Format: double
+             * @default 0
+             */
+            costBasis: number;
+            /**
+             * Format: double
+             * @default 0
+             */
+            profit: number;
+            /**
+             * Format: int32
+             * @default 0
+             */
+            trackedCount: number;
         };
         CommanderCard: {
             /** Format: uuid */

@@ -27,12 +27,16 @@ export default function BinderCardScreen() {
       condition: values.condition!,
       language: values.language!,
       notes: first.notes,
+      purchasePrice: values.purchasePrice ?? null,
+      purchaseCurrency: values.purchasePrice != null ? (values.purchaseCurrency ?? null) : null,
     };
     const same =
       card.scryfallId === first.scryfallId &&
       card.finish === first.finish &&
       card.condition === first.condition &&
-      card.language === first.language;
+      card.language === first.language &&
+      card.purchasePrice === (first.purchasePrice ?? null) &&
+      card.purchaseCurrency === (first.purchaseCurrency ?? null);
     const saved = await attempt(async () => {
       const drop = copies.slice(values.copies);
       if (drop.length > 0) await removeCards(id, drop.map((c) => c.id));
@@ -58,6 +62,8 @@ export default function BinderCardScreen() {
         finish: first.finish,
         condition: first.condition,
         language: first.language,
+        purchasePrice: first.purchasePrice ?? null,
+        purchaseCurrency: first.purchaseCurrency ?? null,
         copies: copies.length,
       }}
       removeLabel="Remove from binder"

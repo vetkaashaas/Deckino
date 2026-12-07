@@ -5,6 +5,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import {
   BINDER_SORTS,
+  binderProfitSummary,
   cardCount,
   copyPrice,
   groupCopies,
@@ -19,6 +20,7 @@ import {
 import { formatPrice } from '@/components/card-visuals';
 import { GroupRow } from '@/components/copy-row';
 import { Icon } from '@/components/icon';
+import { signedPrice } from '@/components/price-mover';
 import { attempt, showToast } from '@/components/toast';
 import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
 import { setPreferences, usePreferences } from '@/preferences';
@@ -85,6 +87,8 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
     }
   };
   const value = binder.cards.reduce((sum, c) => sum + (copyPrice(c.card.prices, c.finish, currency) ?? 0), 0);
+  const pnl = binderProfitSummary(binder.cards, currency);
+  const pnlPercent = pnl.costBasis > 0 ? (pnl.profit / pnl.costBasis) * 100 : null;
   const chosen = groups.filter((g) => selected?.has(g.key)).flatMap((g) => g.copies);
   if (selected?.size && chosen.length === 0) setSelected(null); // they were moved away: nothing left to act on
 
@@ -115,9 +119,17 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
         refreshControl={refreshControl}
         ListHeaderComponent={
           <View style={styles.header}>
-            <Text style={type.label}>
-              {cardCount(binder.cards.length)} · {formatPrice(value, currency)}
-            </Text>
+            <View style={styles.summaryRow}>
+              <Text style={type.label}>
+                {cardCount(binder.cards.length)} · {formatPrice(value, currency)}
+              </Text>
+              {pnl.tracked > 0 ? (
+                <Text style={[styles.pnl, { color: pnl.profit >= 0 ? colors.success : colors.danger }]}>
+                  {signedPrice(pnl.profit, currency)}
+                  {pnlPercent !== null ? ` (${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(1)}%)` : ''} · {pnl.tracked} tracked
+                </Text>
+              ) : null}
+            </View>
             {binder.cards.length > 0 ? (
               <View style={styles.tools}>
                 <View style={styles.searchBox}>
@@ -246,6 +258,8 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   list: { padding: 20, gap: 8 },
   header: { gap: 12, marginBottom: 4 },
+  summaryRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+  pnl: { fontFamily: fonts.body, fontSize: 13, fontWeight: '600', fontVariant: ['tabular-nums'] },
   sortRow: { flexDirection: 'row', gap: 8, paddingVertical: 2 },
   sortChip: {
     flexDirection: 'row',

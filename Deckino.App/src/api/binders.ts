@@ -29,7 +29,7 @@ export type CollectionPrices = Api.CollectionPrices;
 
 /** What a copy is: the printing and how the user holds it, as the API's request for one (notes: the website's). */
 export type CopyValues = Pick<BinderCard, 'scryfallId' | 'finish' | 'condition' | 'language'> &
-  Pick<Api.BinderCardRequest, 'notes' | 'printingConfirmed'>;
+  Pick<Api.BinderCardRequest, 'notes' | 'printingConfirmed' | 'purchasePrice' | 'purchaseCurrency'>;
 
 export function useBinders(currency: Currency = 'usd', enabled = true) {
   const signedIn = useSignedIn();
@@ -98,7 +98,7 @@ export interface CardGroup {
 export function groupCopies(cards: BinderCard[]): CardGroup[] {
   const groups = new Map<string, BinderCard[]>();
   for (const c of cards) {
-    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? ''].join('|');
+    const key = [c.scryfallId, c.finish, c.condition, c.language, c.notes ?? '', c.purchasePrice ?? '', c.purchaseCurrency ?? ''].join('|');
     groups.set(key, [...(groups.get(key) ?? []), c]);
   }
   return [...groups]
@@ -106,10 +106,34 @@ export function groupCopies(cards: BinderCard[]): CardGroup[] {
     .sort((a, b) => a.copies[0].card.name.localeCompare(b.copies[0].card.name) || a.key.localeCompare(b.key));
 }
 
+export function copyProfit(
+  copy: { finish: Finish; card: { prices: CardPrices }; purchasePrice?: number | null; purchaseCurrency?: Currency | null },
+  currency: Currency,
+): number | null {
+  if (copy.purchasePrice == null || copy.purchaseCurrency !== currency) return null;
+  const market = copyPrice(copy.card.prices, copy.finish, currency);
+  return market === null ? null : market - copy.purchasePrice;
+}
+
+export function binderProfitSummary(cards: BinderCard[], currency: Currency): { tracked: number; costBasis: number; profit: number } {
+  let tracked = 0;
+  let costBasis = 0;
+  let profit = 0;
+  for (const c of cards) {
+    const delta = copyProfit(c, currency);
+    if (delta === null) continue;
+    tracked += 1;
+    costBasis += c.purchasePrice!;
+    profit += delta;
+  }
+  return { tracked, costBasis, profit };
+}
+
 export const BINDER_SORTS = [
   { value: 'name', label: 'Name', startDescending: false },
   { value: 'added', label: 'Date added', startDescending: true },
   { value: 'price', label: 'Price', startDescending: true },
+  { value: 'profit', label: 'Profit / Loss', startDescending: true },
   { value: 'manaValue', label: 'Mana value', startDescending: false },
 ] as const;
 
@@ -129,6 +153,10 @@ export function sortGroups(groups: CardGroup[], sort: BinderSort, descending: bo
       return newest;
     }
     if (sort === 'price') return copyPrice(first.card.prices, first.finish, currency);
+    if (sort === 'profit') {
+      const unit = copyProfit(first, currency);
+      return unit === null ? null : unit * g.copies.length;
+    }
     return first.card.manaValue;
   };
   return [...groups].sort((a, b) => {
@@ -222,6 +250,8 @@ export function restoreCards(binderId: string, copies: BinderCard[]) {
         language: c.language,
         notes: c.notes,
         printingConfirmed: c.printingConfirmed,
+        purchasePrice: c.purchasePrice,
+        purchaseCurrency: c.purchaseCurrency,
       },
       copies: 1,
     })),

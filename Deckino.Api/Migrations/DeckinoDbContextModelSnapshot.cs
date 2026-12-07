@@ -196,6 +196,16 @@ namespace Deckino.Api.Migrations
                         .HasColumnType("character varying(500)")
                         .HasColumnName("notes");
 
+                    b.Property<string>("PurchaseCurrency")
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)")
+                        .HasColumnName("purchase_currency");
+
+                    b.Property<decimal?>("PurchasePrice")
+                        .HasPrecision(10, 2)
+                        .HasColumnType("numeric(10,2)")
+                        .HasColumnName("purchase_price");
+
                     b.Property<Guid>("ScryfallId")
                         .HasColumnType("uuid")
                         .HasColumnName("scryfall_id");

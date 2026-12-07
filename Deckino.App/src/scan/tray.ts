@@ -27,6 +27,8 @@ export interface TrayCard {
   finish?: Finish;
   condition?: Condition;
   language?: string;
+  purchasePrice?: number | null;
+  purchaseCurrency?: 'usd' | 'eur' | null;
   /** Looked up once the signal came back: it joins quietly, as it was named when it was scanned. */
   late?: boolean;
 }
@@ -120,10 +122,18 @@ export const useWaitingCards = (): WaitingCard[] => useSyncExternalStore(subscri
 
 /** The values a tray card goes in with: its own, else today's defaults. */
 export function valuesOf(card: TrayCard, preferences: Preferences = getPreferences()) {
+  const finish = card.finish ?? finishFor(card.printing.finishes, preferences.finish);
+  const defaultPrice = copyPrice(card.printing.prices, finish, preferences.currency);
+  const purchasePrice =
+    card.purchasePrice !== undefined ? card.purchasePrice : defaultPrice !== null ? Number(defaultPrice.toFixed(2)) : null;
+  const purchaseCurrency =
+    purchasePrice !== null ? (card.purchasePrice !== undefined ? (card.purchaseCurrency ?? preferences.currency) : preferences.currency) : null;
   return {
-    finish: card.finish ?? finishFor(card.printing.finishes, preferences.finish),
+    finish,
     condition: card.condition ?? preferences.condition,
     language: card.language ?? preferences.language,
+    purchasePrice,
+    purchaseCurrency,
   };
 }
 

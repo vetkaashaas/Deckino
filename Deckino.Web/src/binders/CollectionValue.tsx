@@ -54,6 +54,19 @@ export function CollectionValue({
   const percent = before > 0 ? Math.abs(change / before) * 100 : null
   const label = `Collection value${cards ? ` · ${cards} ${cards === 1 ? 'card' : 'cards'}` : ''}`
   const moved = prices.movers.filter((m) => (falling ? m.change < 0 : m.change > 0))
+  const pnlPercent = prices.costBasis > 0 ? (prices.profit / prices.costBasis) * 100 : null
+  const pnl =
+    prices.trackedCount > 0 ? (
+      <Group gap="xs" wrap="nowrap" data-testid="collection-profit">
+        <span className={classes.pill} data-up={prices.profit >= 0 || undefined}>
+          {signed(prices.profit, shown)}
+          {pnlPercent !== null && ` · ${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(1)}%`}
+        </span>
+        <Text size="sm" c="dimmed">
+          since purchase ({prices.trackedCount} tracked)
+        </Text>
+      </Group>
+    ) : null
   const week =
     change !== 0 ? (
       <Group gap="xs" wrap="nowrap" data-testid="collection-change">
@@ -78,11 +91,12 @@ export function CollectionValue({
         <Text size="xs" c="dimmed">
           {label}
         </Text>
-        <Group gap="sm" wrap="nowrap">
+        <Group gap="sm" wrap="wrap">
           <Text className={classes.compactValue} data-testid="collection-value">
             {formatPrice(prices.value, shown)}
           </Text>
           {week}
+          {pnl}
         </Group>
       </section>
     )
@@ -104,6 +118,7 @@ export function CollectionValue({
         {formatPrice(prices.value, shown)}
       </Text>
       {week}
+      {pnl}
       {line && <div className={classes.line} />}
       {movers > 0 && prices.movers.length > 0 && (
         <div className={classes.yours}>

@@ -114,6 +114,8 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
             card.Property(c => c.Finish).HasMaxLength(7);
             card.Property(c => c.Language).HasMaxLength(3);
             card.Property(c => c.Notes).HasMaxLength(500);
+            card.Property(c => c.PurchasePrice).HasPrecision(10, 2);
+            card.Property(c => c.PurchaseCurrency).HasMaxLength(3);
         });
 
         modelBuilder.Entity<WantedCard>(wanted =>

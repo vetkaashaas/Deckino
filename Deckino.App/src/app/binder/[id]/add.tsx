@@ -11,8 +11,13 @@ export default function AddToBinderScreen() {
   return (
     <CardSearch
       onAdd={async (card, finish) => {
-        const { condition, language } = getPreferences();
-        const added = await addCards(id, [{ card: { scryfallId: card.id, condition, language, finish }, copies: 1 }]);
+        const { condition, language, currency } = getPreferences();
+        const market = currency === 'eur' ? card.eur : card.usd;
+        const purchasePrice = market !== null ? Number(market.toFixed(2)) : null;
+        const purchaseCurrency = purchasePrice !== null ? currency : null;
+        const added = await addCards(id, [
+          { card: { scryfallId: card.id, condition, language, finish, purchasePrice, purchaseCurrency }, copies: 1 },
+        ]);
         showToast({ message: `Added ${card.name}`, undo: () => void attempt(() => removeCards(id, added)) });
       }}
     />

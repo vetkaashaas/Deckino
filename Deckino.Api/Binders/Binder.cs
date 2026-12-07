@@ -22,6 +22,8 @@ public class BinderCard
     public required string Finish { get; set; } // nonfoil, foil or etched
     public required string Language { get; set; } // a Scryfall language code
     public string? Notes { get; set; }
+    public decimal? PurchasePrice { get; set; }
+    public string? PurchaseCurrency { get; set; } // "usd" or "eur", null when PurchasePrice is null
     public DateTimeOffset CreatedAt { get; set; }
     public DateTimeOffset UpdatedAt { get; set; }
 }

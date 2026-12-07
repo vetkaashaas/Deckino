@@ -1,9 +1,9 @@
 import { Badge, Group, Text } from '@mantine/core'
 import { CardPreview } from '../components/CardPreview'
-import { formatPrice, useCurrency } from '../components/currency'
+import { formatPrice, signed, useCurrency, type Currency } from '../components/currency'
 import { Icon } from '../components/Icon'
 import { entryPrice, finishLabels, type DeckCard, type Finish } from '../decks/deck'
-import { conditions, languageLabel, printingLabel, type Condition } from './binder'
+import { conditions, copyProfit, languageLabel, printingLabel, type Condition } from './binder'
 import classes from './BinderPage.module.css'
 
 // A binder row's cells, the same on the owner's page and the public one: how many, the card (big while hovered),
@@ -15,6 +15,8 @@ export function CopyCells({
   condition,
   language,
   notes,
+  purchasePrice,
+  purchaseCurrency,
   open = false,
 }: {
   count: number
@@ -23,9 +25,12 @@ export function CopyCells({
   condition: Condition
   language: string
   notes?: string | null
+  purchasePrice?: number | null
+  purchaseCurrency?: Currency | null
   open?: boolean
 }) {
   const [currency] = useCurrency()
+  const unitProfit = copyProfit({ finish, card, purchasePrice, purchaseCurrency }, currency)
   return (
     <>
       <span className={classes.count} aria-label={`${count} copies`}>
@@ -56,6 +61,18 @@ export function CopyCells({
         </Badge>
         <span className={classes.price} data-preview>
           {formatPrice(entryPrice({ finish, card }, currency), currency)}
+          {unitProfit !== null && Math.abs(unitProfit) >= 0.005 && (
+            <Text
+              span
+              size="xs"
+              fw={600}
+              ml={6}
+              c={unitProfit >= 0 ? 'teal.4' : 'red.4'}
+              title={`Paid ${formatPrice(purchasePrice!, purchaseCurrency ?? currency)} each`}
+            >
+              {signed(unitProfit, currency)}
+            </Text>
+          )}
         </span>
       </Group>
       {open && <Icon name="keyboard_arrow_down" size={18} className={classes.chevron} />}

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter } from 'expo-router';
 
@@ -24,6 +24,8 @@ export interface SheetValues {
   finish?: Finish;
   condition?: Condition;
   language?: string;
+  purchasePrice?: number | null;
+  purchaseCurrency?: 'usd' | 'eur' | null;
   section?: string;
 }
 
@@ -54,6 +56,7 @@ export function CardSheet({
   const router = useRouter();
   const { currency } = usePreferences();
   const [values, setValues] = useState(initial);
+  const [paidText, setPaidText] = useState(() => (initial.purchasePrice != null ? String(initial.purchasePrice) : ''));
   const change = (next: Partial<SheetValues>) => setValues((current) => ({ ...current, ...next }));
   const { printing } = values;
   const price = copyPrice(printing.prices, values.finish ?? finishFor(printing.finishes, 'nonfoil'), currency);
@@ -149,6 +152,50 @@ export function CardSheet({
 
           {values.language ? (
             <Choice title="Language" options={LANGUAGES} value={values.language} onChange={(language) => change({ language })} />
+          ) : null}
+
+          {values.purchasePrice !== undefined ? (
+            <View style={styles.row}>
+              <View style={{ gap: 2 }}>
+                <Text style={type.label}>Paid (per copy)</Text>
+                {price !== null ? (
+                  <Pressable
+                    onPress={() => {
+                      const rounded = Number(price.toFixed(2));
+                      setPaidText(String(rounded));
+                      change({ purchasePrice: rounded, purchaseCurrency: currency });
+                    }}
+                    accessibilityRole="button"
+                    hitSlop={6}
+                  >
+                    <Text style={styles.marketLink}>Use market ({formatPrice(price, currency)})</Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              <View style={styles.paidBox}>
+                <Text style={styles.paidSymbol}>{(values.purchaseCurrency ?? currency) === 'eur' ? '€' : '$'}</Text>
+                <TextInput
+                  value={paidText}
+                  onChangeText={(text) => {
+                    const cleaned = text.replace(/[^0-9.]/g, '').replace(/(\..*)\./g, '$1');
+                    setPaidText(cleaned);
+                    const parsed = cleaned === '' ? null : Number(cleaned);
+                    if (parsed === null || (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 999999.99)) {
+                      change({
+                        purchasePrice: parsed,
+                        purchaseCurrency: parsed !== null ? (values.purchaseCurrency ?? currency) : null,
+                      });
+                    }
+                  }}
+                  placeholder="Not tracked"
+                  placeholderTextColor={colors.textDim}
+                  keyboardType="decimal-pad"
+                  selectionColor={colors.lavender}
+                  accessibilityLabel="Paid per copy"
+                  style={styles.paidInput}
+                />
+              </View>
+            </View>
           ) : null}
 
           {/* A row of its own: the label on the left, the count on the right. */}
@@ -304,6 +351,30 @@ const styles = StyleSheet.create({
   },
   rowValue: { flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 1 },
   value: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.text, flexShrink: 1 },
+  marketLink: { fontFamily: fonts.body, fontSize: 12, fontWeight: '600', color: colors.lavender },
+  paidBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: radius.md,
+    backgroundColor: colors.background,
+    borderWidth: 1,
+    borderColor: colors.glassBorder,
+    minWidth: 112,
+  },
+  paidSymbol: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.textMuted },
+  paidInput: {
+    flex: 1,
+    fontFamily: fonts.body,
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.text,
+    textAlign: 'right',
+    paddingVertical: 0,
+    fontVariant: ['tabular-nums'],
+  },
   options: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   copies: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10 },
   stepper: { flexDirection: 'row', alignItems: 'center', gap: 12 },

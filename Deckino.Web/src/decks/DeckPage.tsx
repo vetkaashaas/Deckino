@@ -19,7 +19,7 @@ import {
 } from '@mantine/core'
 import { useDisclosure } from '@mantine/hooks'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { Link, Navigate, useBlocker, useLocation, useNavigate, useParams } from 'react-router'
+import { Link, Navigate, useBlocker, useNavigate, useParams } from 'react-router'
 import { ApiError, getJson, sendJson } from '../api'
 import { useAuth } from '../account/auth'
 import { CardPicker } from '../cards/CardPicker'
@@ -768,7 +768,6 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
 export default function DeckPage() {
   const { id } = useParams()
   const { account } = useAuth()
-  const location = useLocation()
   // undefined while loading; null when there's no such deck (or it isn't this user's); 'signed-out' on a 401;
   // 'failed' when the API didn't answer properly.
   const [deck, setDeck] = useState<DeckDetail | null | 'signed-out' | 'failed'>()
@@ -789,8 +788,8 @@ export default function DeckPage() {
   }, [id, account])
 
   if (account === undefined) return null
-  if (account === null || deck === 'signed-out') {
-    return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname)}`} replace />
+  if (account === null || deck === 'signed-out' || deck === null) {
+    return <Navigate to={`/deck/${id}`} replace />
   }
   if (deck === undefined) {
     return (
@@ -805,15 +804,6 @@ export default function DeckPage() {
       <Container size="lg" py="xl">
         <Alert color="danger" title="Your deck didn't load" role="alert">
           Deckino didn't respond. Reload the page to try again.
-        </Alert>
-      </Container>
-    )
-  }
-  if (deck === null) {
-    return (
-      <Container size="lg" py="xl">
-        <Alert color="danger" title="Deck not found" role="alert">
-          No deck of yours has this address. <Anchor component={Link} to="/decks">See your decks</Anchor>.
         </Alert>
       </Container>
     )

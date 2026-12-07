@@ -61,6 +61,11 @@ test('anyone can find a public deck, open it and share it; private decks stay hi
   await expect(anonymous.getByRole('heading', { name: 'No public decks found' })).toBeVisible()
 
   // The public deck page: cards, owner, value and legality.
+  // An owner's /decks/{id} link copied from the address bar redirects signed-out visitors to /deck/{id}.
+  await anonymous.goto(new URL(`/decks/${bolts}`, baseURL).href)
+  await expect(anonymous).toHaveURL(new RegExp(`/deck/${bolts}$`))
+  await expect(anonymous.getByRole('heading', { level: 1, name: `Mono Red Bolts ${run}` })).toBeVisible()
+
   await anonymous.goto(new URL(`/browse?q=${run}&format=modern`, baseURL).href)
   await results.filter({ hasText: `Mono Red Bolts ${run}` }).click()
   await expect(anonymous).toHaveURL(new RegExp(`/deck/${bolts}$`))
@@ -119,7 +124,9 @@ test('a signed-in visitor copies a public deck into their own decks', async ({ p
   const deck = await createDeck(request, `Atraxa Counters ${run}`, 'commander', true)
 
   await signedIn(page)
-  await page.goto(`/deck/${deck}`)
+  // An owner's /decks/{id} link redirects signed-in non-owners to /deck/{id} too.
+  await page.goto(`/decks/${deck}`)
+  await expect(page).toHaveURL(new RegExp(`/deck/${deck}$`))
   await page.getByRole('button', { name: 'Copy to my decks' }).click()
   await expect(page.getByRole('heading', { level: 1, name: `Atraxa Counters ${run} (copy)` })).toBeVisible()
   await expect(page).toHaveURL(/\/decks\/[0-9a-f-]+$/)

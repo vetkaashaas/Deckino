@@ -28,9 +28,14 @@ public sealed partial class AccountEmailTemplates(SiteLinks links)
         Render("already-registered", "You already have a Deckino account", "Someone tried to sign up with your email address.",
             "Log in to Deckino", loginLink, new() { ["username"] = username, ["resetLink"] = resetLink });
 
-    public RenderedEmail BetaInvite(string name, string email, string link) =>
+    public RenderedEmail BetaInvite(string email, string link, string downloadLink = "https://play.google.com/store/apps/details?id=com.deckino.app") =>
         Render("beta-invite", "Your Deckino Android beta invite", "You're in — here's your Google Play link to install Deckino.",
-            "Join the beta on Google Play", link, new() { ["name"] = name, ["email"] = email });
+            "1. Join the beta", link, new()
+            {
+                ["email"] = email,
+                ["downloadLink"] = downloadLink,
+                ["androidIconUrl"] = $"{links.BaseUrl}/email/android.png",
+            });
 
     // Sample data for the development-only previews.
     public RenderedEmail? Sample(string name) => name switch
@@ -38,7 +43,7 @@ public sealed partial class AccountEmailTemplates(SiteLinks links)
         "verify-email" => Verification("Jace_Beleren", links.VerifyEmail(Guid.Empty, "sample-token")),
         "reset-password" => PasswordReset("Jace_Beleren", links.ResetPassword(Guid.Empty, "sample-token")),
         "already-registered" => AlreadyRegistered("Jace_Beleren", links.Login(), links.ForgotPassword()),
-        "beta-invite" => BetaInvite("Jace", "jace@gmail.com", "https://play.google.com/apps/testing/com.deckino.app"),
+        "beta-invite" => BetaInvite("jace@gmail.com", "https://play.google.com/apps/testing/com.deckino.app"),
         _ => null,
     };
 

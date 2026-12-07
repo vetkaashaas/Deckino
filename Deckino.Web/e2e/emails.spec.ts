@@ -8,7 +8,7 @@ const emails = [
   { name: 'verify-email', heading: 'Welcome to Deckino, Jace_Beleren', button: 'Verify my email', link: /\/verify-email\?userId=.*&token=sample-token$/ },
   { name: 'reset-password', heading: 'Reset your password', button: 'Choose a new password', link: /\/reset-password\?userId=.*&token=sample-token$/ },
   { name: 'already-registered', heading: 'You already have an account', button: 'Log in to Deckino', link: /\/login$/ },
-  { name: 'beta-invite', heading: "You're in, Jace", button: 'Join the beta on Google Play', link: /^https:\/\/play\.google\.com\/apps\/testing\/com\.deckino\.app$/ },
+  { name: 'beta-invite', heading: "You're in!", button: '1. Join the beta', link: /^https:\/\/play\.google\.com\/apps\/testing\/com\.deckino\.app$/ },
 ]
 
 for (const [index, email] of emails.entries()) {

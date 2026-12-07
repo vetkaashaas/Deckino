@@ -5,6 +5,7 @@ import { Tabs, type BottomTabBarProps } from 'expo-router/js-tabs';
 import * as Haptics from 'expo-haptics';
 import Animated, { Easing, interpolate, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 
+import { useAccount } from '@/api/account';
 import { useSignedIn } from '@/api/session';
 import { Icon, type IconName } from '@/components/icon';
 import { usePreferences } from '@/preferences';
@@ -16,6 +17,7 @@ export default function TabsLayout() {
   // tabs: a shared photo or list, or a link (a deck, a password reset) that cold-started the app, comes first, and
   // the welcome follows once that is closed. Also over Profile, where signing out happens.
   const signedIn = useSignedIn();
+  const pickUsername = useAccount().data?.pickUsername === true;
   const { welcomeSeen } = usePreferences();
   const welcome = !signedIn && !welcomeSeen;
   const segment = useSegments()[0];
@@ -28,6 +30,14 @@ export default function TabsLayout() {
       router.push('/welcome');
     }
   }, [welcome, canWelcome, router]);
+  const pickShown = useRef(false);
+  useEffect(() => {
+    if (!signedIn || !pickUsername) pickShown.current = false;
+    else if (segment === '(tabs)' && !pickShown.current) {
+      pickShown.current = true;
+      router.push('/account/username');
+    }
+  }, [signedIn, pickUsername, segment, router]);
 
   return (
     <Tabs

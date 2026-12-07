@@ -1,6 +1,6 @@
 import { Alert, Anchor, Button, PasswordInput, Stack, Text, TextInput } from '@mantine/core'
 import { useForm } from '@mantine/form'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { ApiError, sendJson } from '../api'
 import { AuthPage } from './AuthPage'
@@ -49,9 +49,14 @@ export function ForgotPasswordPage() {
 // Opened from the emailed link (/reset-password?userId=…&token=…).
 export function ResetPasswordPage() {
   const [params] = useSearchParams()
+  const [link] = useState(() => ({ userId: params.get('userId') ?? '', token: params.get('token') }))
   const [state, setState] = useState<'form' | 'done' | 'badLink'>('form')
   const form = useForm({ initialValues: { password: '' }, validate: { password: rules.password } })
   const { submit, error, submitting } = useApiSubmit(form)
+
+  useEffect(() => {
+    if (window.location.search) window.history.replaceState(window.history.state, '', window.location.pathname)
+  }, [])
 
   if (state === 'done') {
     return (
@@ -84,8 +89,8 @@ export function ResetPasswordPage() {
         onSubmit={submit(async (values) => {
           try {
             await sendJson('POST', '/api/account/reset-password', {
-              userId: params.get('userId') ?? '', // no id: the API answers that the link is bad
-              token: params.get('token'),
+              userId: link.userId, // no id: the API answers that the link is bad
+              token: link.token,
               password: values.password,
             })
             setState('done')

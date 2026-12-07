@@ -13,6 +13,8 @@ public sealed record RenderedEmail(string Tag, string Subject, string Html, stri
 public sealed partial class AccountEmailTemplates(SiteLinks links)
 {
     public const string SupportEmail = "support@deckino.com";
+    public const string BetaOptInLink = "https://play.google.com/apps/testing/com.deckino.app";
+    public const string BetaDownloadLink = "https://play.google.com/store/apps/details?id=com.deckino.app";
 
     private static readonly ConcurrentDictionary<string, string> Files = new();
 
@@ -28,7 +30,7 @@ public sealed partial class AccountEmailTemplates(SiteLinks links)
         Render("already-registered", "You already have a Deckino account", "Someone tried to sign up with your email address.",
             "Log in to Deckino", loginLink, new() { ["username"] = username, ["resetLink"] = resetLink });
 
-    public RenderedEmail BetaInvite(string email, string link, string downloadLink = "https://play.google.com/store/apps/details?id=com.deckino.app") =>
+    public RenderedEmail BetaInvite(string email, string link = BetaOptInLink, string downloadLink = BetaDownloadLink) =>
         Render("beta-invite", "Your Deckino Android beta invite", "You're in — here's your Google Play link to install Deckino.",
             "1. Join the beta", link, new()
             {

@@ -5,7 +5,7 @@ import { useBinders, useCollectionPrices } from './binders';
 import { send } from './client';
 import type * as Api from './generated';
 import { queryClient } from './query-client';
-import { setTokens, useSignedIn } from './session';
+import { getTokens, setTokens, useSignedIn } from './session';
 
 // The account endpoints the website uses (Deckino.Api/Accounts), plus the app's token sign-in.
 
@@ -39,14 +39,20 @@ export async function signIn(email: string, password: string): Promise<void> {
  */
 export async function signInWithGoogle(clientId: string): Promise<Account | null> {
   if (!GoogleSignIn) return null;
-  const idToken = await GoogleSignIn.signIn(clientId);
+  const { nonce, nonceToken } = await send('POST', '/api/auth/google/nonce');
+  const idToken = await GoogleSignIn.signIn(clientId, nonce);
   if (!idToken) return null;
-  setTokens(await send('POST', '/api/auth/google', { body: { idToken } }));
+  setTokens(await send('POST', '/api/auth/google', { body: { idToken, nonceToken } }));
   return queryClient.fetchQuery({ queryKey: ['account'], queryFn: () => send('GET', '/api/account/me') });
 }
 
 export function signOut(): void {
-  setTokens(null); // bearer tokens can't be revoked; they're simply forgotten (AppPlan, Authentication)
+  const tokens = getTokens();
+  setTokens(null);
+  if (tokens) {
+    // Best-effort server revocation so both access and refresh tokens stop working immediately.
+    void send('POST', '/api/auth/logout', { body: { refreshToken: tokens.refreshToken } }).catch(() => {});
+  }
 }
 
 export function register(email: string, username: string, password: string): Promise<void> {
@@ -75,6 +81,7 @@ export function resetPassword(userId: string, token: string, password: string): 
 export async function changeUsername(username: string): Promise<void> {
   const answer = await send('PUT', '/api/account/username', { body: { username } });
   if ('accessToken' in answer) setTokens(answer); // the website gets its account back instead
+  queryClient.setQueryData<Account>(['account'], (prev) => (prev ? { ...prev, username, pickUsername: false } : prev));
   await queryClient.invalidateQueries({ queryKey: ['account'] });
 }
 

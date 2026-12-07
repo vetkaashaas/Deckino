@@ -5,6 +5,7 @@ using Deckino.Api.Data;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 
 namespace Deckino.Api.Accounts;
 
@@ -103,7 +104,7 @@ public static class AccountSetup
             // client IP is always the edge's X-Real-IP), so local tools and the E2E run aren't limited by it.
             options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(context =>
                 !context.Request.Path.StartsWithSegments("/api")
-                || context.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip)
+                || environment.IsDevelopment() && context.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip)
                     ? RateLimitPartition.GetNoLimiter("")
                     : PerClient(context, ApiPerMinute, TimeSpan.FromMinutes(1)));
             options.OnRejected = async (context, ct) =>
@@ -149,15 +150,21 @@ public static class AccountSetup
     public static bool IsBearerRequest(HttpRequest request) =>
         request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase);
 
-    // A bearer token isn't checked against the database by its handler, so it would outlive a password change or a
-    // deleted account by up to an hour. One lookup per app request ends it at once, as the cookie's security stamp
-    // check does every 5 minutes.
+    // A bearer token isn't checked against the database by its handler, so it would outlive a password change,
+    // sign-out or deleted account by up to an hour. One lookup per app request ends it at once, as the cookie's
+    // security stamp check does every 5 minutes.
     public static void UseBearerSecurityStamp(this WebApplication app) => app.Use(async (http, next) =>
     {
-        if (IsBearerRequest(http.Request) && http.User.Identity?.IsAuthenticated == true
-            && await http.RequestServices.GetRequiredService<SignInManager<User>>().ValidateSecurityStampAsync(http.User) is null)
+        if (IsBearerRequest(http.Request) && http.User.Identity?.IsAuthenticated == true)
         {
-            http.User = new ClaimsPrincipal(new ClaimsIdentity());
+            var valid = await http.RequestServices.GetRequiredService<SignInManager<User>>().ValidateSecurityStampAsync(http.User) is not null;
+            if (valid && Guid.TryParse(http.User.FindFirstValue(AccountEndpoints.SessionIdClaim), out var sessionId))
+            {
+                var db = http.RequestServices.GetRequiredService<DeckinoDbContext>();
+                valid = await db.AppSessions.AsNoTracking()
+                    .AnyAsync(s => s.Id == sessionId && s.RevokedAt == null && s.ExpiresAt > DateTimeOffset.UtcNow, http.RequestAborted);
+            }
+            if (!valid) http.User = new ClaimsPrincipal(new ClaimsIdentity());
         }
         await next(http);
     });

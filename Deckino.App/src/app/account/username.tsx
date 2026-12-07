@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Text } from 'react-native';
+import { useEffect, useState } from 'react';
+import { BackHandler, Text } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 
 import { changeUsername, useAccount } from '@/api/account';
@@ -15,6 +15,12 @@ export default function UsernameScreen() {
   const form = useSubmit();
   const pick = account?.pickUsername; // just signed up with Google: confirm or change the suggested name
 
+  useEffect(() => {
+    if (!pick) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => true);
+    return () => sub.remove();
+  }, [pick]);
+
   async function submit() {
     if (await form.submit(() => changeUsername(username.trim()))) router.back();
   }
@@ -23,7 +29,7 @@ export default function UsernameScreen() {
     <FormScreen
       actions={<Button label={form.busy ? 'Saving…' : pick ? 'Continue' : 'Save username'} onPress={() => void submit()} />}
     >
-      {pick ? <Stack.Screen options={{ title: 'Pick a username' }} /> : null}
+      {pick ? <Stack.Screen options={{ title: 'Pick a username', headerBackVisible: false, gestureEnabled: false }} /> : null}
       <Text style={[type.body, { color: colors.textMuted }]}>
         {pick
           ? 'Your username shows on your public decks and binders. Keep this one or type your own. You can change it later in your profile.'

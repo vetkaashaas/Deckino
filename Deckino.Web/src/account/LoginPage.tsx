@@ -11,7 +11,7 @@ import { ResendVerification } from './ResendVerification'
 
 // Only same-site paths, so a crafted ?returnTo= can't send someone to another site after logging in.
 function safeReturnTo(value: string | null) {
-  return value?.startsWith('/') && !value.startsWith('//') ? value : '/' // the dashboard
+  return value?.startsWith('/') && !value.startsWith('//') && !value.startsWith('/\\') ? value : '/' // the dashboard
 }
 
 // What ?error= on the login page means (set by the API's callback).

@@ -34,6 +34,7 @@ export function setTokens(next: Tokens | null): void {
     SecureStore.setItem(KEY, tokens ? JSON.stringify(tokens) : '');
   } catch (error) {
     console.warn('session: could not store the tokens', error); // signed in until the app closes
+    if (!tokens) void SecureStore.deleteItemAsync(KEY).catch(() => {});
   }
   listeners.forEach((listener) => listener());
 }

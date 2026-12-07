@@ -8,14 +8,16 @@ import { ResendVerification } from './ResendVerification'
 // Opened from the emailed link (/verify-email?userId=…&token=…). Verifying twice is harmless.
 export default function VerifyEmailPage() {
   const [params] = useSearchParams()
+  const [link] = useState(() => ({ userId: params.get('userId') ?? '', token: params.get('token') }))
   const [state, setState] = useState<'verifying' | 'verified' | 'failed'>('verifying')
   const [email, setEmail] = useState('')
 
   useEffect(() => {
-    sendJson('POST', '/api/account/verify-email', { userId: params.get('userId') ?? '', token: params.get('token') })
+    if (window.location.search) window.history.replaceState(window.history.state, '', window.location.pathname)
+    sendJson('POST', '/api/account/verify-email', link)
       .then(() => setState('verified'))
       .catch(() => setState('failed'))
-  }, [params])
+  }, [link])
 
   if (state === 'verifying') {
     return (

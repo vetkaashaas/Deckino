@@ -1,6 +1,10 @@
+using System.Collections.Concurrent;
 using System.Security.Claims;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
+using Deckino.Api.Data;
 using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.IdentityModel.JsonWebTokens;
@@ -98,22 +102,51 @@ public static partial class ExternalLogins
         return Results.LocalRedirect(SafeReturnTo(returnTo));
     }
 
+    private static readonly TimeSpan NonceLifetime = TimeSpan.FromMinutes(5);
+    private static readonly ConcurrentDictionary<string, DateTimeOffset> UsedNonces = new();
+
+    // Issues a single-use, 5-minute nonce for the app's Google sign-in sheet so a leaked ID token can't be replayed.
+    internal static Results<Ok<GoogleNonceResponse>, NotFound> GoogleNonceAsync(
+        IConfiguration configuration, IDataProtectionProvider dataProtection)
+    {
+        if (configuration["Authentication:Google:ClientId"] is not { Length: > 0 }) return TypedResults.NotFound();
+        var nonce = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        var protector = dataProtection.CreateProtector("Deckino.GoogleNonce").ToTimeLimitedDataProtector();
+        return TypedResults.Ok(new GoogleNonceResponse(nonce, protector.Protect(nonce, NonceLifetime)));
+    }
+
     // The app's Google sign-in: the ID token from Android's Credential Manager for a token pair.
     internal static async Task<Results<SignInHttpResult, ProblemHttpResult, NotFound>> GoogleTokenAsync(
-        GoogleTokenRequest request, IConfiguration configuration, UserManager<User> users, SignInManager<User> signIn,
-        ILogger<User> log)
+        GoogleTokenRequest request, IConfiguration configuration, IDataProtectionProvider dataProtection,
+        UserManager<User> users, SignInManager<User> signIn, DeckinoDbContext db, ILogger<User> log)
     {
         if (configuration["Authentication:Google:ClientId"] is not { Length: > 0 } clientId) return TypedResults.NotFound();
 
-        // Signed by Google, for Deckino's client ID, not expired. ponytail: no nonce, so a token Google issued to
-        // Deckino could be replayed within its hour; add one (from the API, checked here) if tokens ever leak.
+        string expectedNonce;
+        try
+        {
+            if (string.IsNullOrEmpty(request.NonceToken)) return Problem(ExternalProblem);
+            var protector = dataProtection.CreateProtector("Deckino.GoogleNonce").ToTimeLimitedDataProtector();
+            expectedNonce = protector.Unprotect(request.NonceToken);
+        }
+        catch (CryptographicException)
+        {
+            log.LogWarning("A Google sign-in nonce from the app was invalid or expired");
+            return Problem(ExternalProblem);
+        }
+
+        // Signed by Google, for Deckino's client ID, not expired, and carrying our single-use nonce.
         var check = await new JsonWebTokenHandler().ValidateTokenAsync(request.IdToken ?? "", new TokenValidationParameters
         {
             ConfigurationManager = GoogleKeys,
             ValidIssuers = ["https://accounts.google.com", "accounts.google.com"],
             ValidAudience = clientId,
         });
-        if (!check.IsValid || check.ClaimsIdentity.FindFirst("sub")?.Value is not { Length: > 0 } subject)
+        var tokenNonce = check.ClaimsIdentity?.FindFirst("nonce")?.Value;
+        if (!check.IsValid || check.ClaimsIdentity?.FindFirst("sub")?.Value is not { Length: > 0 } subject
+            || tokenNonce is null
+            || !CryptographicOperations.FixedTimeEquals(System.Text.Encoding.UTF8.GetBytes(tokenNonce), System.Text.Encoding.UTF8.GetBytes(expectedNonce))
+            || !TryConsumeNonce(expectedNonce))
         {
             log.LogWarning(check.Exception, "A Google ID token from the app was refused");
             return Problem(ExternalProblem);
@@ -124,10 +157,23 @@ public static partial class ExternalLogins
         var (user, error) = await FindOrCreateAsync(new UserLoginInfo(GoogleProvider, subject, GoogleProvider),
             claims.FindFirst("email")?.Value, verified, claims.FindFirst("name")?.Value, users, signIn, log);
         if (user is null) return Problem(error == "external-email" ? EmailProblem : ExternalProblem);
-        return await AccountEndpoints.BearerSignInAsync(signIn, user);
+        return await AccountEndpoints.BearerSignInAsync(signIn, db, user);
 
         static ProblemHttpResult Problem((string Message, int Status) problem) =>
             TypedResults.Problem(problem.Message, statusCode: problem.Status);
+    }
+
+    private static bool TryConsumeNonce(string nonce)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (UsedNonces.Count > 1000)
+        {
+            foreach (var entry in UsedNonces)
+            {
+                if (entry.Value <= now) UsedNonces.TryRemove(entry.Key, out _);
+            }
+        }
+        return UsedNonces.TryAdd(nonce, now + NonceLifetime);
     }
 
     // The website's wording for the same failures (Deckino.Web LoginPage).
@@ -170,6 +216,10 @@ public static partial class ExternalLogins
             user.EmailConfirmed = true;
             await users.UpdateAsync(user);
             if (await users.HasPasswordAsync(user)) await users.RemovePasswordAsync(user);
+        }
+        else if (await users.IsLockedOutAsync(user) || !await signIn.CanSignInAsync(user))
+        {
+            return (null, "external");
         }
 
         var added = await users.AddLoginAsync(user, login);
@@ -221,4 +271,5 @@ public static partial class ExternalLogins
     private static IResult Failed(string error) => Results.LocalRedirect($"/login?error={error}");
 }
 
-public record GoogleTokenRequest(string? IdToken);
+public record GoogleNonceResponse(string Nonce, string NonceToken);
+public record GoogleTokenRequest(string? IdToken, string? NonceToken);

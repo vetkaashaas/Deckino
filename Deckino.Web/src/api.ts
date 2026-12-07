@@ -61,9 +61,27 @@ type Answer<P extends string, M extends Method> = [Responses<P, M>] extends [nev
 type Body<P extends string, M extends Method> = Operation<P, M> extends { requestBody?: infer R } ? Json<R> : never
 type BodyArg<P extends string, M extends Method> = [Body<P, M>] extends [never] ? [] : [body: Body<P, M>]
 
+const unauthorizedListeners = new Set<() => void>()
+
+export function onUnauthorized(listener: () => void) {
+  unauthorizedListeners.add(listener)
+  return () => {
+    unauthorizedListeners.delete(listener)
+  }
+}
+
+function notifyUnauthorized(url: string, status: number) {
+  if (status === 401 && !url.startsWith('/api/account/login')) {
+    unauthorizedListeners.forEach((listener) => listener())
+  }
+}
+
 export async function getJson<P extends ApiPath<'GET'>>(url: P): Promise<Answer<P, 'GET'>> {
   const response = await fetch(url)
-  if (!response.ok) throw await toError(response)
+  if (!response.ok) {
+    notifyUnauthorized(url, response.status)
+    throw await toError(response)
+  }
   return await response.json()
 }
 
@@ -78,6 +96,9 @@ export async function sendJson<M extends Method, P extends ApiPath<M>>(
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   })
-  if (!response.ok) throw await toError(response)
+  if (!response.ok) {
+    notifyUnauthorized(url, response.status)
+    throw await toError(response)
+  }
   return response.status === 204 ? undefined : await response.json()
 }

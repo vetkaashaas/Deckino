@@ -1,6 +1,6 @@
 # Nathan's feedback: todo
 
-Suggestions from Nathan's beta feedback (25–28 Nov 2026) that aren't built yet.
+Suggestions from Nathan's beta feedback (25 Nov – 6 Dec 2026) that aren't built yet.
 
 ## App and website
 
@@ -24,12 +24,17 @@ Suggestions from Nathan's beta feedback (25–28 Nov 2026) that aren't built yet
 5. **Translations.** There's no i18n setup in the app or on the website.
 6. **iOS build.** Nathan can test on an iPhone SE 3. The plan says Android first; a TestFlight build sooner would use
    that tester.
+7. **Remove the 500-card scan/batch limit.** Hit while scanning bulk cards (`MaxLinesPerAdd = 500` in
+   `Deckino.Api/Binders/BinderEndpoints.cs` on `POST /api/binders/{id}/cards/batch`). Early-days cap that can be
+   removed now that the app is optimised.
+8. **Sort collections / binders.** Add sorting options for collections (specifically sort by date added, plus other
+   standard sort orders) on web and app.
 
 ## Store and launch setup
 
-7. **Demo account for store reviewers.** A fixed demo user for Google (and Apple later), with its details in the
+9. **Demo account for store reviewers.** A fixed demo user for Google (and Apple later), with its details in the
    review notes. Don't reset its password.
-8. **Trader status** in the Play Console, so the app can be listed in the EU and UK.
-9. **Leave out mainland China** when choosing countries in the store listings.
-10. **Ship an update at least once every 2 years**, or Google may remove the app.
-11. **Beta invites** on the Play testing track for Nathan, Brandon and Gavin.
+10. **Trader status** in the Play Console, so the app can be listed in the EU and UK.
+11. **Leave out mainland China** when choosing countries in the store listings.
+12. **Ship an update at least once every 2 years**, or Google may remove the app.
+13. **Beta invites** on the Play testing track for Nathan, Brandon and Gavin.

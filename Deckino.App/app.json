@@ -2,7 +2,7 @@
   "expo": {
     "name": "Deckino",
     "slug": "deckino",
-    "version": "0.1.3",
+    "version": "0.1.4",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "deckino",
@@ -15,7 +15,7 @@
     },
     "android": {
       "package": "com.deckino.app",
-      "versionCode": 4,
+      "versionCode": 5,
       "adaptiveIcon": {
         "backgroundColor": "#7911CB",
         "foregroundImage": "./assets/images/android-icon-foreground.png",

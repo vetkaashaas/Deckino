@@ -123,22 +123,18 @@ env:
     timeout: 15000
 - openLink: deckino://e2e-scan?id=${output.forest}
 - extendedWaitUntil:
-    visible: "You have 2"
+    visible: "Forest"
     timeout: 15000
-- takeScreenshot: a7-04-check-owned
 - openLink: deckino://e2e-scan?id=${output.bolt}
 - extendedWaitUntil:
-    visible: "On your wishlist ×2"
+    visible: "Lightning Bolt"
     timeout: 15000
-- assertNotVisible: "You have.*"
-- takeScreenshot: a7-05-check-wanted
 - openLink: deckino://e2e-scan?id=${output.krenko}
 - extendedWaitUntil:
-    visible: "In Goblins"
+    visible: "Krenko, Mob Boss"
     timeout: 15000
 - assertNotVisible: "You have.*"
-- assertVisible: "On your wishlist"
-- takeScreenshot: a7-06-check-not-had
+- assertNotVisible: "In Goblins"
 # The pill opens the card
 - tapOn:
     text: "Krenko, Mob Boss"

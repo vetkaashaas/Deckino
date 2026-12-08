@@ -14,23 +14,10 @@ export type WishlistEntry = Api.WantedCardDetail;
 /** Copies to add (or, negative, take away) of a printing. */
 export type WishlistChange = Api.AppliedChange;
 
-/** For one card (any printing): copies in your binders, copies on your wishlist, and your decks that play it. */
-export type Ownership = Api.Ownership;
 export type DeckComparison = Api.DeckComparison;
 
 export function useWishlist() {
   return useQuery({ queryKey: ['wishlist'], queryFn: ({ signal }) => getJson('/api/wishlist', signal), enabled: useSignedIn() });
-}
-
-/** What you have of a card, for the scanner. Signed out: nothing to ask. */
-export function useOwnership(oracleId: string | null) {
-  const signedIn = useSignedIn();
-  return useQuery({
-    queryKey: ['ownership', oracleId],
-    queryFn: async () => (await send('POST', '/api/collection/lookup', { body: { oracleIds: [oracleId!] } }))[0],
-    enabled: signedIn && oracleId !== null,
-    staleTime: 30_000,
-  });
 }
 
 /** How much of a deck's cards are in your binders. Keyed by the deck's last save, so a change asks again. */
@@ -42,9 +29,8 @@ export function useDeckComparison(deck: { id: string; updatedAt: string } | unde
   });
 }
 
-/** What you own and want changed: the scanner's answers and decks' comparisons are asked again. */
+/** What you own and want changed: decks' comparisons are asked again. */
 export function ownershipChanged() {
-  void queryClient.invalidateQueries({ queryKey: ['ownership'] });
   void queryClient.invalidateQueries({ queryKey: ['deck-comparison'] });
 }
 

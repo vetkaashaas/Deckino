@@ -128,16 +128,7 @@ export default function StyleGuideScreen() {
       </Section>
 
       <Section title="Scan results">
-        <ScanToast name="Lightning Bolt" detail="$1.20" badges={[{ label: 'You have 2', tone: 'have' }]} onPress={noop} />
-        <ScanToast
-          name="Krenko, Mob Boss"
-          detail="$2.76"
-          badges={[
-            { label: 'On your wishlist', tone: 'want' },
-            { label: 'In Goblins +1', tone: 'deck' },
-          ]}
-          onPress={noop}
-        />
+        <ScanToast name="Lightning Bolt" detail="$1.20" onPress={noop} />
         <ScanToast name="Ragavan, Nimble Pilferer" detail="$48.90" valuable onPress={noop} />
         <ScanHint text="Fit the whole card in the frame" />
         <ScanResultCard

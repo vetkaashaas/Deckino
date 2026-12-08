@@ -37,11 +37,10 @@ import {
   type OverlayPoint,
 } from '@/components/extraction-overlay';
 import { Icon } from '@/components/icon';
-import { badgesFor, FlyingCard, ScanHint, ScanToast, ValuableFlash } from '@/components/scan-feedback';
+import { FlyingCard, ScanHint, ScanToast, ValuableFlash } from '@/components/scan-feedback';
 import { guideWidth, type GuideArea, type ScanTone } from '@/components/scan-frame';
 import { ScannerSettingsSheet } from '@/components/scanner-settings-sheet';
 import { TrayBar } from '@/components/tray-bar';
-import { useOwnership } from '@/api/wishlist';
 import { setE2ELock, useE2ELock } from '@/scan/e2e-lock';
 import { formatPrice } from '@/components/card-visuals';
 import { Avatar } from '@/components/ui';
@@ -431,7 +430,6 @@ export default function ScanScreen() {
     }, ADDED_PILL_MS);
     return () => clearTimeout(timer);
   }, [pillShown, pillInView]);
-  const ownership = useOwnership(pill?.oracleId ?? null).data;
   // A card in view that the scanner can't name for a while may be out of focus: focus on it (back to continuous
   // autofocus by itself a few seconds later). Tap to focus still works too.
   const refocus = useRef({ since: 0, seen: 0, last: 0 });
@@ -1307,7 +1305,6 @@ export default function ScanScreen() {
             <ScanToast
               name={pill.name}
               detail={pillCard && formatPrice(trayPrice(pillCard, preferences), currency)}
-              badges={ownership && badgesFor(ownership)}
               valuable={pillCard !== null && pillCard.key === valuableKey}
               onPress={pillCard ? () => router.push(`/card/${pillCard.printing.id}`) : undefined}
             />

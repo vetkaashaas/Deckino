@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Pressable, StyleSheet, Text } from 'react-native';
 import Animated, {
   Easing,
   FadeIn,
@@ -13,7 +13,6 @@ import Animated, {
 } from 'react-native-reanimated';
 import { runOnJS } from 'react-native-worklets';
 
-import type { Ownership } from '@/api/wishlist';
 import { CardImage } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
 import { CARD_ASPECT_RATIO } from '@/components/scan-frame';
@@ -22,41 +21,16 @@ import { colors, fonts, radius } from '@/theme';
 // The scanner's light feedback (AppPlan, Phase A5): a small pill naming the card, a hint only when something is
 // wrong, and the card flying into the tray. The camera keeps the screen.
 
-export interface ResultBadge {
-  label: string;
-  tone: 'have' | 'want' | 'deck';
-}
-
-const BADGE_COLORS: Record<ResultBadge['tone'], string> = {
-  have: colors.success,
-  want: colors.violet,
-  deck: colors.lavender,
-};
-
-/** "You have 2 · On your wishlist · In Goblins": what you have of a scanned card, in plain words (A7). Nothing for a
- * card you have nowhere, so a new card's pill stays one line. */
-export function badgesFor({ owned, wanted, decks }: Ownership): ResultBadge[] {
-  return [
-    ...(owned > 0 ? [{ label: `You have ${owned}`, tone: 'have' as const }] : []),
-    ...(wanted > 0 ? [{ label: wanted > 1 ? `On your wishlist ×${wanted}` : 'On your wishlist', tone: 'want' as const }] : []),
-    ...(decks.length > 0
-      ? [{ label: decks.length > 1 ? `In ${decks[0].name} +${decks.length - 1}` : `In ${decks[0].name}`, tone: 'deck' as const }]
-      : []),
-  ];
-}
-
-/** The card just recognized: "Lightning Bolt · $1.20", then what you have of it. The price and the tap to open the
- * card come a moment after the name, once the API has answered. */
+/** The card just recognized: "Lightning Bolt · $1.20". The price and the tap to open the card come a moment after the
+ * name, once the API has answered. */
 export function ScanToast({
   name,
   detail,
-  badges,
   valuable = false,
   onPress,
 }: {
   name: string;
   detail: string | null;
-  badges?: ResultBadge[];
   /** Worth the valuable-card alert (Profile): gold, with a pulse. */
   valuable?: boolean;
   /** Opens the card. */
@@ -95,15 +69,6 @@ export function ScanToast({
           <Icon name="chevron_right" size={16} tintColor={colors.textMuted} />
         ) : null}
       </Pressable>
-      {badges && badges.length > 0 ? (
-        <View style={styles.badges}>
-          {badges.map((badge) => (
-            <Text key={badge.label} style={[styles.badge, { color: BADGE_COLORS[badge.tone], borderColor: BADGE_COLORS[badge.tone] }]}>
-              {badge.label}
-            </Text>
-          ))}
-        </View>
-      ) : null}
     </Animated.View>
   );
 }
@@ -206,17 +171,6 @@ const styles = StyleSheet.create({
   pressed: { opacity: 0.7 },
   name: { flexShrink: 1, fontFamily: fonts.heading, fontSize: 16, fontWeight: '600', color: colors.text },
   detail: { fontFamily: fonts.body, fontSize: 15, color: colors.textMuted },
-  badges: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
-  badge: {
-    fontFamily: fonts.body,
-    fontSize: 12,
-    fontWeight: '600',
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    overflow: 'hidden',
-  },
   hint: { flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44 },
   hintText: { flexShrink: 1, fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.text },
   flying: { position: 'absolute', zIndex: 50, boxShadow: '0 8px 24px rgba(0, 0, 0, 0.5)' },

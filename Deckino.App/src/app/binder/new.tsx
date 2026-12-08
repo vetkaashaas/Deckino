@@ -6,20 +6,22 @@ import { createBinder } from '@/api/binders';
 import { Field, FormMessage, FormScreen, useSubmit } from '@/components/form';
 import { Button } from '@/components/ui';
 import { setPreferences } from '@/preferences';
+import { saveTray } from '@/scan/tray';
 import { colors, type } from '@/theme';
 
 // A new binder needs only a name. `then`: open it (from Collection), go back (from Move), or make it where the
-// scanner saves (from the scan tray).
+// scanner saves (from the scan tray; `save`: add the tray right away).
 export default function NewBinderScreen() {
-  const { then = 'open' } = useLocalSearchParams<{ then?: 'open' | 'back' | 'scan' }>();
+  const { then = 'open', save } = useLocalSearchParams<{ then?: 'open' | 'back' | 'scan'; save?: string }>();
   const router = useRouter();
   const [name, setName] = useState('');
   const form = useSubmit();
 
   async function submit() {
+    const trimmed = name.trim();
     let id = '';
     const created = await form.submit(async () => {
-      id = (await createBinder(name.trim())).id;
+      id = (await createBinder(trimmed)).id;
     });
     if (!created) return;
     if (then === 'open') {
@@ -28,7 +30,8 @@ export default function NewBinderScreen() {
     }
     if (then === 'scan') {
       setPreferences({ defaultBinderId: id, scanTo: null });
-      router.dismiss(2); // and the binder list it came from: back to the scanned cards
+      router.dismiss(2); // and the destination picker it came from: back to the scanned cards
+      if (save) void saveTray({ kind: 'binder', id, name: trimmed });
       return;
     }
     router.back();

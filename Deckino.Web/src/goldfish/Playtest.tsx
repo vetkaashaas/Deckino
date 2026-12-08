@@ -1,7 +1,7 @@
 import { ActionIcon, Anchor, Button, Checkbox, Group, Kbd, Menu, Modal, Text, TextInput, Tooltip } from '@mantine/core'
 import { useEffect, useLayoutEffect, useReducer, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { useLocation, useNavigate, useSearchParams } from 'react-router'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router'
 import { getJson, sendJson } from '../api'
 import type { CardSummary } from '../cards/api'
 import { CardImage } from '../components/CardImage'
@@ -38,9 +38,13 @@ export function usePlaytest() {
   const [params, setParams] = useSearchParams()
   const navigate = useNavigate()
   const location = useLocation()
+  const openParams = new URLSearchParams(params)
+  openParams.set('playtest', '')
+  const search = `?${openParams.toString().replace(/(^|&)playtest=(?=&|$)/, '$1playtest')}`
   return {
     isOpen: params.has('playtest'),
     seed: Number(params.get('seed')) || undefined, // a fixed shuffle, for repeatable E2E screenshots
+    to: { pathname: location.pathname, search },
     open() {
       if (params.has('playtest')) return // already in the address (a refresh with no list kept): don't push it twice
       // Marked in the history entry (it survives a refresh), so closing goes back rather than adding an entry.
@@ -72,23 +76,28 @@ export function usePlaytest() {
 export function Playtest({ deck, storageKey, href, size }: { deck: PlayDeck; storageKey: string; href?: string; size?: 'xs' | 'sm' }) {
   const playtest = usePlaytest()
   const ready = canPlaytest(deck)
+  const buttonProps = {
+    variant: 'default' as const,
+    size,
+    px: size === 'xs' ? 'sm' : undefined,
+    style: size === 'xs' ? { flexShrink: 0 } : undefined,
+    leftSection: <Icon name="playing_cards" size={size === 'xs' ? 15 : 18} />,
+  }
   return (
     <>
-      <Tooltip label={`Needs at least ${handSize} cards in the mainboard`} disabled={ready}>
-        {/* data-disabled, not disabled: a disabled button never fires the events that show and hide its tooltip. */}
-        <Button
-          variant="default"
-          size={size}
-          px={size === 'xs' ? 'sm' : undefined}
-          style={size === 'xs' ? { flexShrink: 0 } : undefined}
-          leftSection={<Icon name="playing_cards" size={size === 'xs' ? 15 : 18} />}
-          data-disabled={!ready || undefined}
-          aria-disabled={!ready || undefined}
-          onClick={() => ready && playtest.open()}
-        >
+      {ready ? (
+        // A real link so middle-click / Ctrl-click opens the playtest in a new tab, while a normal click opens it in place.
+        <Button {...buttonProps} component={Link} to={playtest.to} state={{ playtest: true }} replace={playtest.isOpen}>
           Playtest
         </Button>
-      </Tooltip>
+      ) : (
+        <Tooltip label={`Needs at least ${handSize} cards in the mainboard`}>
+          {/* data-disabled, not disabled: a disabled button never fires the events that show and hide its tooltip. */}
+          <Button {...buttonProps} data-disabled aria-disabled>
+            Playtest
+          </Button>
+        </Tooltip>
+      )}
       {ready && playtest.isOpen && <PlaytestTable deck={deck} storageKey={storageKey} href={href} seed={playtest.seed} onClose={playtest.close} />}
     </>
   )
@@ -1106,7 +1115,7 @@ function DrawerPanel(props: {
     shown = [...first.values()]
   }
   return (
-    <aside className={classes.drawer} data-drawer aria-label={title}>
+    <aside className={classes.drawer} data-drawer data-kind={drawer.kind} aria-label={title}>
       <header className={classes.drawerHead}>
         <Text fw={700}>
           {title}
@@ -1126,46 +1135,48 @@ function DrawerPanel(props: {
       {drawer.kind === 'search' && (
         <TextInput mx="md" mb="sm" size="xs" placeholder="Card name" aria-label="Filter by name" value={filter} onChange={(e) => setFilter(e.currentTarget.value)} autoFocus />
       )}
-      {drawer.kind === 'tokens' ? (
-        <TokenTray tokens={props.tokens} onToken={props.onToken} />
-      ) : drawer.kind === 'stats' ? (
-        <OpeningOdds mainboard={props.mainboard} format={props.format} stacked />
-      ) : drawer.kind === 'sample' ? (
-        <>
-          <div className={classes.drawerCards} data-testid="sample-hand">
-            {drawer.cards.map((c, i) => (
-              <div key={i} className={classes.sampleCard}>
-                <CardImage src={c.image} alt={c.name} />
-              </div>
-            ))}
-          </div>
-          <Group px="md" pb="md">
-            <Button variant="default" size="xs" leftSection={<Icon name="refresh" size={16} />} onClick={props.onDeal}>
-              Deal another (H)
-            </Button>
-          </Group>
-        </>
-      ) : (
-        <div className={classes.drawerCards}>
-          {shown.length ? (
-            shown.map((u) => {
-              const n = copies.get(g.cards[u].card.name) ?? 1
-              return n > 1 ? (
-                <div key={u} className={classes.copies}>
-                  {props.slot(u)}
-                  <span className={classes.copiesCount}>×{n}</span>
+      <div className={classes.drawerBody}>
+        {drawer.kind === 'tokens' ? (
+          <TokenTray tokens={props.tokens} onToken={props.onToken} />
+        ) : drawer.kind === 'stats' ? (
+          <OpeningOdds mainboard={props.mainboard} format={props.format} stacked />
+        ) : drawer.kind === 'sample' ? (
+          <>
+            <div className={classes.drawerCards} data-testid="sample-hand">
+              {drawer.cards.map((c, i) => (
+                <div key={i} className={classes.sampleCard}>
+                  <CardImage src={c.image} alt={c.name} />
                 </div>
-              ) : (
-                props.slot(u)
-              )
-            })
-          ) : (
-            <Text size="sm" c="dimmed">
-              Nothing here.
-            </Text>
-          )}
-        </div>
-      )}
+              ))}
+            </div>
+            <Group px="md" pb="md">
+              <Button variant="default" size="xs" leftSection={<Icon name="refresh" size={16} />} onClick={props.onDeal}>
+                Deal another (H)
+              </Button>
+            </Group>
+          </>
+        ) : (
+          <div className={classes.drawerCards}>
+            {shown.length ? (
+              shown.map((u) => {
+                const n = copies.get(g.cards[u].card.name) ?? 1
+                return n > 1 ? (
+                  <div key={u} className={classes.copies}>
+                    {props.slot(u)}
+                    <span className={classes.copiesCount}>×{n}</span>
+                  </div>
+                ) : (
+                  props.slot(u)
+                )
+              })
+            ) : (
+              <Text size="sm" c="dimmed">
+                Nothing here.
+              </Text>
+            )}
+          </div>
+        )}
+      </div>
     </aside>
   )
 }

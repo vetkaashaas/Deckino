@@ -848,12 +848,59 @@ export function CardBack() {
   )
 }
 
+type CounterPreset = {
+  kind: string
+  label: string
+  icon: IconName
+  keyword?: boolean // keyword counters omit "1" on the card badge
+}
+
+const commonCounters: CounterPreset[] = [
+  { kind: 'shield', label: 'Shield', icon: 'shield' },
+  { kind: 'stun', label: 'Stun', icon: 'ac_unit' },
+  { kind: 'charge', label: 'Charge', icon: 'bolt' },
+  { kind: 'lore', label: 'Lore', icon: 'auto_stories' },
+  { kind: 'finality', label: 'Finality', icon: 'deceased' },
+  { kind: 'time', label: 'Time', icon: 'hourglass_top' },
+  { kind: 'oil', label: 'Oil', icon: 'water_drop' },
+  { kind: 'bounty', label: 'Bounty', icon: 'target' },
+  { kind: 'spore', label: 'Spore', icon: 'eco' },
+]
+
+const keywordCounters: CounterPreset[] = [
+  { kind: 'flying', label: 'Flying', icon: 'raven', keyword: true },
+  { kind: 'first strike', label: 'First strike', icon: 'flash_on', keyword: true },
+  { kind: 'double strike', label: 'Double strike', icon: 'swords', keyword: true },
+  { kind: 'deathtouch', label: 'Deathtouch', icon: 'skull', keyword: true },
+  { kind: 'haste', label: 'Haste', icon: 'sprint', keyword: true },
+  { kind: 'hexproof', label: 'Hexproof', icon: 'shield_lock', keyword: true },
+  { kind: 'indestructible', label: 'Indestructible', icon: 'diamond', keyword: true },
+  { kind: 'lifelink', label: 'Lifelink', icon: 'favorite', keyword: true },
+  { kind: 'menace', label: 'Menace', icon: 'local_fire_department', keyword: true },
+  { kind: 'reach', label: 'Reach', icon: 'north_east', keyword: true },
+  { kind: 'trample', label: 'Trample', icon: 'footprint', keyword: true },
+  { kind: 'vigilance', label: 'Vigilance', icon: 'visibility', keyword: true },
+]
+
+const counterPresets = new Map<string, CounterPreset>([...commonCounters, ...keywordCounters].map((p) => [p.kind, p]))
+
 // A negative +1/+1 count shows as -1/-1 counters.
 const counterKind = (kind: string, n: number) => (kind === '+1/+1' && n < 0 ? '-1/-1' : kind)
 
+function counterName(kind: string, n: number) {
+  if (kind === '+1/+1') return counterKind(kind, n).replaceAll('-', '−')
+  if (kind === 'loyalty') return 'Loyalty'
+  if (kind === 'counter') return 'Other'
+  return counterPresets.get(kind)?.label ?? kind
+}
+
 function counterLabel(kind: string, n: number) {
   if (kind === '+1/+1') return n < 0 ? `−${-n}/−${-n}` : `+${n}/+${n}`
-  return `${kind === 'loyalty' ? 'Loyalty' : 'Counters'} ${n}`
+  if (kind === 'loyalty') return `Loyalty ${n}`
+  if (kind === 'counter') return `Counters ${n}`
+  const preset = counterPresets.get(kind)
+  if (preset?.keyword) return n === 1 ? preset.label : `${preset.label} ${n}`
+  return `${preset?.label ?? kind} ${n}`
 }
 
 function Slot(props: {
@@ -891,11 +938,15 @@ function Slot(props: {
         <span className={classes.badges}>
           {c.token && <span className={classes.badge}>Token</span>}
           {commanderTax && c.casts > 0 && <span className={classes.badge}>Tax +{c.casts * 2}</span>}
-          {Object.entries(c.counters).map(([kind, n]) => (
-            <span key={kind} className={classes.badge} data-kind={counterKind(kind, n)}>
-              {counterLabel(kind, n)}
-            </span>
-          ))}
+          {Object.entries(c.counters).map(([kind, n]) => {
+            const icon = counterPresets.get(kind)?.icon
+            return (
+              <span key={kind} className={classes.badge} data-kind={counterKind(kind, n)}>
+                {icon && <Icon name={icon} size={12} />}
+                {counterLabel(kind, n)}
+              </span>
+            )
+          })}
         </span>
       )}
       {preview && <CardPreview src={src} name={name} delay={350} />}
@@ -985,11 +1036,17 @@ const moves: { to: Zone; label: string; bottom?: boolean }[] = [
 
 function CardMenu(props: { at: { uid: string; x: number; y: number }; g: Game; dispatch: (a: HistoryAction) => void; onAttach: () => void; onClose: () => void }) {
   const { at, g, dispatch, onClose } = props
+  const [subOpened, setSubOpened] = useState(false)
+  const [addingCustom, setAddingCustom] = useState(false)
+  const [customName, setCustomName] = useState('')
   const c = g.cards[at.uid]
   const zone = zoneOf(g, at.uid)
   const onField = zone === 'battlefield'
   const playable = zone === 'hand' || zone === 'command'
-  const counterKinds = ['+1/+1', ...(shownType(c).includes('Planeswalker') ? ['loyalty'] : []), 'counter']
+  const baseCounters = ['+1/+1', ...(shownType(c).includes('Planeswalker') ? ['loyalty'] : [])]
+  const activeCounters = Object.keys(c.counters).filter((k) => !baseCounters.includes(k))
+  const counterKinds = [...baseCounters, ...activeCounters]
+  const addCounter = (kind: string) => dispatch({ type: 'counter', uid: at.uid, kind, delta: 1 })
   return (
     <Menu opened onChange={(o) => !o && onClose()} position="bottom-start" withinPortal zIndex={350}>
       <Menu.Target>
@@ -1031,22 +1088,107 @@ function CardMenu(props: { at: { uid: string; x: number; y: number }; g: Game; d
           <>
             <Menu.Divider />
             <Menu.Label>Counters</Menu.Label>
-            {counterKinds.map((kind) => (
-              <Group key={kind} justify="space-between" wrap="nowrap" px="sm" py={4} gap="md">
-                <Text size="sm">{kind === 'counter' ? 'Other' : kind === 'loyalty' ? 'Loyalty' : counterKind(kind, c.counters[kind] ?? 0).replaceAll('-', '−')}</Text>
-                <Group gap={4} wrap="nowrap">
-                  <ActionIcon size="sm" variant="default" aria-label={kind === '+1/+1' && (c.counters[kind] ?? 0) <= 0 ? 'Add a -1/-1 counter' : `Remove a ${kind} counter`} onClick={() => dispatch({ type: 'counter', uid: at.uid, kind, delta: -1 })}>
-                    <Icon name="remove" size={14} />
-                  </ActionIcon>
-                  <Text size="sm" w={20} ta="center">
-                    {Math.abs(c.counters[kind] ?? 0)}
-                  </Text>
-                  <ActionIcon size="sm" variant="default" aria-label={kind === '+1/+1' && (c.counters[kind] ?? 0) < 0 ? 'Remove a -1/-1 counter' : `Add a ${kind} counter`} onClick={() => dispatch({ type: 'counter', uid: at.uid, kind, delta: 1 })}>
-                    <Icon name="add" size={14} />
-                  </ActionIcon>
+            {counterKinds.map((kind) => {
+              const icon = counterPresets.get(kind)?.icon
+              return (
+                <Group key={kind} justify="space-between" wrap="nowrap" px="sm" py={4} gap="md">
+                  <Group gap={6} wrap="nowrap">
+                    {icon && <Icon name={icon} size={14} />}
+                    <Text size="sm">{counterName(kind, c.counters[kind] ?? 0)}</Text>
+                  </Group>
+                  <Group gap={4} wrap="nowrap">
+                    <ActionIcon
+                      size="sm"
+                      variant="default"
+                      aria-label={kind === '+1/+1' && (c.counters[kind] ?? 0) <= 0 ? 'Add a -1/-1 counter' : `Remove a ${kind} counter`}
+                      onClick={() => dispatch({ type: 'counter', uid: at.uid, kind, delta: -1 })}
+                    >
+                      <Icon name="remove" size={14} />
+                    </ActionIcon>
+                    <Text size="sm" w={20} ta="center">
+                      {Math.abs(c.counters[kind] ?? 0)}
+                    </Text>
+                    <ActionIcon
+                      size="sm"
+                      variant="default"
+                      aria-label={kind === '+1/+1' && (c.counters[kind] ?? 0) < 0 ? 'Remove a -1/-1 counter' : `Add a ${kind} counter`}
+                      onClick={() => dispatch({ type: 'counter', uid: at.uid, kind, delta: 1 })}
+                    >
+                      <Icon name="add" size={14} />
+                    </ActionIcon>
+                  </Group>
                 </Group>
-              </Group>
-            ))}
+              )
+            })}
+            <Menu.Sub
+              position="right-start"
+              offset={4}
+              opened={subOpened || addingCustom}
+              onChange={(o) => {
+                setSubOpened(o)
+                if (!o && !addingCustom) setCustomName('')
+              }}
+            >
+              <Menu.Sub.Target>
+                <Menu.Sub.Item leftSection={<Icon name="add" size={16} />} closeMenuOnClick={false}>
+                  Add counter
+                </Menu.Sub.Item>
+              </Menu.Sub.Target>
+              <Menu.Sub.Dropdown className={classes.counterSub}>
+                {addingCustom ? (
+                  <form
+                    className={classes.customCounter}
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      const name = customName.trim()
+                      if (!name) return
+                      const preset = counterPresets.get(name.toLowerCase())
+                      addCounter(preset ? preset.kind : name)
+                      setCustomName('')
+                      setAddingCustom(false)
+                    }}
+                  >
+                    <TextInput
+                      size="xs"
+                      placeholder="Counter name"
+                      aria-label="Custom counter name"
+                      value={customName}
+                      onChange={(e) => setCustomName(e.currentTarget.value)}
+                      onKeyDown={(e) => {
+                        e.stopPropagation()
+                        if (e.key === 'Escape') {
+                          setAddingCustom(false)
+                          setCustomName('')
+                        }
+                      }}
+                      autoFocus
+                      style={{ flex: 1 }}
+                    />
+                    <ActionIcon type="submit" size="sm" variant="default" aria-label="Add custom counter" disabled={!customName.trim()}>
+                      <Icon name="add" size={14} />
+                    </ActionIcon>
+                  </form>
+                ) : (
+                  <Menu.Item leftSection={<Icon name="edit" size={15} />} closeMenuOnClick={false} onClick={() => setAddingCustom(true)}>
+                    Custom…
+                  </Menu.Item>
+                )}
+                <Menu.Divider />
+                <Menu.Label>Common</Menu.Label>
+                {commonCounters.map((p) => (
+                  <Menu.Item key={p.kind} leftSection={<Icon name={p.icon} size={15} />} closeMenuOnClick={false} onClick={() => addCounter(p.kind)}>
+                    {p.label}
+                  </Menu.Item>
+                ))}
+                <Menu.Divider />
+                <Menu.Label>Keywords</Menu.Label>
+                {keywordCounters.map((p) => (
+                  <Menu.Item key={p.kind} leftSection={<Icon name={p.icon} size={15} />} closeMenuOnClick={false} onClick={() => addCounter(p.kind)}>
+                    {p.label}
+                  </Menu.Item>
+                ))}
+              </Menu.Sub.Dropdown>
+            </Menu.Sub>
           </>
         )}
         <Menu.Divider />

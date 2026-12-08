@@ -468,6 +468,9 @@
 }
 
 .badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   padding: 0 6px;
   border-radius: 999px;
   background: rgb(11 6 16 / 0.85);
@@ -705,6 +708,19 @@
 
 .tokenButton:hover {
   translate: 0 -3px;
+}
+
+.counterSub {
+  max-height: min(420px, 70vh);
+  overflow-y: auto;
+  min-width: 190px;
+}
+
+.customCounter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
 }
 
 .keys {

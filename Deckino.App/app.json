@@ -8,9 +8,15 @@
     "scheme": "deckino",
     "userInterfaceStyle": "dark",
     "ios": {
+      "bundleIdentifier": "com.deckino.app",
+      "buildNumber": "5",
       "supportsTablet": false,
+      "associatedDomains": [
+        "applinks:deckino.com"
+      ],
       "infoPlist": {
-        "NSCameraUsageDescription": "Deckino uses the camera to identify Magic: The Gathering cards."
+        "NSCameraUsageDescription": "Deckino uses the camera to identify Magic: The Gathering cards.",
+        "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
@@ -110,6 +116,17 @@
       [
         "expo-font",
         {
+          "ios": {
+            "fonts": [
+              "./node_modules/@expo-google-fonts/lexend/400Regular/Lexend_400Regular.ttf",
+              "./node_modules/@expo-google-fonts/lexend/500Medium/Lexend_500Medium.ttf",
+              "./node_modules/@expo-google-fonts/lexend/600SemiBold/Lexend_600SemiBold.ttf",
+              "./node_modules/@expo-google-fonts/lexend/700Bold/Lexend_700Bold.ttf",
+              "./node_modules/@expo-google-fonts/bricolage-grotesque/600SemiBold/BricolageGrotesque_600SemiBold.ttf",
+              "./node_modules/@expo-google-fonts/bricolage-grotesque/700Bold/BricolageGrotesque_700Bold.ttf",
+              "./node_modules/@expo-google-fonts/bricolage-grotesque/800ExtraBold/BricolageGrotesque_800ExtraBold.ttf"
+            ]
+          },
           "android": {
             "fonts": [
               {

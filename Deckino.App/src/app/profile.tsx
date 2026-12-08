@@ -103,6 +103,7 @@ export default function ProfileScreen() {
           <ListRow title="Server" trailing={<Value text={API_URL.replace(/^https?:\/\//, '')} />} />
         ) : null}
         <ListRow title="Deckino on the web" trailing={<Chevron />} onPress={() => void Linking.openURL('https://deckino.com')} />
+        <ListRow title="Privacy policy" trailing={<Chevron />} onPress={() => void Linking.openURL('https://deckino.com/privacy')} />
         <ListRow
           title="Send feedback"
           trailing={<Chevron />}

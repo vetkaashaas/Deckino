@@ -1,6 +1,7 @@
 import { useState, type ReactNode, type Ref } from 'react';
 import {
   KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -37,7 +38,11 @@ export function FormScreen({
 }) {
   const insets = useSafeAreaInsets();
   return (
-    <KeyboardAvoidingView style={styles.screen} behavior="height">
+    <KeyboardAvoidingView
+      style={styles.screen}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      keyboardVerticalOffset={Platform.OS === 'ios' && !brand ? insets.top + 44 : 0}
+    >
       {brand ? <Backdrop /> : null}
       <ScrollView
         contentContainerStyle={[

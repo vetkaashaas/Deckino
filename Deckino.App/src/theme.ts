@@ -1,3 +1,5 @@
+import { Platform } from 'react-native';
+
 // Deckino brand tokens, as in STYLEGUIDE.md at the repo root (change it there first). Purple and its deep end are the
 // app icon's gradient; violet is the bright accent that reads on the dark background (borders, highlights, small
 // text), where the deep purples disappear.
@@ -37,9 +39,10 @@ export const radius = {
 } as const;
 
 // Embedded by the expo-font plugin (app.json): Lexend for text, Bricolage Grotesque for headings, as on the website.
+// iOS resolves embedded fonts by their TTF family name ("Bricolage Grotesque"); Android uses the XML alias ("Bricolage").
 export const fonts = {
   body: 'Lexend',
-  heading: 'Bricolage',
+  heading: Platform.OS === 'ios' ? 'Bricolage Grotesque' : 'Bricolage',
 } as const;
 
 export const type = {

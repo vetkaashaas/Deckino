@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FlatList, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { FlatList, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import * as Clipboard from 'expo-clipboard';
 import { File } from 'expo-file-system';
@@ -144,7 +144,11 @@ export default function ImportScreen() {
 
   if (lines === null) {
     return (
-      <KeyboardAvoidingView style={styles.screen} behavior="height">
+      <KeyboardAvoidingView
+        style={styles.screen}
+        behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+        keyboardVerticalOffset={Platform.OS === 'ios' ? insets.top + 44 : 0}
+      >
         <Stack.Screen options={{ title: 'Import a deck' }} />
         <Backdrop />
         <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">

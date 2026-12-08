@@ -61,6 +61,7 @@
     "typecheck": "npm run gen:api && tsc --noEmit",
     "lint": "expo lint",
     "release:android": "npx eas-cli@latest build --platform android --profile production --submit",
+    "release:ios": "npx eas-cli@latest build --platform ios --profile production --submit",
     "postinstall": "patch-package"
   },
   "private": true,

@@ -14,13 +14,18 @@ try {
         }
     }
 
-    # Bump the patch version and Android version code together, e.g. 0.1.2 (3) -> 0.1.3 (4).
+    # Bump the patch version, Android versionCode, and iOS buildNumber together, e.g. 0.1.4 (5) -> 0.1.5 (6).
     $config = [System.IO.File]::ReadAllText($appJsonPath)
     $versionPattern = [regex]'(?m)^(\s*"version": ")(\d+)\.(\d+)\.(\d+)(")'
     $versionCodePattern = [regex]'(?m)^(\s*"versionCode": )(\d+)'
+    $buildNumberPattern = [regex]'(?m)^(\s*"buildNumber": ")(\d+)(")'
 
-    if ($versionPattern.Matches($config).Count -ne 1 -or $versionCodePattern.Matches($config).Count -ne 1) {
-        throw "Could not find exactly one 'version' and one 'versionCode' in app.json."
+    if (
+        $versionPattern.Matches($config).Count -ne 1 -or
+        $versionCodePattern.Matches($config).Count -ne 1 -or
+        $buildNumberPattern.Matches($config).Count -ne 1
+    ) {
+        throw "Could not find exactly one 'version', 'versionCode', and 'buildNumber' in app.json."
     }
 
     $versionMatch = $versionPattern.Match($config)
@@ -29,6 +34,7 @@ try {
 
     $config = $versionPattern.Replace($config, "`${1}$newVersion`${5}")
     $config = $versionCodePattern.Replace($config, "`${1}$newVersionCode")
+    $config = $buildNumberPattern.Replace($config, "`${1}$newVersionCode`${3}")
     [System.IO.File]::WriteAllText($appJsonPath, $config, [System.Text.UTF8Encoding]::new($false))
     Write-Host "Releasing version $newVersion ($newVersionCode)" -ForegroundColor Cyan
 

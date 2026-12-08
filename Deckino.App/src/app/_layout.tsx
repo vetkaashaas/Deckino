@@ -1,4 +1,4 @@
-import { Linking, StyleSheet, Text, View } from 'react-native';
+import { Linking, Platform, StyleSheet, Text, View } from 'react-native';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { Image } from 'expo-image';
 import { Stack } from 'expo-router';
@@ -115,6 +115,10 @@ function AppStack() {
 
 // The API no longer supports this build: one way forward, nothing that could fail in odd ways.
 function UpdateRequired() {
+  const store =
+    Platform.OS === 'ios'
+      ? { name: 'the App Store', button: 'Open App Store', url: 'https://apps.apple.com/app/id6844508816' }
+      : { name: 'Google Play', button: 'Open Google Play', url: 'market://details?id=com.deckino.app' };
   return (
     <View style={styles.update}>
       <Backdrop />
@@ -128,11 +132,11 @@ function UpdateRequired() {
         Update Deckino
       </Text>
       <Text style={[type.body, styles.center, { color: colors.textMuted }]}>
-        This version of Deckino is no longer supported. Update it from Google Play to keep going.
+        This version of Deckino is no longer supported. Update it from {store.name} to keep going.
       </Text>
       <Button
-        label="Open Google Play"
-        onPress={() => Linking.openURL('market://details?id=com.deckino.app')}
+        label={store.button}
+        onPress={() => Linking.openURL(store.url)}
         style={styles.action}
       />
     </View>

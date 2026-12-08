@@ -7,6 +7,15 @@ public static class AppConfig
 
     // The store app and the side-by-side preview build (scripts/build-android-release.ps1).
     private static readonly string[] AndroidPackages = ["com.deckino.app", "com.deckino.app.preview"];
+    private static readonly string[] DefaultAppleAppIds = ["3356BJM496.com.deckino.app"];
+    private static readonly Dictionary<string, string>[] AppleLinkComponents =
+    [
+        new() { ["/"] = "/deck/*" },
+        new() { ["/"] = "/binder/*" },
+        new() { ["/"] = "/cards/*" },
+        new() { ["/"] = "/verify-email" },
+        new() { ["/"] = "/reset-password" },
+    ];
 
     public static void MapAppConfig(this WebApplication app)
     {
@@ -31,6 +40,25 @@ public static class AppConfig
                     relation = new[] { "delegate_permission/common.handle_all_urls" },
                     target = new { @namespace = "android_app", package_name = package, sha256_cert_fingerprints = fingerprints },
                 }));
+        });
+
+        // iOS Universal Links: lets the iOS app open the same deckino.com paths (+native-intent.ts). Defaults to the
+        // production app ID; Railway variable App__AppleAppIds (comma-separated `<TeamId>.<BundleId>`) overrides it.
+        app.MapGet("/.well-known/apple-app-site-association", (IConfiguration configuration) =>
+        {
+            var configured = (configuration["App:AppleAppIds"] ?? "")
+                .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            var appIds = configured.Length > 0 ? configured : DefaultAppleAppIds;
+            return Results.Json(new
+            {
+                applinks = new
+                {
+                    details = new[]
+                    {
+                        new { appIDs = appIds, components = AppleLinkComponents },
+                    },
+                },
+            });
         });
 
         // The app's version on every log line of its requests (@AppVersion:…), to tell which builds still call what.

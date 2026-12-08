@@ -1,6 +1,10 @@
+import { Platform } from 'react-native';
 import type { CameraOrientation, Frame } from 'react-native-vision-camera';
 
 import { letterboxGeometry, UNIFORM_CONTAIN_SCALE } from './letterbox';
+
+// VisionCamera's 2-plane YUV is NV12 (Cb/U first, Cr/V second) on iOS and NV21 (V first, U second) on Android.
+const TWO_PLANE_NV12 = Platform.OS === 'ios';
 
 function orientationDegrees(orientation: CameraOrientation): number {
   'worklet';
@@ -113,8 +117,13 @@ function letterboxYuvToPlanarRgb(
       let vValue: number;
       if (twoPlaneVu) {
         const uvIndex = cy * uStride + cx * 2;
-        vValue = uData[uvIndex];
-        uValue = uData[uvIndex + 1];
+        if (TWO_PLANE_NV12) {
+          uValue = uData[uvIndex];
+          vValue = uData[uvIndex + 1];
+        } else {
+          vValue = uData[uvIndex];
+          uValue = uData[uvIndex + 1];
+        }
       } else {
         uValue = uData[cy * uStride + cx * chromaPixelStride];
         vValue = vData[cy * vStride + cx * chromaPixelStride];
@@ -331,8 +340,13 @@ export function stretchFrameToPlanarRgbU8(
         let vValue: number;
         if (planes.length === 2) {
           const uvIndex = cy * uvStride + cx * 2;
-          vValue = uvData[uvIndex];
-          uValue = uvData[uvIndex + 1];
+          if (TWO_PLANE_NV12) {
+            uValue = uvData[uvIndex];
+            vValue = uvData[uvIndex + 1];
+          } else {
+            vValue = uvData[uvIndex];
+            uValue = uvData[uvIndex + 1];
+          }
         } else {
           uValue = uvData[cy * uvStride + cx * chromaPixelStride];
           vValue = vData[cy * vStride + cx * chromaPixelStride];

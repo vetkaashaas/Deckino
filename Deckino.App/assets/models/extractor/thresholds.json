@@ -1,5 +1,5 @@
 {
-  "ambiguity_margin_threshold": 0.0047643861006193555,
+  "ambiguity_margin_threshold": 0.017176939721025186,
   "artifact_schema_version": 2,
   "calibrated": true,
   "calibration_provisional": true,
@@ -13,7 +13,7 @@
   "dataset_version": "corners-current",
   "inference_pipeline": "phone-frame-480-nearest-grid-refiner-v1",
   "minimum_area": 0.0025,
-  "model_version": "extractor-run-20261122T190752777Z",
-  "presence_threshold": 0.9990804241904765,
+  "model_version": "extractor-run-20261203T213938825Z",
+  "presence_threshold": 0.9999405022293512,
   "threshold_schema_version": 4
 }

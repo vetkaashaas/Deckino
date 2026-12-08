@@ -13,12 +13,12 @@
     "mobile-manifest.json"
   ],
   "artwork_mobile_schema_version": 3,
-  "checkpoint_model_version": "artwork-run-20261122T114128041Z",
+  "checkpoint_model_version": "artwork-run-20261203T194653783Z",
   "dataset_version": "paper-art-current",
   "decision": {
     "calibrated_qualified": true,
     "calibration_coverage": 1.0,
-    "calibration_precision": 0.9996771498024917,
+    "calibration_precision": 0.999677174325864,
     "collapse": "best score per oracle over its prototypes (an ambiguous prototype counts for each of its oracles)",
     "margin": "best oracle score minus second-best oracle score",
     "margin_threshold": 0.0,
@@ -49,12 +49,12 @@
   },
   "files": {
     "app-labels.json": {
-      "bytes": 4398986,
-      "sha256": "f520a8923e01085ada0919ca4aa4b9175906e65aa1274feaf21d6de3a64f2ea4"
+      "bytes": 4399288,
+      "sha256": "af2270b61d2f5d258fb881c30d1a15fe1b1e4ff7690fb472c898e8aef5f1bf08"
     },
     "embedding.onnx": {
       "bytes": 4908968,
-      "sha256": "0d998f72646127b73cba545da91ac5df3c7226f9be1e2ce1f2203f4357f8279f"
+      "sha256": "9f4c97944211d6afe5052f1886ae3cb87345c1c65df2654c5ec4a38cdbd1a052"
     },
     "fixture-crop-source.u8": {
       "bytes": 921600,
@@ -69,26 +69,26 @@
       "sha256": "668be5a1cea2da0bc232875d46a6b959b8e6191567c777622a4526c3354b4478"
     },
     "fixture.json": {
-      "bytes": 149884,
-      "sha256": "6f739d930fd3c8c72d0968face6ca81cced3b160b5b48e5ddc5b85837326fd44"
+      "bytes": 149879,
+      "sha256": "63cb393023a52c182f1e2690e0663f7a4d4e81ccc98c559541456fa3aac0dbdd"
     },
     "index.float16.bin": {
-      "bytes": 53932032,
-      "sha256": "d0e5d479492d20177f3db094ce672ae476c9df7517a939f0f1f4dbf13ee01875"
+      "bytes": 53936128,
+      "sha256": "b6f5da373341cedbe54d8b2409532f3db6e630175c9cf4ae59d37e96337d4f75"
     },
     "labels.json": {
-      "bytes": 19559535,
-      "sha256": "c9512a2dc73460a650f4792df09e1d31c2724ecbfa6e66b26da9b2c34de4c886"
+      "bytes": 19560955,
+      "sha256": "5f558f553cb407273b464265cb5368ea54c8f7d74014daae797b6b71459d65c8"
     },
     "recognizer.onnx": {
-      "bytes": 59444396,
-      "sha256": "15052a2514b7c3a52c2d22855d46fcc682f67794813ba4701fbe2e59adefe3c1"
+      "bytes": 59448492,
+      "sha256": "6af56023256dd01e9d8bb64a09de87602c75e32c60c2fcad98c8d7abe1f0d6e5"
     }
   },
   "fixture": "fixture.json",
   "index": {
     "byte_order": "little-endian",
-    "count": 52668,
+    "count": 52672,
     "dequantize": null,
     "dimension": 512,
     "dtype": "float16",
@@ -96,15 +96,15 @@
     "layout": "row-major",
     "normalization": "l2 before packing",
     "scales": null,
-    "source_vectors_sha256": "2195294b42ca63e54400bac62b268980f00cdc8692b822621a344a47dcd78f3c"
+    "source_vectors_sha256": "c309517789d04015c0234ad75714dbc75b7f67a193aadfd6989a05d254ba9258"
   },
   "labels": "labels.json",
-  "model_version": "artwork-run-20261122T114128041Z",
+  "model_version": "artwork-run-20261203T194653783Z",
   "parity": {
     "embedding_atol": 0.0001,
-    "embedding_max_abs_error": 2.7567148208618164e-07,
+    "embedding_max_abs_error": 2.942979335784912e-07,
     "index_quantization": {
-      "max_score_error": 5.0887465476989746e-05,
+      "max_score_error": 5.188584327697754e-05,
       "minimum_top1_agreement": 0.999,
       "passed": true,
       "queries": 2000,
@@ -117,7 +117,7 @@
       "crop_atol": 0.0001,
       "crop_max_abs_error": 4.8607587814331055e-05,
       "index_quantization": {
-        "max_score_error": 5.0887465476989746e-05,
+        "max_score_error": 5.188584327697754e-05,
         "minimum_top1_agreement": 0.999,
         "passed": true,
         "queries": 2000,
@@ -128,7 +128,7 @@
       "passed": true,
       "top_k": 128,
       "top_score_atol": 0.001,
-      "top_score_max_abs_error": 4.3213367462158203e-07
+      "top_score_max_abs_error": 4.172325134277344e-07
     }
   },
   "phone_crop": {
@@ -158,7 +158,7 @@
     "resize": "stretch the crop to 224x224 (no aspect preservation), bicubic"
   },
   "recognizer": {
-    "catalogue_size": 52668,
+    "catalogue_size": 52672,
     "crop_size": 224,
     "index": "float16 constant inside the graph, cast to float32 at load",
     "inputs": {

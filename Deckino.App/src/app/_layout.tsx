@@ -90,6 +90,7 @@ function AppStack() {
       <Stack.Screen name="deck/[id]/index" options={{ ...washed, title: LATER_TITLE }} />
       <Stack.Screen name="deck/[id]/card" options={{ ...washed, title: '', presentation: 'modal' }} />
       <Stack.Screen name="deck/[id]/add" options={{ title: 'Add by name' }} />
+      <Stack.Screen name="deck/[id]/copy-to-binder" options={{ title: 'Copy to binder', presentation: 'modal' }} />
       <Stack.Screen name="deck/[id]/settings" options={{ title: 'Deck settings' }} />
       <Stack.Screen name="public/deck/[id]" options={{ ...washed, title: LATER_TITLE }} />
       <Stack.Screen name="public/binder/[id]" options={{ ...washed, title: LATER_TITLE }} />

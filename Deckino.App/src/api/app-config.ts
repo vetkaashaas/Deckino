@@ -2,6 +2,19 @@ import { useQuery } from '@tanstack/react-query';
 
 import GoogleSignIn from '../../modules/google-sign-in';
 import { APP_VERSION, getJson } from './client';
+import type * as Api from './generated';
+
+export type TrainingUploadSettings = Api.TrainingUploadSettings;
+
+/** Fallback when offline or before /api/app/config answers (matches API defaults). */
+export const DEFAULT_TRAINING_UPLOAD_SETTINGS: TrainingUploadSettings = {
+  enabled: true,
+  clearMatchScore: 0.58,
+  clearMatchMargin: 0.15,
+  clearAuditRate: 0.01,
+  cornerDisagreement: 0.02,
+  sameSubjectIntervalMs: 5000,
+};
 
 /** Negative, zero or positive, comparing "major.minor.patch" numerically. */
 export function compareVersions(left: string, right: string): number {
@@ -18,7 +31,7 @@ function useAppConfig() {
   return useQuery({
     queryKey: ['app-config'],
     queryFn: ({ signal }) => getJson('/api/app/config', signal),
-    staleTime: 60 * 60 * 1000,
+    staleTime: 15 * 60 * 1000,
   }).data;
 }
 
@@ -32,4 +45,9 @@ export function useUpdateRequired(): boolean {
 export function useGoogleClientId(): string | null {
   const data = useAppConfig();
   return GoogleSignIn && data?.googleClientId ? data.googleClientId : null;
+}
+
+/** Live training-upload thresholds from /api/app/config, falling back to safe defaults offline. */
+export function useTrainingUploadSettings(): TrainingUploadSettings {
+  return useAppConfig()?.trainingUploads ?? DEFAULT_TRAINING_UPLOAD_SETTINGS;
 }

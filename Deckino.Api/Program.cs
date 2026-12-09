@@ -197,7 +197,7 @@ if (app.Environment.IsDevelopment())
         : format == "text" ? Results.Text(email.Text, "text/plain; charset=utf-8")
         : Results.Content(email.Html, "text/html; charset=utf-8"));
     // Sets the minimum app version until the API restarts, so the app's E2E flows can see the update screen.
-    app.MapPut("/api/dev/app/minimum-version", (IConfiguration configuration, AppConfigResponse body) =>
+    app.MapPut("/api/dev/app/minimum-version", (IConfiguration configuration, MinimumVersionRequest body) =>
     {
         configuration["App:MinimumVersion"] = body.MinimumVersion;
         return Results.NoContent();

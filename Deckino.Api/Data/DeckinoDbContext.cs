@@ -3,6 +3,7 @@ using Deckino.Api.Binders;
 using Deckino.Api.Catalogue;
 using Deckino.Api.Decks;
 using Deckino.Api.Prices;
+using Deckino.Api.Training;
 using Deckino.Api.Wishlist;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity;
@@ -25,6 +26,7 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
     public DbSet<CardPriceSnapshot> CardPriceSnapshots => Set<CardPriceSnapshot>();
     public DbSet<AppSession> AppSessions => Set<AppSession>();
     public DbSet<BetaSignup> BetaSignups => Set<BetaSignup>();
+    public DbSet<TrainingUploadConfig> TrainingUploadConfigs => Set<TrainingUploadConfig>();
 
     // Encrypt login cookies and email tokens; stored here so they survive redeploys.
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
@@ -50,6 +52,10 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
             signup.HasIndex(b => b.UserId).IsUnique();
             signup.Property(b => b.GooglePlayEmail).HasMaxLength(256);
             signup.Property(b => b.PhoneModel).HasMaxLength(100);
+        });
+        modelBuilder.Entity<TrainingUploadConfig>(config =>
+        {
+            config.Property(c => c.Id).ValueGeneratedNever();
         });
 
         modelBuilder.Entity<Card>(card =>

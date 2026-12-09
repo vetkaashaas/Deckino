@@ -25,6 +25,7 @@ public static class DeckEndpoints
         decks.MapDelete("/{id:guid}", DeleteAsync);
         decks.MapPost("/legality", LegalityAsync);
         decks.MapPut("/{id:guid}/visibility", SetVisibilityAsync);
+        decks.MapPost("/{id:guid}/cards/add", AddCardsAsync);
     }
 
     private static async Task<List<DeckSummary>> ListAsync(ClaimsPrincipal user, DeckinoDbContext db, CancellationToken ct)
@@ -102,6 +103,53 @@ public static class DeckEndpoints
         var deck = await db.Decks.FirstOrDefaultAsync(d => d.Id == id && d.OwnerId == ownerId, ct);
         if (deck is null) return TypedResults.NotFound();
         deck.IsPublic = request.IsPublic;
+        deck.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+        return TypedResults.Ok(await DetailAsync(deck, db, ct));
+    }
+
+    // Merges one or more cards into the deck's mainboard (e.g. from "All cards" bulk selection).
+    private static async Task<Results<Ok<DeckDetail>, NotFound, ValidationProblem>> AddCardsAsync(
+        Guid id, AddDeckCardsRequest request, ClaimsPrincipal user, DeckinoDbContext db, CancellationToken ct)
+    {
+        var ownerId = OwnerId(user);
+        var deck = await db.Decks.FirstOrDefaultAsync(d => d.Id == id && d.OwnerId == ownerId, ct);
+        if (deck is null) return TypedResults.NotFound();
+
+        var items = request.Cards ?? [];
+        if (items.Count is 0 or > MaxEntries || items.Any(e => e is null || e.Quantity is < 1 or > 99))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["cards"] = [$"Choose 1 to {MaxEntries} cards with quantity 1 to 99."] });
+        }
+
+        var ids = items.Select(e => e!.ScryfallId).Distinct().ToList();
+        var finishes = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToDictionaryAsync(c => c.Id, c => c.Finishes, ct);
+        if (finishes.Count != ids.Count)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["cards"] = ["One or more cards don't exist."] });
+        }
+
+        var mainboard = deck.Cards.Mainboard.Select(e => new DeckEntry { ScryfallId = e.ScryfallId, Quantity = e.Quantity, Finish = e.Finish }).ToList();
+        foreach (var item in items)
+        {
+            var offered = finishes[item!.ScryfallId];
+            var finish = item.Finish is { } f && offered.Contains(f.Code()) ? f.Code() : offered.Contains("nonfoil") ? "nonfoil" : offered.FirstOrDefault() ?? "nonfoil";
+            var existing = mainboard.FirstOrDefault(e => e.ScryfallId == item.ScryfallId && e.Finish == finish);
+            if (existing is not null) existing.Quantity = Math.Min(99, existing.Quantity + item.Quantity);
+            else mainboard.Add(new DeckEntry { ScryfallId = item.ScryfallId, Quantity = item.Quantity, Finish = finish });
+        }
+
+        if (deck.Cards.Commander.Count + mainboard.Count + deck.Cards.Sideboard.Count > MaxEntries)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["cards"] = [$"A deck holds at most {MaxEntries} entries."] });
+        }
+
+        deck.Cards = new DeckCards
+        {
+            Commander = deck.Cards.Commander,
+            Mainboard = mainboard,
+            Sideboard = deck.Cards.Sideboard,
+        };
         deck.UpdatedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
         return TypedResults.Ok(await DetailAsync(deck, db, ct));
@@ -195,6 +243,7 @@ public static class DeckEndpoints
 public record SaveDeckRequest(string? Name = null, string? Format = null, DeckCardsRequest? Cards = null);
 public record DeckCardsRequest(List<DeckEntryRequest?>? Commander, List<DeckEntryRequest?>? Mainboard, List<DeckEntryRequest?>? Sideboard);
 public record DeckEntryRequest(Guid ScryfallId, int Quantity, Finish? Finish);
+public record AddDeckCardsRequest(List<DeckEntryRequest?>? Cards);
 
 public record VisibilityRequest(bool IsPublic);
 

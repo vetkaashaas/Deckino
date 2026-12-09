@@ -16,6 +16,7 @@ import {
   Stack,
   Switch,
   Text,
+  TextInput,
 } from '@mantine/core'
 import { useDisclosure } from '@mantine/hooks'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
@@ -106,7 +107,7 @@ type DeckComparison = Api.DeckComparison
 
 // How the saved deck compares with the cards in the user's binders, and its missing cards onto the wishlist. Opened
 // from the deck actions menu, and mounted only while open, so each opening loads afresh.
-function CompareWithCollection({ deckId, onClose }: { deckId: string; onClose: () => void }) {
+function CompareWithCollection({ deckId, onClose, onCopyToBinder }: { deckId: string; onClose: () => void; onCopyToBinder: () => void }) {
   const [result, setResult] = useState<DeckComparison | null>()
   const [added, setAdded] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
@@ -187,6 +188,9 @@ function CompareWithCollection({ deckId, onClose }: { deckId: string; onClose: (
                 </Alert>
               )}
               <Group justify="flex-end">
+                <Button variant="default" leftSection={<Icon name="collections_bookmark" size={16} />} onClick={onCopyToBinder}>
+                  Copy cards to a binder
+                </Button>
                 <Button variant="gradient" disabled={result.missing === 0} loading={adding} onClick={addMissing}>
                   Add missing to wishlist
                 </Button>
@@ -196,6 +200,170 @@ function CompareWithCollection({ deckId, onClose }: { deckId: string; onClose: (
         </Stack>
       </Modal>
     </>
+  )
+}
+
+function CopyDeckToBinder({ deckId, deckName, onClose }: { deckId: string; deckName: string; onClose: () => void }) {
+  const [binders, setBinders] = useState<Api.BinderSummary[] | null>()
+  const [comparison, setComparison] = useState<DeckComparison | null>()
+  const [mode, setMode] = useState<'new' | 'existing'>('new')
+  const [newName, setNewName] = useState(deckName)
+  const [binderId, setBinderId] = useState<string>('')
+  const [scope, setScope] = useState<'all' | 'missing'>('all')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [copied, setCopied] = useState<Api.CopiedDeckToBinder | null>(null)
+
+  useEffect(() => {
+    let current = true
+    Promise.all([getJson('/api/binders'), getJson(`/api/decks/${deckId}/collection`)])
+      .then(([b, c]) => {
+        if (!current) return
+        setBinders(b)
+        setComparison(c)
+        if (b.length > 0) setBinderId(b[0].id)
+      })
+      .catch(() => {
+        if (!current) return
+        setBinders(null)
+        setComparison(null)
+      })
+    return () => {
+      current = false
+    }
+  }, [deckId])
+
+  const totalCards = comparison ? comparison.owned + comparison.missing : 0
+  const hasOverlap = comparison ? comparison.owned > 0 : false
+  const countToCopy = comparison ? (scope === 'missing' ? comparison.missing : totalCards) : 0
+
+  async function submit() {
+    setBusy(true)
+    setError(null)
+    try {
+      const body =
+        mode === 'existing'
+          ? { binderId, onlyMissing: scope === 'missing' }
+          : { newBinderName: newName.trim() || deckName, onlyMissing: scope === 'missing' }
+      const res = await sendJson('POST', `/api/decks/${deckId}/copy-to-binder`, body)
+      setCopied(res)
+      if (res.added > 0) showToast({ message: `Copied ${res.added} ${res.added === 1 ? 'card' : 'cards'} to ${res.binderName}.` })
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "The cards couldn't be copied. Try again.")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Modal opened onClose={onClose} title="Copy deck cards to a binder" centered>
+      <Stack gap="md">
+        <Text size="sm" c="dimmed">
+          Decks aren't counted in your collection value on their own. Copying these cards to a binder adds them as physical cards you own.
+        </Text>
+        {binders === undefined || comparison === undefined ? (
+          <Skeleton height={120} aria-busy="true" />
+        ) : binders === null || comparison === null ? (
+          <Alert color="danger" role="alert">
+            Couldn't load your binders. Try again.
+          </Alert>
+        ) : copied ? (
+          <>
+            <Alert color="success" role="status">
+              {copied.added === 0
+                ? 'Every card in this deck is already in your binders.'
+                : `Copied ${copied.added} ${copied.added === 1 ? 'card' : 'cards'} into ${copied.binderName}.`}{' '}
+              {copied.added > 0 && (
+                <Anchor component={Link} to={`/binders/${copied.binderId}`}>
+                  Open binder
+                </Anchor>
+              )}
+            </Alert>
+            <Group justify="flex-end">
+              <Button variant="gradient" onClick={onClose}>
+                Done
+              </Button>
+            </Group>
+          </>
+        ) : (
+          <>
+            {binders.length > 0 && (
+              <SegmentedControl
+                fullWidth
+                value={mode}
+                onChange={(v) => setMode(v as 'new' | 'existing')}
+                data={[
+                  { value: 'new', label: 'New binder' },
+                  { value: 'existing', label: 'Existing binder' },
+                ]}
+              />
+            )}
+
+            {mode === 'new' ? (
+              <TextInput
+                label="Binder name"
+                maxLength={100}
+                value={newName}
+                onChange={(e) => setNewName(e.currentTarget.value)}
+              />
+            ) : (
+              <Select
+                label="Binder"
+                data={binders.map((b) => ({ value: b.id, label: b.name }))}
+                value={binderId}
+                onChange={(v) => setBinderId(v ?? '')}
+                allowDeselect={false}
+              />
+            )}
+
+            {totalCards === 0 ? (
+              <Alert color="warning">This deck has no played cards to copy yet.</Alert>
+            ) : hasOverlap ? (
+              <Stack gap="xs">
+                <SegmentedControl
+                  fullWidth
+                  value={scope}
+                  onChange={(v) => setScope(v as 'all' | 'missing')}
+                  data={[
+                    { value: 'all', label: `All cards (${totalCards})` },
+                    { value: 'missing', label: `Only missing (${comparison.missing})` },
+                  ]}
+                />
+                <Text size="xs" c="dimmed">
+                  {scope === 'all'
+                    ? `Adds all ${totalCards} cards as new physical copies. ${comparison.owned} of these are already in your binders and will be counted separately.`
+                    : `Adds only the ${comparison.missing} cards not yet in any of your binders, so existing copies aren't counted twice.`}
+                </Text>
+              </Stack>
+            ) : (
+              <Text size="xs" c="dimmed">
+                All {totalCards} cards will be added as Near Mint, English copies in each card's deck finish.
+              </Text>
+            )}
+
+            {error && (
+              <Alert color="danger" role="alert">
+                {error}
+              </Alert>
+            )}
+
+            <Group justify="flex-end">
+              <Button variant="default" onClick={onClose}>
+                Cancel
+              </Button>
+              <Button
+                variant="gradient"
+                loading={busy}
+                disabled={countToCopy === 0 || (mode === 'new' && !newName.trim()) || (mode === 'existing' && !binderId)}
+                onClick={submit}
+              >
+                Copy {countToCopy} {countToCopy === 1 ? 'card' : 'cards'}
+              </Button>
+            </Group>
+          </>
+        )}
+      </Stack>
+    </Modal>
   )
 }
 
@@ -315,6 +483,7 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
   const [publishing, setPublishing] = useState(false)
   const [deleting, deleteDialog] = useDisclosure()
   const [comparing, compareDialog] = useDisclosure()
+  const [copyingToBinder, copyToBinderDialog] = useDisclosure()
   const [statsOpen, toggleStats] = useStatsShown()
   const [target, setTarget] = useState<SectionName>()
   const [editing, setEditing] = useState<{ section: SectionName; key: string } | null>(null) // the card open in the panel
@@ -551,10 +720,15 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
                     </ActionIcon>
                   </Menu.Target>
                   <Menu.Dropdown>
-                    {all.length > 0 && (
-                      <Menu.Item leftSection={<Icon name="style" size={16} />} onClick={compareDialog.open}>
-                        Compare with my collection
-                      </Menu.Item>
+                    {(cardCount > 0 || (format !== 'commander' && draft.sideboard.length > 0)) && (
+                      <>
+                        <Menu.Item leftSection={<Icon name="style" size={16} />} onClick={compareDialog.open}>
+                          Compare with my collection
+                        </Menu.Item>
+                        <Menu.Item leftSection={<Icon name="collections_bookmark" size={16} />} onClick={copyToBinderDialog.open}>
+                          Copy cards to a binder
+                        </Menu.Item>
+                      </>
                     )}
                     <Menu.Item component="a" href={`/api/decks/${saved.id}/export`} download leftSection={<Icon name="download" size={16} />}>
                       Export decklist
@@ -737,7 +911,18 @@ function DeckEditor({ saved, onSaved }: { saved: DeckDetail; onSaved: (deck: Dec
         />
       )}
 
-      {comparing && <CompareWithCollection deckId={saved.id} onClose={compareDialog.close} />}
+      {comparing && (
+        <CompareWithCollection
+          deckId={saved.id}
+          onClose={compareDialog.close}
+          onCopyToBinder={() => {
+            compareDialog.close()
+            copyToBinderDialog.open()
+          }}
+        />
+      )}
+
+      {copyingToBinder && <CopyDeckToBinder deckId={saved.id} deckName={draft.name} onClose={copyToBinderDialog.close} />}
 
       <DeleteDeck
         deck={saved}

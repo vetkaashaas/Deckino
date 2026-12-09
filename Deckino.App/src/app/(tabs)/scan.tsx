@@ -70,6 +70,7 @@ import {
 } from '@/recognition/artwork/artwork-recognizer';
 import type { RgbImage } from '@/recognition/artwork/recognition-crop';
 import { identify, type TitleFallback } from '@/recognition/identify';
+import { useTrainingUploadSettings } from '@/api/app-config';
 import { useSignedIn } from '@/api/session';
 import { debugTools, setPreferences, usePreferences } from '@/preferences';
 import { downloadedModel, useModelUpdateStatus } from '@/scan/model-store';
@@ -455,10 +456,13 @@ export default function ScanScreen() {
       .catch((error: unknown) => console.debug('camera: refocus failed', error));
   }, [cameraOn, overlayPoints, seenOracleId, viewSize.width, viewSize.height]);
   const uploadEnabled = useTrainingUploads();
+  const trainingSettings = useTrainingUploadSettings();
   const [uploadStatus, setUploadStatus] = useState('training uploads: none yet');
   const uploadEnabledRef = useRef(uploadEnabled);
   uploadEnabledRef.current = uploadEnabled;
-  const [offerTrainingCapture] = useState(() => createTrainingUploader(setUploadStatus));
+  const trainingSettingsRef = useRef(trainingSettings);
+  trainingSettingsRef.current = trainingSettings;
+  const [offerTrainingCapture] = useState(() => createTrainingUploader(setUploadStatus, () => trainingSettingsRef.current));
   const recognizerRef = useRef<ArtworkRecognizer | null>(null);
   // The card-name reader for frames the artwork model is unsure of; scanning works without it.
   const titleRef = useRef<TitleFallback | null>(null);

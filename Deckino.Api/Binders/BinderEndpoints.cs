@@ -33,6 +33,12 @@ public static class BinderEndpoints
         binders.MapDelete("/{id:guid}/cards/{cardId:guid}", DeleteCardAsync);
         binders.MapPost("/{id:guid}/cards/move", MoveCardsAsync);
 
+        var collection = app.MapGroup("/api/collection").RequireAuthorization();
+        collection.MapGet("/cards", ListCollectionCardsAsync);
+        collection.MapPost("/cards/move", MoveCollectionCardsAsync);
+
+        app.MapPost("/api/decks/{id:guid}/copy-to-binder", CopyDeckToBinderAsync).RequireAuthorization();
+
         app.MapGet("/api/public/binders/{id:guid}", GetPublicAsync);
     }
 
@@ -325,6 +331,271 @@ public static class BinderEndpoints
         return TypedResults.Ok(await DetailAsync(binder, db, ct));
     }
 
+    // Moves cards from any of the user's binders into another binder, all or nothing.
+    private static async Task<Results<Ok<MovedCollectionCards>, NotFound, ValidationProblem>> MoveCollectionCardsAsync(
+        MoveCollectionCardsRequest request, ClaimsPrincipal user, DeckinoDbContext db, CancellationToken ct)
+    {
+        var ownerId = OwnerId(user);
+        var target = request.ToBinderId is { } toId ? await FindAsync(db, toId, user, ct) : null;
+        if (target is null) return TypedResults.NotFound();
+
+        var ids = (request.CardIds ?? []).Distinct().ToList();
+        if (ids.Count is 0 or > MaxCardsPerBinder)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["cardIds"] = [$"Choose 1 to {MaxCardsPerBinder} cards to move."] });
+        }
+
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var owned = await db.BinderCards.AsNoTracking()
+            .Where(c => ids.Contains(c.Id) && db.Binders.Any(b => b.Id == c.BinderId && b.OwnerId == ownerId))
+            .Select(c => new { c.Id, c.BinderId })
+            .ToListAsync(ct);
+        if (owned.Count != ids.Count) return TypedResults.NotFound();
+
+        var toMove = owned.Where(c => c.BinderId != target.Id).ToList();
+        if (toMove.Count == 0) return TypedResults.Ok(new MovedCollectionCards(0, target.Id));
+
+        if (await db.BinderCards.CountAsync(c => c.BinderId == target.Id, ct) + toMove.Count > MaxCardsPerBinder)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["cardIds"] = [$"A binder holds at most {MaxCardsPerBinder} cards."] });
+        }
+
+        var moveIds = toMove.Select(c => c.Id).ToList();
+        var sourceBinderIds = toMove.Select(c => c.BinderId).Distinct().ToList();
+        var now = DateTimeOffset.UtcNow;
+        var moved = await db.BinderCards
+            .Where(c => moveIds.Contains(c.Id) && db.Binders.Any(b => b.Id == c.BinderId && b.OwnerId == ownerId))
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.BinderId, target.Id).SetProperty(c => c.UpdatedAt, now), ct);
+        if (moved != moveIds.Count) return TypedResults.NotFound();
+        await db.Binders
+            .Where(b => b.OwnerId == ownerId && (b.Id == target.Id || sourceBinderIds.Contains(b.Id)))
+            .ExecuteUpdateAsync(s => s.SetProperty(b => b.UpdatedAt, now), ct);
+        await transaction.CommitAsync(ct);
+        return TypedResults.Ok(new MovedCollectionCards(moved, target.Id));
+    }
+
+    // All owned physical cards across all of the user's binders, rolled up by Oracle card for global search and bulk actions.
+    private static async Task<CollectionCardsPage> ListCollectionCardsAsync(
+        ClaimsPrincipal user, DeckinoDbContext db,
+        string? q, Guid? binderId, string? sort, string? dir, string? currency, int? page, int? pageSize,
+        CancellationToken ct)
+    {
+        var ownerId = OwnerId(user);
+        var money = currency == "eur" ? "eur" : "usd";
+        var pageNum = Math.Max(1, page ?? 1);
+        var size = Math.Clamp(pageSize ?? 60, 1, 100);
+
+        var binderNames = await db.Binders.AsNoTracking()
+            .Where(b => b.OwnerId == ownerId)
+            .ToDictionaryAsync(b => b.Id, b => b.Name, ct);
+        if (binderNames.Count == 0 || (binderId is { } onlyBinder && !binderNames.ContainsKey(onlyBinder)))
+        {
+            return new CollectionCardsPage(0, 0, false, []);
+        }
+
+        var binderIds = binderId is { } selected ? new List<Guid> { selected } : binderNames.Keys.ToList();
+        var query = db.BinderCards.AsNoTracking().Where(bc => binderIds.Contains(bc.BinderId));
+
+        var search = q?.Trim();
+        if (!string.IsNullOrEmpty(search))
+        {
+            var escaped = search.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
+            var pattern = $"%{escaped}%";
+            query = query.Where(bc => db.Cards.Any(c =>
+                c.Id == bc.ScryfallId &&
+                (EF.Functions.ILike(c.Name, pattern, "\\") ||
+                 EF.Functions.ILike(c.SetName, pattern, "\\") ||
+                 EF.Functions.ILike(c.SetCode, pattern, "\\"))));
+        }
+
+        var rows = await query.ToListAsync(ct);
+        var totalCards = rows.Count;
+        if (totalCards == 0) return new CollectionCardsPage(0, 0, false, []);
+
+        // Load each distinct printing once instead of duplicating full Card JSONB columns for every copy.
+        var cards = await LoadCardsAsync(db, rows.Select(r => r.ScryfallId), ct);
+        var deckCards = cards.ToDictionary(kv => kv.Key, kv => DeckCard.From(kv.Value));
+        var grouped = rows
+            .GroupBy(r => cards[r.ScryfallId].OracleId)
+            .Select(g =>
+            {
+                var copies = g
+                    .OrderByDescending(r => r.CreatedAt)
+                    .ThenBy(r => binderNames[r.BinderId], StringComparer.OrdinalIgnoreCase)
+                    .Select(r => new CollectionCardCopy(
+                        r.Id,
+                        r.BinderId,
+                        binderNames[r.BinderId],
+                        r.ScryfallId,
+                        Codes.Parse<Finish>(r.Finish),
+                        Codes.Parse<Condition>(r.Condition),
+                        r.Language,
+                        r.Notes,
+                        r.CreatedAt,
+                        r.PurchasePrice,
+                        r.PurchaseCurrency is null ? null : Codes.Parse<Currency>(r.PurchaseCurrency),
+                        deckCards[r.ScryfallId]))
+                    .ToList();
+                var totalValue = g.Sum(r =>
+                {
+                    var price = cards[r.ScryfallId].Price;
+                    return Prices.PriceEndpoints.Price(
+                        r.Finish, money, price.Usd, price.UsdFoil, price.UsdEtched, price.Eur, price.EurFoil) ?? 0;
+                });
+                var repId = copies[0].ScryfallId;
+                var rep = cards[repId];
+                var perBinder = g
+                    .GroupBy(r => r.BinderId)
+                    .Select(bg => new CollectionBinderCount(bg.Key, binderNames[bg.Key], bg.Count()))
+                    .OrderByDescending(b => b.Count)
+                    .ThenBy(b => b.BinderName, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                return new CollectionCardGroup(
+                    g.Key,
+                    rep.Name,
+                    copies.Count,
+                    totalValue,
+                    copies[0].CreatedAt,
+                    deckCards[repId],
+                    perBinder,
+                    copies);
+            });
+
+        var descending = dir == "desc" || (dir is null && sort is "price" or "added");
+        var ordered = sort switch
+        {
+            "price" => descending
+                ? grouped.OrderByDescending(g => g.TotalValue).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+                : grouped.OrderBy(g => g.TotalValue).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase),
+            "added" => descending
+                ? grouped.OrderByDescending(g => g.LatestAddedAt).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+                : grouped.OrderBy(g => g.LatestAddedAt).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase),
+            _ => descending
+                ? grouped.OrderByDescending(g => g.Name, StringComparer.OrdinalIgnoreCase)
+                : grouped.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase),
+        };
+
+        var all = ordered.ToList();
+        var slice = all.Skip((pageNum - 1) * size).Take(size).ToList();
+        var hasMore = pageNum * size < all.Count;
+        return new CollectionCardsPage(totalCards, all.Count, hasMore, slice);
+    }
+
+    // Copies a deck's played cards into a new or existing binder as owned physical copies.
+    private static async Task<Results<Ok<CopiedDeckToBinder>, NotFound, ValidationProblem>> CopyDeckToBinderAsync(
+        Guid id, CopyDeckToBinderRequest request, ClaimsPrincipal user, DeckinoDbContext db, CancellationToken ct)
+    {
+        var ownerId = OwnerId(user);
+        var deck = await db.Decks.AsNoTracking().FirstOrDefaultAsync(d => d.Id == id && d.OwnerId == ownerId, ct);
+        if (deck is null) return TypedResults.NotFound();
+
+        var condition = request.Condition;
+        var language = request.Language ?? "en";
+        if (!Languages.Contains(language))
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["language"] = ["Choose a language."] });
+        }
+
+        Binder? target = null;
+        var createdBinder = false;
+        if (request.BinderId is { } targetId)
+        {
+            target = await FindAsync(db, targetId, user, ct);
+            if (target is null) return TypedResults.NotFound();
+        }
+        else
+        {
+            var newName = (request.NewBinderName ?? deck.Name).Trim();
+            if (newName.Length is 0 or > MaxNameLength) return NameError();
+            var nowNew = DateTimeOffset.UtcNow;
+            target = new Binder { OwnerId = ownerId, Name = newName, CreatedAt = nowNew, UpdatedAt = nowNew };
+            createdBinder = true;
+        }
+
+        // Commander decks leave out the sideboard (maybeboard), matching deck legality and collection comparison.
+        var played = deck.Cards.Commander
+            .Concat(deck.Cards.Mainboard)
+            .Concat(deck.Format == "commander" ? [] : deck.Cards.Sideboard)
+            .ToList();
+        if (played.Count == 0)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["cards"] = ["This deck has no cards to copy."] });
+        }
+
+        var cardsById = await LoadCardsAsync(db, played.Select(e => e.ScryfallId), ct);
+        var toAdd = new List<(Guid ScryfallId, string Finish, int Copies)>();
+        if (request.OnlyMissing)
+        {
+            var oracleIds = cardsById.Values.Select(c => c.OracleId).Distinct().ToList();
+            var owned = await db.BinderCards
+                .Where(bc => db.Binders.Any(b => b.Id == bc.BinderId && b.OwnerId == ownerId))
+                .Join(db.Cards, bc => bc.ScryfallId, c => c.Id, (bc, c) => c.OracleId)
+                .Where(o => oracleIds.Contains(o))
+                .GroupBy(o => o)
+                .Select(g => new { OracleId = g.Key, Count = g.Count() })
+                .ToDictionaryAsync(g => g.OracleId, g => g.Count, ct);
+
+            foreach (var group in played.Where(e => cardsById.ContainsKey(e.ScryfallId)).GroupBy(e => cardsById[e.ScryfallId].OracleId))
+            {
+                var budget = owned.GetValueOrDefault(group.Key);
+                foreach (var entry in group)
+                {
+                    var covered = Math.Min(budget, entry.Quantity);
+                    budget -= covered;
+                    if (entry.Quantity > covered) toAdd.Add((entry.ScryfallId, entry.Finish, entry.Quantity - covered));
+                }
+            }
+        }
+        else
+        {
+            foreach (var entry in played.Where(e => cardsById.ContainsKey(e.ScryfallId)))
+            {
+                toAdd.Add((entry.ScryfallId, entry.Finish, entry.Quantity));
+            }
+        }
+
+        var totalToAdd = toAdd.Sum(x => x.Copies);
+        if (totalToAdd == 0)
+        {
+            return TypedResults.Ok(new CopiedDeckToBinder(request.BinderId ?? Guid.Empty, target.Name, false, 0, []));
+        }
+
+        var existingCount = createdBinder ? 0 : await db.BinderCards.CountAsync(c => c.BinderId == target.Id, ct);
+        if (existingCount + totalToAdd > MaxCardsPerBinder)
+        {
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["cards"] = [$"A binder holds at most {MaxCardsPerBinder} cards."] });
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        if (createdBinder) db.Binders.Add(target);
+        else target.UpdatedAt = now;
+
+        var addedCards = new List<BinderCard>(totalToAdd);
+        foreach (var (scryfallId, finish, copies) in toAdd)
+        {
+            var offered = cardsById[scryfallId].Finishes;
+            var resolvedFinish = offered.Contains(finish) ? finish : offered.FirstOrDefault() ?? "nonfoil";
+            for (var i = 0; i < copies; i++)
+            {
+                var card = new BinderCard
+                {
+                    BinderId = target.Id,
+                    ScryfallId = scryfallId,
+                    Finish = resolvedFinish,
+                    Condition = condition.Code(),
+                    Language = language,
+                    CreatedAt = now,
+                    UpdatedAt = now,
+                };
+                db.BinderCards.Add(card);
+                addedCards.Add(card);
+            }
+        }
+
+        await db.SaveChangesAsync(ct);
+        return TypedResults.Ok(new CopiedDeckToBinder(target.Id, target.Name, createdBinder, addedCards.Count, addedCards.Select(c => c.Id).ToList()));
+    }
+
     // Anyone can read a public binder; a private one is a 404, the same as one that doesn't exist.
     private static async Task<Results<Ok<PublicBinder>, NotFound>> GetPublicAsync(Guid id, DeckinoDbContext db, CancellationToken ct)
     {
@@ -425,6 +696,20 @@ public record RemoveBinderCardsRequest(List<Guid>? CardIds);
 public record AddedBinderCards(BinderDetail Binder, List<Guid> Added);
 public record ImportBinderRequest(string? Name, List<AddBinderCardsRequest?>? Cards);
 public record MoveBinderCardsRequest(List<Guid>? CardIds, Guid? ToBinderId);
+public record MoveCollectionCardsRequest(List<Guid>? CardIds, Guid? ToBinderId);
+public record MovedCollectionCards(int Moved, Guid TargetBinderId);
+public record CopyDeckToBinderRequest(
+    Guid? BinderId = null, string? NewBinderName = null, bool OnlyMissing = false, Condition Condition = Condition.NM, string? Language = null);
+public record CopiedDeckToBinder(Guid BinderId, string BinderName, bool CreatedBinder, int Added, List<Guid> AddedCardIds);
+
+public record CollectionCardsPage(int TotalCards, int TotalUnique, bool HasMore, List<CollectionCardGroup> Cards);
+public record CollectionCardGroup(
+    Guid OracleId, string Name, int Count, decimal TotalValue, DateTimeOffset LatestAddedAt, DeckCard Card,
+    List<CollectionBinderCount> Binders, List<CollectionCardCopy> Copies);
+public record CollectionBinderCount(Guid BinderId, string BinderName, int Count);
+public record CollectionCardCopy(
+    Guid Id, Guid BinderId, string BinderName, Guid ScryfallId, Finish Finish, Condition Condition, string Language, string? Notes,
+    DateTimeOffset CreatedAt, decimal? PurchasePrice, Currency? PurchaseCurrency, DeckCard Card);
 
 public record BinderSummary(Guid Id, string Name, bool IsPublic, bool IsSelling, int CardCount, string? Cover, DateTimeOffset UpdatedAt, decimal Value);
 

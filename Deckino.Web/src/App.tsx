@@ -171,6 +171,7 @@ function Shell() {
         <Route path="/browse" element={<DeckSearch />} />
         <Route path="/playtest" element={<PlaytestPage />} />
         <Route path="/collection" element={<Collection />} />
+        <Route path="/collection/cards" element={<Collection />} />
         <Route path="/collection/prices" element={<Collection />} />
         <Route path="/binders" element={<Navigate to="/collection" replace />} />
         <Route path="/binders/import" element={<ImportPage key="binder" kind="binder" />} />

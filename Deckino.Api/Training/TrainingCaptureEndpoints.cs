@@ -8,6 +8,7 @@ using Deckino.Api.Accounts;
 using Deckino.Api.Data;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
+using Microsoft.EntityFrameworkCore;
 
 namespace Deckino.Api.Training;
 
@@ -27,7 +28,7 @@ public static class TrainingCaptureEndpoints
     public static void MapTrainingCaptureEndpoints(this WebApplication app, TrainingBucket? bucket)
     {
         app.MapPost("/api/training-captures",
-                (HttpContext http, ILoggerFactory logs, CancellationToken ct) => UploadAsync(http, bucket, logs, ct))
+                (HttpContext http, DeckinoDbContext db, ILoggerFactory logs, CancellationToken ct) => UploadAsync(http, db, bucket, logs, ct))
             .RequireAuthorization().RequireRateLimiting(UploadLimit)
             .Accepts<TrainingCapture>("application/json") // read by hand, for its own size limit and answer
             .Produces<StoredCapture>();
@@ -129,7 +130,7 @@ public static class TrainingCaptureEndpoints
     }
 
     private static async Task<IResult> UploadAsync(
-        HttpContext http, TrainingBucket? bucket, ILoggerFactory logs, CancellationToken ct)
+        HttpContext http, DeckinoDbContext db, TrainingBucket? bucket, ILoggerFactory logs, CancellationToken ct)
     {
         if (bucket is null) return Results.NotFound();
 
@@ -146,6 +147,19 @@ public static class TrainingCaptureEndpoints
         }
         if (capture is null) return Results.BadRequest(new { title = "Empty capture." });
         if (Validate(capture) is { } problem) return Results.BadRequest(new { title = problem });
+
+        var settings = TrainingUploadSettings.From(
+            await db.TrainingUploadConfigs.AsNoTracking().FirstOrDefaultAsync(c => c.Id == TrainingUploadConfig.SingletonId, ct));
+        if (!settings.Enabled)
+        {
+            return Results.Ok(new StoredCapture("skipped"));
+        }
+        // Older app builds without live config still upload 100% of locks: filter clear matches here without double-sampling new builds.
+        if (capture.ClientFiltered != true && IsServerClearMatch(capture, settings)
+            && (settings.ClearAuditRate <= 0 || Random.Shared.NextDouble() >= settings.ClearAuditRate))
+        {
+            return Results.Ok(new StoredCapture("skipped"));
+        }
 
         byte[] image;
         try
@@ -199,6 +213,18 @@ public static class TrainingCaptureEndpoints
         await bucket.Client.PutObjectAsync(request, ct);
     }
 
+    private static bool IsServerClearMatch(TrainingCapture capture, TrainingUploadSettings settings)
+    {
+        if (capture.Source is not null || capture.Kind != CaptureKind.Locked) return false;
+        if ((capture.RecognitionMethod ?? Data.RecognitionMethod.Embeddings) != Data.RecognitionMethod.Embeddings) return false;
+        if (capture.Candidates.Count < 2) return false;
+        var best = capture.Candidates[0];
+        var second = capture.Candidates[1];
+        return string.Equals(best.OracleId, capture.PredictedOracleId, StringComparison.OrdinalIgnoreCase)
+            && best.Score >= settings.ClearMatchScore
+            && best.Score - second.Score >= settings.ClearMatchMargin;
+    }
+
     private static string? Validate(TrainingCapture capture)
     {
         if (string.IsNullOrEmpty(capture.ImageJpegBase64)) return "The image is missing.";
@@ -229,7 +255,8 @@ public sealed record TrainingCapture(
     string? PredictedOracleId,
     string? Source = null,
     RecognitionMethod? RecognitionMethod = null, // how the phone found the card
-    string? TitleText = null); // what the card's title read, when it was read
+    string? TitleText = null, // what the card's title read, when it was read
+    bool? ClientFiltered = null); // true when the app already applied live clear-match filtering
 
 public sealed record CapturePoint(double X, double Y);
 

@@ -106,12 +106,12 @@ const styles = StyleSheet.create({
   tabs: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 24,
+    gap: 16,
     marginHorizontal: 20,
     borderBottomWidth: 1,
     borderBottomColor: colors.glassBorder,
   },
   tab: { paddingTop: 8, gap: 8 },
-  label: { fontFamily: fonts.body, fontSize: 16, fontWeight: '600', color: colors.textMuted, paddingHorizontal: 2 },
+  label: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.textMuted, paddingHorizontal: 2 },
   line: { height: 3, borderRadius: 2, marginBottom: -1, experimental_backgroundImage: gradients.brand }, // over the row's own line
 });

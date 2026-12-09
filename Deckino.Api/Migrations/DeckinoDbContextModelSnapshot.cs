@@ -671,6 +671,46 @@ namespace Deckino.Api.Migrations
                     b.ToTable("card_price_snapshots", (string)null);
                 });
 
+            modelBuilder.Entity("Deckino.Api.Training.TrainingUploadConfig", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer")
+                        .HasColumnName("id");
+
+                    b.Property<double>("ClearAuditRate")
+                        .HasColumnType("double precision")
+                        .HasColumnName("clear_audit_rate");
+
+                    b.Property<double>("ClearMatchMargin")
+                        .HasColumnType("double precision")
+                        .HasColumnName("clear_match_margin");
+
+                    b.Property<double>("ClearMatchScore")
+                        .HasColumnType("double precision")
+                        .HasColumnName("clear_match_score");
+
+                    b.Property<double>("CornerDisagreement")
+                        .HasColumnType("double precision")
+                        .HasColumnName("corner_disagreement");
+
+                    b.Property<bool>("Enabled")
+                        .HasColumnType("boolean")
+                        .HasColumnName("enabled");
+
+                    b.Property<int>("SameSubjectIntervalMs")
+                        .HasColumnType("integer")
+                        .HasColumnName("same_subject_interval_ms");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id")
+                        .HasName("pk_training_upload_configs");
+
+                    b.ToTable("training_upload_configs", (string)null);
+                });
+
             modelBuilder.Entity("Deckino.Api.Wishlist.WantedCard", b =>
                 {
                     b.Property<Guid>("Id")

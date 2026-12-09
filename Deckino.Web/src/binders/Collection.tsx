@@ -17,6 +17,7 @@ import { tileGrid } from '../components/Tile'
 import { finishLabels } from '../decks/deck'
 import type * as Api from '../generated'
 import { Wishlist } from '../wishlist/WishlistPage'
+import { AllCards } from './AllCards'
 import { BinderTile } from './BinderTile'
 import type { BinderSummary } from './binder'
 import { CollectionValue } from './CollectionValue'
@@ -62,10 +63,11 @@ export function NewBinder({ label = 'New binder', variant = 'gradient' }: { labe
   )
 }
 
-// The app's Collection tab: the title and value, then Binders (/collection), how your cards' prices moved this week
-// (/collection/prices) and the cards you want (/wishlist).
+// The app's Collection tab: the title and value, then Binders (/collection), All cards (/collection/cards), how your
+// cards' prices moved this week (/collection/prices) and the cards you want (/wishlist).
 const tabs = [
   { to: '/collection', label: 'Binders' },
+  { to: '/collection/cards', label: 'All cards' },
   { to: '/collection/prices', label: 'Prices' },
   { to: '/wishlist', label: 'Wishlist' },
 ]
@@ -73,8 +75,9 @@ export default function Collection() {
   const { account } = useAuth()
   const location = useLocation()
   const path = location.pathname.replace(/\/+$/, '').toLowerCase()
-  const tab = path.endsWith('/prices') ? 'prices' : path.endsWith('/wishlist') ? 'wishlist' : 'binders'
+  const tab = path.endsWith('/prices') ? 'prices' : path.endsWith('/cards') ? 'cards' : path.endsWith('/wishlist') ? 'wishlist' : 'binders'
   const [binders, setBinders] = useState<BinderSummary[] | null>()
+  const [refresh, setRefresh] = useState(0)
   const [currency] = useCurrency()
 
   useEffect(() => {
@@ -82,7 +85,7 @@ export default function Collection() {
     getJson('/api/binders')
       .then(setBinders)
       .catch(() => setBinders(null))
-  }, [account])
+  }, [account, refresh])
 
   if (account === undefined) return null
   if (account === null) return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname)}`} replace />
@@ -110,7 +113,15 @@ export default function Collection() {
 
       <Container size="lg">
         <PageTabs label="Collection" tabs={tabs} />
-        {tab === 'prices' ? <Movers currency={currency} /> : tab === 'wishlist' ? <Wishlist /> : <Binders binders={binders} />}
+        {tab === 'prices' ? (
+          <Movers currency={currency} />
+        ) : tab === 'cards' ? (
+          <AllCards binders={binders} onChanged={() => setRefresh((n) => n + 1)} />
+        ) : tab === 'wishlist' ? (
+          <Wishlist />
+        ) : (
+          <Binders binders={binders} />
+        )}
       </Container>
     </>
   )

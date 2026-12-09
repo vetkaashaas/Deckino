@@ -6,6 +6,7 @@ import { useRouter } from 'expo-router';
 import { useBinders, useCollectionMovers, useCollectionPrices, type BinderSummary } from '@/api/binders';
 import { useWishlist } from '@/api/wishlist';
 import { useSignedIn } from '@/api/session';
+import { AllCardsList } from '@/components/all-cards';
 import { formatPrice } from '@/components/card-visuals';
 import { CollectionValue, WishlistRow } from '@/components/collection-summary';
 import { Icon } from '@/components/icon';
@@ -72,7 +73,7 @@ function Binders() {
         </View>
       )}
       <PagerTabs>
-        {['Binders', 'Prices'].map((label, at) => (
+        {['Binders', 'All cards', 'Prices'].map((label, at) => (
           <PagerTab key={label} label={label} at={at} selected={page === at} x={position.x} onPress={() => setPage(at)} />
         ))}
         {page === 0 && !empty ? (
@@ -111,6 +112,7 @@ function Binders() {
             </View>
           }
         />
+        <AllCardsList currency={currency} />
         <Movers currency={currency} />
       </Pager>
     </>

@@ -145,25 +145,36 @@ function Collection({ deck }: { deck: DeckDetail }) {
 
   return (
     <View style={styles.collection}>
-      <Icon name="collections_bookmark" size={20} tintColor={colors.lavender} />
-      <Text style={[type.body, styles.owned]}>
-        {missing === 0 ? 'You have every card' : `You have ${owned} of ${owned + missing}`}
-      </Text>
-      {missing > 0 ? (
+      <View style={styles.collectionTop}>
+        <Icon name="collections_bookmark" size={20} tintColor={colors.lavender} />
+        <Text style={[type.body, styles.owned]}>
+          {missing === 0 ? 'You have every card' : `You have ${owned} of ${owned + missing}`}
+        </Text>
+      </View>
+      <View style={styles.collectionActions}>
+        {missing > 0 ? (
+          <Pressable
+            // Asks first: a stray tap could add a hundred cards, too many to pick out again if the toast's Undo is missed.
+            onPress={() =>
+              showDialog(`Add ${cardCount(missing)} to your wishlist?`, "The cards from this deck that aren't in your binders.", [
+                { text: 'Cancel', style: 'cancel' },
+                { text: 'Add', onPress: () => void add() },
+              ])
+            }
+            accessibilityRole="button"
+            hitSlop={8}
+          >
+            <Text style={styles.link}>Add {missing} to wishlist</Text>
+          </Pressable>
+        ) : null}
         <Pressable
-          // Asks first: a stray tap could add a hundred cards, too many to pick out again if the toast's Undo is missed.
-          onPress={() =>
-            showDialog(`Add ${cardCount(missing)} to your wishlist?`, "The cards from this deck that aren't in your binders.", [
-              { text: 'Cancel', style: 'cancel' },
-              { text: 'Add', onPress: () => void add() },
-            ])
-          }
+          onPress={() => router.push({ pathname: '/deck/[id]/copy-to-binder', params: { id: deck.id } })}
           accessibilityRole="button"
           hitSlop={8}
         >
-          <Text style={styles.link}>Add {missing} to wishlist</Text>
+          <Text style={styles.link}>Copy to binder</Text>
         </Pressable>
-      ) : null}
+      </View>
     </View>
   );
 }
@@ -173,9 +184,6 @@ const styles = StyleSheet.create({
   list: { padding: 20, gap: 4 },
   header: { gap: 12, marginBottom: 4 },
   collection: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    alignItems: 'center',
     gap: 10,
     padding: 14,
     borderRadius: radius.md,
@@ -183,7 +191,9 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.glassBorder,
   },
-  owned: { flexGrow: 1, flexShrink: 1, minWidth: 150 },
+  collectionTop: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  collectionActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 16 },
+  owned: { flex: 1 },
   link: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.lavender },
   hint: { color: colors.textMuted, paddingVertical: 8 },
   flex: { flex: 1 },

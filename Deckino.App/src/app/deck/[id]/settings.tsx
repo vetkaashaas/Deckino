@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Share, StyleSheet, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 
-import { changeDeck, deleteDeck, exportDeck, publicDeckUrl, setDeckPublic, useDeck } from '@/api/decks';
+import { changeDeck, deleteDeck, exportDeck, playedCount, publicDeckUrl, setDeckPublic, useDeck } from '@/api/decks';
 import { showDialog } from '@/components/dialog';
 import { Field, FormMessage, FormScreen, useSubmit } from '@/components/form';
 import { FormatChoice } from '@/components/format-choice';
@@ -75,6 +75,13 @@ export default function DeckSettingsScreen() {
           detail="A text file Arena, MTGO and deck builders read"
           onPress={() => void attempt(async () => shareFile(fileName(deck.name, 'txt'), await exportDeck(id), 'text/plain'))}
         />
+        {playedCount(deck) > 0 || (deck.format !== 'commander' && deck.sideboard.length > 0) ? (
+          <ListRow
+            title="Copy cards to a binder"
+            detail="Add this deck’s cards as physical copies you own"
+            onPress={() => router.push({ pathname: '/deck/[id]/copy-to-binder', params: { id } })}
+          />
+        ) : null}
       </View>
       <View style={styles.panel}>
         <ListRow title="Delete deck" danger onPress={confirmDelete} />

@@ -427,6 +427,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/decks/{id}/copy-to-binder": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CopyDeckToBinderRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CopiedDeckToBinder"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/public/binders/{id}": {
         parameters: {
             query?: never;
@@ -2151,6 +2208,63 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/decks/{id}/cards/add": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AddDeckCardsRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DeckDetail"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/binders": {
         parameters: {
             query?: never;
@@ -2694,6 +2808,104 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/collection/cards": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    q?: string;
+                    binderId?: string;
+                    sort?: string;
+                    dir?: string;
+                    currency?: string;
+                    page?: number;
+                    pageSize?: number;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["CollectionCardsPage"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/collection/cards/move": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["MoveCollectionCardsRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["MovedCollectionCards"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                    };
+                };
+                /** @description Not Found */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/wishlist": {
         parameters: {
             query?: never;
@@ -3129,6 +3341,73 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/training-uploads": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TrainingUploadSettings"];
+                    };
+                };
+            };
+        };
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SaveTrainingUploadSettingsRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TrainingUploadSettings"];
+                    };
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3160,6 +3439,9 @@ export interface components {
              * @default 1
              */
             copies: number;
+        };
+        AddDeckCardsRequest: {
+            cards: null | components["schemas"]["DeckEntryRequest"][];
         };
         AddedBinderCards: {
             binder: components["schemas"]["BinderDetail"];
@@ -3194,6 +3476,7 @@ export interface components {
         AppConfigResponse: {
             minimumVersion: string;
             googleClientId: null | string;
+            trainingUploads: components["schemas"]["TrainingUploadSettings"];
         };
         AppliedChange: {
             /** Format: uuid */
@@ -3399,6 +3682,54 @@ export interface components {
         ChangeUsernameRequest: {
             username: null | string;
         };
+        CollectionBinderCount: {
+            /** Format: uuid */
+            binderId: string;
+            binderName: string;
+            /** Format: int32 */
+            count: number;
+        };
+        CollectionCardCopy: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            binderId: string;
+            binderName: string;
+            /** Format: uuid */
+            scryfallId: string;
+            finish: components["schemas"]["Finish"];
+            condition: components["schemas"]["Condition"];
+            language: string;
+            notes: null | string;
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: double */
+            purchasePrice: null | number;
+            purchaseCurrency: null | components["schemas"]["Currency"];
+            card: components["schemas"]["DeckCard"];
+        };
+        CollectionCardGroup: {
+            /** Format: uuid */
+            oracleId: string;
+            name: string;
+            /** Format: int32 */
+            count: number;
+            /** Format: double */
+            totalValue: number;
+            /** Format: date-time */
+            latestAddedAt: string;
+            card: components["schemas"]["DeckCard"];
+            binders: components["schemas"]["CollectionBinderCount"][];
+            copies: components["schemas"]["CollectionCardCopy"][];
+        };
+        CollectionCardsPage: {
+            /** Format: int32 */
+            totalCards: number;
+            /** Format: int32 */
+            totalUnique: number;
+            hasMore: boolean;
+            cards: components["schemas"]["CollectionCardGroup"][];
+        };
         CollectionPrices: {
             currency: components["schemas"]["Currency"];
             /** Format: double */
@@ -3444,8 +3775,29 @@ export interface components {
             missingPrintings: components["schemas"]["MissingPrinting"][];
             card: components["schemas"]["DeckCard"];
         };
-        /** @enum {unknown} */
+        /**
+         * @default NM
+         * @enum {unknown}
+         */
         Condition: "NM" | "LP" | "MP" | "HP" | "DMG";
+        CopiedDeckToBinder: {
+            /** Format: uuid */
+            binderId: string;
+            binderName: string;
+            createdBinder: boolean;
+            /** Format: int32 */
+            added: number;
+            addedCardIds: string[];
+        };
+        CopyDeckToBinderRequest: {
+            /** Format: uuid */
+            binderId?: null | string;
+            newBinderName?: null | string;
+            /** @default false */
+            onlyMissing: boolean;
+            condition?: components["schemas"]["Condition"];
+            language?: null | string;
+        };
         /** @enum {unknown} */
         Currency: "usd" | "eur";
         DeckCard: {
@@ -3620,6 +3972,17 @@ export interface components {
             /** Format: uuid */
             toBinderId: null | string;
         };
+        MoveCollectionCardsRequest: {
+            cardIds: null | string[];
+            /** Format: uuid */
+            toBinderId: null | string;
+        };
+        MovedCollectionCards: {
+            /** Format: int32 */
+            moved: number;
+            /** Format: uuid */
+            targetBinderId: string;
+        };
         MoverPage: {
             currency: components["schemas"]["Currency"];
             movers: components["schemas"]["PriceMover"][];
@@ -3767,6 +4130,19 @@ export interface components {
             format?: null | string;
             cards?: null | components["schemas"]["DeckCardsRequest"];
         };
+        SaveTrainingUploadSettingsRequest: {
+            enabled: boolean;
+            /** Format: double */
+            clearMatchScore: number;
+            /** Format: double */
+            clearMatchMargin: number;
+            /** Format: double */
+            clearAuditRate: number;
+            /** Format: double */
+            cornerDisagreement: number;
+            /** Format: int32 */
+            sameSubjectIntervalMs: number;
+        };
         SetSummary: {
             code: string;
             name: string;
@@ -3789,6 +4165,22 @@ export interface components {
             source?: null | string;
             recognitionMethod?: null | components["schemas"]["RecognitionMethod"];
             titleText?: null | string;
+            clientFiltered?: null | boolean;
+        };
+        TrainingUploadSettings: {
+            enabled: boolean;
+            /** Format: double */
+            clearMatchScore: number;
+            /** Format: double */
+            clearMatchMargin: number;
+            /** Format: double */
+            clearAuditRate: number;
+            /** Format: double */
+            cornerDisagreement: number;
+            /** Format: int32 */
+            sameSubjectIntervalMs: number;
+            /** Format: date-time */
+            updatedAt?: null | string;
         };
         VisibilityRequest: {
             isPublic: boolean;
@@ -3831,6 +4223,7 @@ export interface components {
 export type AccessTokenResponse = components['schemas']['AccessTokenResponse'];
 export type AccountResponse = components['schemas']['AccountResponse'];
 export type AddBinderCardsRequest = components['schemas']['AddBinderCardsRequest'];
+export type AddDeckCardsRequest = components['schemas']['AddDeckCardsRequest'];
 export type AddedBinderCards = components['schemas']['AddedBinderCards'];
 export type AddedToWishlist = components['schemas']['AddedToWishlist'];
 export type AddManyBinderCardsRequest = components['schemas']['AddManyBinderCardsRequest'];
@@ -3857,10 +4250,16 @@ export type CatalogueRun = components['schemas']['CatalogueRun'];
 export type CatalogueStatus = components['schemas']['CatalogueStatus'];
 export type ChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
 export type ChangeUsernameRequest = components['schemas']['ChangeUsernameRequest'];
+export type CollectionBinderCount = components['schemas']['CollectionBinderCount'];
+export type CollectionCardCopy = components['schemas']['CollectionCardCopy'];
+export type CollectionCardGroup = components['schemas']['CollectionCardGroup'];
+export type CollectionCardsPage = components['schemas']['CollectionCardsPage'];
 export type CollectionPrices = components['schemas']['CollectionPrices'];
 export type CommanderCard = components['schemas']['CommanderCard'];
 export type ComparisonCard = components['schemas']['ComparisonCard'];
 export type Condition = components['schemas']['Condition'];
+export type CopiedDeckToBinder = components['schemas']['CopiedDeckToBinder'];
+export type CopyDeckToBinderRequest = components['schemas']['CopyDeckToBinderRequest'];
 export type Currency = components['schemas']['Currency'];
 export type DeckCard = components['schemas']['DeckCard'];
 export type DeckCardsRequest = components['schemas']['DeckCardsRequest'];
@@ -3886,6 +4285,8 @@ export type MissingPrinting = components['schemas']['MissingPrinting'];
 export type ModelRelease = components['schemas']['ModelRelease'];
 export type ModelReleaseFile = components['schemas']['ModelReleaseFile'];
 export type MoveBinderCardsRequest = components['schemas']['MoveBinderCardsRequest'];
+export type MoveCollectionCardsRequest = components['schemas']['MoveCollectionCardsRequest'];
+export type MovedCollectionCards = components['schemas']['MovedCollectionCards'];
 export type MoverPage = components['schemas']['MoverPage'];
 export type NoCardCapture = components['schemas']['NoCardCapture'];
 export type Ownership = components['schemas']['Ownership'];
@@ -3906,10 +4307,12 @@ export type RemoveBinderCardsRequest = components['schemas']['RemoveBinderCardsR
 export type ResetPasswordRequest = components['schemas']['ResetPasswordRequest'];
 export type SaveBinderRequest = components['schemas']['SaveBinderRequest'];
 export type SaveDeckRequest = components['schemas']['SaveDeckRequest'];
+export type SaveTrainingUploadSettingsRequest = components['schemas']['SaveTrainingUploadSettingsRequest'];
 export type SetSummary = components['schemas']['SetSummary'];
 export type StoredCapture = components['schemas']['StoredCapture'];
 export type TokensRequest = components['schemas']['TokensRequest'];
 export type TrainingCapture = components['schemas']['TrainingCapture'];
+export type TrainingUploadSettings = components['schemas']['TrainingUploadSettings'];
 export type VisibilityRequest = components['schemas']['VisibilityRequest'];
 export type WantedCardDetail = components['schemas']['WantedCardDetail'];
 export type WantedCardRequest = components['schemas']['WantedCardRequest'];

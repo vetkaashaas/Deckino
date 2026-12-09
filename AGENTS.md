@@ -14,7 +14,7 @@ and the website: `STYLEGUIDE.md`.
 ## Local services
 
 - Local infrastructure (databases etc.) runs in Docker containers, one `docker run` each.
-  Don't install services natively, and don't add Docker Compose.
+  Don't install services natively, and don't add Docker Compose. If Docker Desktop (or the `pg17` container) isn't running, you may start it yourself.
 - PostgreSQL for Deckino.Api: the `pg17` container on port 25432, user `postgres` (dev db `deckino`, E2E db
   `deckino_e2e`, both created on API startup).
 

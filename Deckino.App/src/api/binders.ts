@@ -26,6 +26,9 @@ export type BinderCard = Api.BinderCardDetail;
 export type BinderDetail = Api.BinderDetail;
 export type PriceMover = Api.PriceMover;
 export type CollectionPrices = Api.CollectionPrices;
+export type CollectionCardGroup = Api.CollectionCardGroup;
+export type CollectionCardCopy = Api.CollectionCardCopy;
+export type CopiedDeckToBinder = Api.CopiedDeckToBinder;
 
 /** What a copy is: the printing and how the user holds it, as the API's request for one (notes: the website's). */
 export type CopyValues = Pick<BinderCard, 'scryfallId' | 'finish' | 'condition' | 'language'> &
@@ -58,6 +61,34 @@ export function useCollectionMovers(currency: Currency) {
   return useInfiniteQuery({
     queryKey: ['collection-prices', 'movers', currency],
     queryFn: ({ pageParam, signal }) => getJson(`/api/collection/movers?currency=${currency}&page=${pageParam}`, signal),
+    initialPageParam: 1,
+    getNextPageParam: (last, _all, page) => (last.hasMore ? page + 1 : undefined),
+    enabled: useSignedIn(),
+  });
+}
+
+/** Every physical card across all binders, rolled up by Oracle card, paged and filtered server-side. */
+export function useCollectionCards({
+  currency,
+  q = '',
+  sort = 'name',
+  dir = 'asc',
+  binderId,
+}: {
+  currency: Currency;
+  q?: string;
+  sort?: 'name' | 'price' | 'added';
+  dir?: 'asc' | 'desc';
+  binderId?: string;
+}) {
+  return useInfiniteQuery({
+    queryKey: ['collection-cards', currency, q, sort, dir, binderId ?? ''],
+    queryFn: ({ pageParam, signal }) => {
+      const params = new URLSearchParams({ currency, sort, dir, page: String(pageParam), pageSize: '60' });
+      if (q) params.set('q', q);
+      if (binderId) params.set('binderId', binderId);
+      return getJson(`/api/collection/cards?${params.toString()}`, signal);
+    },
     initialPageParam: 1,
     getNextPageParam: (last, _all, page) => (last.hasMore ? page + 1 : undefined),
     enabled: useSignedIn(),
@@ -174,6 +205,7 @@ export function sortGroups(groups: CardGroup[], sort: BinderSort, descending: bo
 function changed(binder: BinderDetail): BinderDetail {
   queryClient.setQueryData(['binder', binder.id], binder);
   void queryClient.invalidateQueries({ queryKey: ['binders'] });
+  void queryClient.invalidateQueries({ queryKey: ['collection-cards'] });
   void queryClient.invalidateQueries({ queryKey: ['collection-prices'] });
   // What you own changed: decks' comparisons need to refetch.
   void queryClient.invalidateQueries({ queryKey: ['deck-comparison'] });
@@ -183,7 +215,9 @@ function changed(binder: BinderDetail): BinderDetail {
 function forgotten(id: string) {
   queryClient.removeQueries({ queryKey: ['binder', id] });
   void queryClient.invalidateQueries({ queryKey: ['binders'] });
+  void queryClient.invalidateQueries({ queryKey: ['collection-cards'] });
   void queryClient.invalidateQueries({ queryKey: ['collection-prices'] });
+  void queryClient.invalidateQueries({ queryKey: ['deck-comparison'] });
 }
 
 export async function createBinder(name: string): Promise<BinderDetail> {
@@ -223,6 +257,25 @@ export async function moveCards(binderId: string, cardIds: string[], toBinderId:
   );
   void queryClient.invalidateQueries({ queryKey: ['binder', toBinderId] });
   return binder;
+}
+
+export async function moveCollectionCards(cardIds: string[], toBinderId: string) {
+  const result = await send('POST', '/api/collection/cards/move', { body: { cardIds, toBinderId } });
+  void queryClient.invalidateQueries({ queryKey: ['binders'] });
+  void queryClient.invalidateQueries({ queryKey: ['binder'] });
+  void queryClient.invalidateQueries({ queryKey: ['collection-cards'] });
+  void queryClient.invalidateQueries({ queryKey: ['collection-prices'] });
+  return result;
+}
+
+export async function copyDeckToBinder(deckId: string, body: Api.CopyDeckToBinderRequest): Promise<CopiedDeckToBinder> {
+  const result = await send('POST', `/api/decks/${deckId}/copy-to-binder`, { body });
+  void queryClient.invalidateQueries({ queryKey: ['binders'] });
+  void queryClient.invalidateQueries({ queryKey: ['binder'] });
+  void queryClient.invalidateQueries({ queryKey: ['collection-cards'] });
+  void queryClient.invalidateQueries({ queryKey: ['collection-prices'] });
+  void queryClient.invalidateQueries({ queryKey: ['deck-comparison'] });
+  return result;
 }
 
 export const publicBinderUrl = (id: string) => `https://deckino.com/binder/${id}`;

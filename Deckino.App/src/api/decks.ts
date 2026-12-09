@@ -105,6 +105,10 @@ export async function setDeckPublic(id: string, isPublic: boolean) {
   return changed(await send('PUT', `/api/decks/${id}/visibility`, { body: { isPublic } }));
 }
 
+export async function addCardsToDeck(id: string, cards: EntryRequest[]): Promise<DeckDetail> {
+  return changed(await send('POST', `/api/decks/${id}/cards/add`, { body: { cards } }));
+}
+
 // The API saves a whole deck at a time. Changes go one after another, each made to the deck as the last save left
 // it, so quick taps can't undo each other.
 const queues = new Map<string, Promise<unknown>>();

@@ -1,3 +1,7 @@
+using Deckino.Api.Data;
+using Deckino.Api.Training;
+using Microsoft.EntityFrameworkCore;
+
 namespace Deckino.Api.Hosting;
 
 // What the mobile app needs to know before anything else.
@@ -23,9 +27,15 @@ public static class AppConfig
         // old app uses is finally removed.
         // GoogleClientId: the website's Google client, which the app names as its serverClientId so Google's ID token
         // is for it (ExternalLogins.GoogleTokenAsync). Null when Google sign-in isn't set up: the app hides its button.
-        app.MapGet("/api/app/config", (IConfiguration configuration) =>
-            new AppConfigResponse(configuration["App:MinimumVersion"] ?? "0.0.0",
-                configuration["Authentication:Google:ClientId"] is { Length: > 0 } google ? google : null));
+        app.MapGet("/api/app/config", async (IConfiguration configuration, DeckinoDbContext db, CancellationToken ct) =>
+        {
+            var training = await db.TrainingUploadConfigs.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == TrainingUploadConfig.SingletonId, ct);
+            return new AppConfigResponse(
+                configuration["App:MinimumVersion"] ?? "0.0.0",
+                configuration["Authentication:Google:ClientId"] is { Length: > 0 } google ? google : null,
+                TrainingUploadSettings.From(training));
+        });
 
         // Android App Links: the app may open deckino.com links when it is signed with one of these keys (Railway
         // variable App__AndroidCertFingerprints, SHA-256 fingerprints separated by commas). None set: no app may.
@@ -80,4 +90,5 @@ public static class AppConfig
     }
 }
 
-public record AppConfigResponse(string MinimumVersion, string? GoogleClientId);
+public record AppConfigResponse(string MinimumVersion, string? GoogleClientId, TrainingUploadSettings TrainingUploads);
+public record MinimumVersionRequest(string MinimumVersion);

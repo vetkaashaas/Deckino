@@ -403,6 +403,59 @@
         }
       }
     },
+    "/api/decks/{id}/copy-to-binder": {
+      "post": {
+        "tags": [
+          "BinderEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CopyDeckToBinderRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CopiedDeckToBinder"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/public/binders/{id}": {
       "get": {
         "tags": [
@@ -1712,6 +1765,59 @@
         }
       }
     },
+    "/api/decks/{id}/cards/add": {
+      "post": {
+        "tags": [
+          "DeckEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddDeckCardsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeckDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/binders": {
       "get": {
         "tags": [
@@ -2241,6 +2347,121 @@
         }
       }
     },
+    "/api/collection/cards": {
+      "get": {
+        "tags": [
+          "BinderEndpoints"
+        ],
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "binderId",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dir",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "currency",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionCardsPage"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/collection/cards/move": {
+      "post": {
+        "tags": [
+          "BinderEndpoints"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveCollectionCardsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MovedCollectionCards"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not Found"
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/wishlist": {
       "get": {
         "tags": [
@@ -2580,6 +2801,62 @@
           }
         }
       }
+    },
+    "/api/admin/training-uploads": {
+      "get": {
+        "tags": [
+          "AdminEndpoints"
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrainingUploadSettings"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "AdminEndpoints"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveTrainingUploadSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrainingUploadSettings"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2675,6 +2952,23 @@
             "type": "integer",
             "format": "int32",
             "default": 1
+          }
+        }
+      },
+      "AddDeckCardsRequest": {
+        "required": [
+          "cards"
+        ],
+        "type": "object",
+        "properties": {
+          "cards": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/DeckEntryRequest"
+            }
           }
         }
       },
@@ -2803,7 +3097,8 @@
       "AppConfigResponse": {
         "required": [
           "minimumVersion",
-          "googleClientId"
+          "googleClientId",
+          "trainingUploads"
         ],
         "type": "object",
         "properties": {
@@ -2815,6 +3110,9 @@
               "null",
               "string"
             ]
+          },
+          "trainingUploads": {
+            "$ref": "#/components/schemas/TrainingUploadSettings"
           }
         }
       },
@@ -3686,6 +3984,177 @@
           }
         }
       },
+      "CollectionBinderCount": {
+        "required": [
+          "binderId",
+          "binderName",
+          "count"
+        ],
+        "type": "object",
+        "properties": {
+          "binderId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "binderName": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "CollectionCardCopy": {
+        "required": [
+          "id",
+          "binderId",
+          "binderName",
+          "scryfallId",
+          "finish",
+          "condition",
+          "language",
+          "notes",
+          "createdAt",
+          "purchasePrice",
+          "purchaseCurrency",
+          "card"
+        ],
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "binderId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "binderName": {
+            "type": "string"
+          },
+          "scryfallId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "finish": {
+            "$ref": "#/components/schemas/Finish"
+          },
+          "condition": {
+            "$ref": "#/components/schemas/Condition"
+          },
+          "language": {
+            "type": "string"
+          },
+          "notes": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "purchasePrice": {
+            "type": [
+              "null",
+              "number"
+            ],
+            "format": "double"
+          },
+          "purchaseCurrency": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/Currency"
+              }
+            ]
+          },
+          "card": {
+            "$ref": "#/components/schemas/DeckCard"
+          }
+        }
+      },
+      "CollectionCardGroup": {
+        "required": [
+          "oracleId",
+          "name",
+          "count",
+          "totalValue",
+          "latestAddedAt",
+          "card",
+          "binders",
+          "copies"
+        ],
+        "type": "object",
+        "properties": {
+          "oracleId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "totalValue": {
+            "type": "number",
+            "format": "double"
+          },
+          "latestAddedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "card": {
+            "$ref": "#/components/schemas/DeckCard"
+          },
+          "binders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CollectionBinderCount"
+            }
+          },
+          "copies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CollectionCardCopy"
+            }
+          }
+        }
+      },
+      "CollectionCardsPage": {
+        "required": [
+          "totalCards",
+          "totalUnique",
+          "hasMore",
+          "cards"
+        ],
+        "type": "object",
+        "properties": {
+          "totalCards": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "totalUnique": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "hasMore": {
+            "type": "boolean"
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CollectionCardGroup"
+            }
+          }
+        }
+      },
       "CollectionPrices": {
         "required": [
           "currency",
@@ -3822,7 +4291,72 @@
           "MP",
           "HP",
           "DMG"
-        ]
+        ],
+        "default": "NM"
+      },
+      "CopiedDeckToBinder": {
+        "required": [
+          "binderId",
+          "binderName",
+          "createdBinder",
+          "added",
+          "addedCardIds"
+        ],
+        "type": "object",
+        "properties": {
+          "binderId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "binderName": {
+            "type": "string"
+          },
+          "createdBinder": {
+            "type": "boolean"
+          },
+          "added": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "addedCardIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      },
+      "CopyDeckToBinderRequest": {
+        "type": "object",
+        "properties": {
+          "binderId": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "uuid"
+          },
+          "newBinderName": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "onlyMissing": {
+            "type": "boolean",
+            "default": false
+          },
+          "condition": {
+            "$ref": "#/components/schemas/Condition"
+          },
+          "language": {
+            "type": [
+              "null",
+              "string"
+            ]
+          }
+        }
       },
       "Currency": {
         "enum": [
@@ -4569,6 +5103,49 @@
           }
         }
       },
+      "MoveCollectionCardsRequest": {
+        "required": [
+          "cardIds",
+          "toBinderId"
+        ],
+        "type": "object",
+        "properties": {
+          "cardIds": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "toBinderId": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "uuid"
+          }
+        }
+      },
+      "MovedCollectionCards": {
+        "required": [
+          "moved",
+          "targetBinderId"
+        ],
+        "type": "object",
+        "properties": {
+          "moved": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "targetBinderId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
       "MoverPage": {
         "required": [
           "currency",
@@ -5164,6 +5741,42 @@
           }
         }
       },
+      "SaveTrainingUploadSettingsRequest": {
+        "required": [
+          "enabled",
+          "clearMatchScore",
+          "clearMatchMargin",
+          "clearAuditRate",
+          "cornerDisagreement",
+          "sameSubjectIntervalMs"
+        ],
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "clearMatchScore": {
+            "type": "number",
+            "format": "double"
+          },
+          "clearMatchMargin": {
+            "type": "number",
+            "format": "double"
+          },
+          "clearAuditRate": {
+            "type": "number",
+            "format": "double"
+          },
+          "cornerDisagreement": {
+            "type": "number",
+            "format": "double"
+          },
+          "sameSubjectIntervalMs": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "SetSummary": {
         "required": [
           "code",
@@ -5288,6 +5901,55 @@
               "null",
               "string"
             ]
+          },
+          "clientFiltered": {
+            "type": [
+              "null",
+              "boolean"
+            ]
+          }
+        }
+      },
+      "TrainingUploadSettings": {
+        "required": [
+          "enabled",
+          "clearMatchScore",
+          "clearMatchMargin",
+          "clearAuditRate",
+          "cornerDisagreement",
+          "sameSubjectIntervalMs"
+        ],
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "clearMatchScore": {
+            "type": "number",
+            "format": "double"
+          },
+          "clearMatchMargin": {
+            "type": "number",
+            "format": "double"
+          },
+          "clearAuditRate": {
+            "type": "number",
+            "format": "double"
+          },
+          "cornerDisagreement": {
+            "type": "number",
+            "format": "double"
+          },
+          "sameSubjectIntervalMs": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "updatedAt": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "date-time"
           }
         }
       },

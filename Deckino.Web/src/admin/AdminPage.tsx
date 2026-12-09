@@ -1,11 +1,11 @@
-import { Alert, Badge, Button, Container, CopyButton, Group, Stack, Table, Text, Title } from '@mantine/core'
+import { Alert, Badge, Button, Container, CopyButton, Group, NumberInput, Paper, SimpleGrid, Stack, Switch, Table, Text, Title } from '@mantine/core'
 import { notifications } from '@mantine/notifications'
 import { useCallback, useEffect, useState } from 'react'
 import { Navigate, useLocation } from 'react-router'
 import { getJson, sendJson } from '../api'
 import { useAuth } from '../account/auth'
 import { ArtHeader } from '../components/ArtHeader'
-import type { AdminBetaStatus, CatalogueStatus } from '../generated'
+import type { AdminBetaStatus, CatalogueStatus, TrainingUploadSettings } from '../generated'
 
 const time = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : '—')
 
@@ -23,11 +23,201 @@ export default function AdminPage() {
       </ArtHeader>
       <Container size="lg" pb="xl">
         <Stack gap="xl">
+          <TrainingUploads />
           <AndroidBeta />
           <Catalogue />
         </Stack>
       </Container>
     </>
+  )
+}
+
+type TrainingDraft = {
+  enabled: boolean
+  clearMatchScore: number | ''
+  clearMatchMargin: number | ''
+  clearAuditPercent: number | ''
+  cornerDisagreement: number | ''
+  sameSubjectSeconds: number | ''
+}
+
+const toDraft = (s: Omit<TrainingUploadSettings, 'updatedAt'>): TrainingDraft => ({
+  enabled: s.enabled,
+  clearMatchScore: s.clearMatchScore,
+  clearMatchMargin: s.clearMatchMargin,
+  clearAuditPercent: Math.round(s.clearAuditRate * 1000) / 10,
+  cornerDisagreement: s.cornerDisagreement,
+  sameSubjectSeconds: Math.round((s.sameSubjectIntervalMs / 1000) * 10) / 10,
+})
+
+const defaultTrainingUploads: Omit<TrainingUploadSettings, 'updatedAt'> = {
+  enabled: true,
+  clearMatchScore: 0.58,
+  clearMatchMargin: 0.15,
+  clearAuditRate: 0.01,
+  cornerDisagreement: 0.02,
+  sameSubjectIntervalMs: 5000,
+}
+
+const numOrEmpty = (v: number | string): number | '' => (typeof v === 'number' ? v : '')
+
+function TrainingUploads() {
+  const [saved, setSaved] = useState<TrainingUploadSettings>()
+  const [draft, setDraft] = useState<TrainingDraft>(() => toDraft(defaultTrainingUploads))
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string>()
+
+  const load = useCallback(
+    () =>
+      getJson('/api/admin/training-uploads')
+        .then((next) => {
+          setSaved(next)
+          setDraft(toDraft(next))
+          setError(undefined)
+        })
+        .catch((e: Error) => setError(e.message)),
+    [],
+  )
+  useEffect(() => void load(), [load])
+
+  const complete =
+    draft.clearMatchScore !== '' &&
+    draft.clearMatchMargin !== '' &&
+    draft.clearAuditPercent !== '' &&
+    draft.cornerDisagreement !== '' &&
+    draft.sameSubjectSeconds !== ''
+
+  const payload = complete
+    ? {
+        enabled: draft.enabled,
+        clearMatchScore: draft.clearMatchScore as number,
+        clearMatchMargin: draft.clearMatchMargin as number,
+        clearAuditRate: Math.round((draft.clearAuditPercent as number) * 100) / 10000,
+        cornerDisagreement: draft.cornerDisagreement as number,
+        sameSubjectIntervalMs: Math.round((draft.sameSubjectSeconds as number) * 1000),
+      }
+    : null
+
+  const dirty =
+    saved !== undefined &&
+    payload !== null &&
+    (payload.enabled !== saved.enabled ||
+      payload.clearMatchScore !== saved.clearMatchScore ||
+      payload.clearMatchMargin !== saved.clearMatchMargin ||
+      payload.clearAuditRate !== saved.clearAuditRate ||
+      payload.cornerDisagreement !== saved.cornerDisagreement ||
+      payload.sameSubjectIntervalMs !== saved.sameSubjectIntervalMs)
+
+  async function save() {
+    if (!payload) return
+    setSaving(true)
+    setError(undefined)
+    try {
+      const next = await sendJson('PUT', '/api/admin/training-uploads', payload)
+      setSaved(next)
+      setDraft(toDraft(next))
+      notifications.show({ color: 'success', message: 'Training upload settings saved.' })
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Stack gap="md" component="section" aria-label="Scanner training uploads">
+      <div>
+        <Title order={2}>Scanner training uploads</Title>
+        <Text c="dimmed" size="sm">
+          Controls which scans opted-in phones upload (enforced immediately on the server for all app builds, and cached 15 min on newer builds via /api/app/config).
+          Unidentified cards, OCR title fallbacks and corner disagreements always upload while enabled.
+          {saved?.updatedAt ? ` Last saved ${time(saved.updatedAt)}.` : ' Using defaults.'}
+        </Text>
+      </div>
+      {error && (
+        <Alert color="danger" role="alert">
+          {error}
+        </Alert>
+      )}
+      <Paper withBorder p="lg" radius="md">
+        <Stack gap="md">
+          <Switch
+            label="Accept training uploads"
+            description="Turn off to stop storing automatic phone scan uploads immediately across all app versions."
+            checked={draft.enabled}
+            onChange={(e) => setDraft((d) => ({ ...d, enabled: e.currentTarget.checked }))}
+            disabled={!saved}
+          />
+          <SimpleGrid cols={{ base: 1, sm: 2, md: 3 }} spacing="md">
+            <NumberInput
+              label="Clear-match score"
+              description="Embeddings score at or above this (with margin) counts as an easy match."
+              min={0}
+              max={1}
+              step={0.01}
+              decimalScale={2}
+              value={draft.clearMatchScore}
+              onChange={(v) => setDraft((d) => ({ ...d, clearMatchScore: numOrEmpty(v) }))}
+              disabled={!saved}
+            />
+            <NumberInput
+              label="Clear-match margin"
+              description="Lead over 2nd-best candidate required for an easy match."
+              min={0}
+              max={1}
+              step={0.01}
+              decimalScale={2}
+              value={draft.clearMatchMargin}
+              onChange={(v) => setDraft((d) => ({ ...d, clearMatchMargin: numOrEmpty(v) }))}
+              disabled={!saved}
+            />
+            <NumberInput
+              label="Easy-card audit sample"
+              description="Percentage of clear matches still uploaded (0% = struggles only)."
+              min={0}
+              max={100}
+              step={0.5}
+              decimalScale={1}
+              suffix="%"
+              value={draft.clearAuditPercent}
+              onChange={(v) => setDraft((d) => ({ ...d, clearAuditPercent: numOrEmpty(v) }))}
+              disabled={!saved}
+            />
+            <NumberInput
+              label="Corner disagreement"
+              description="Extractor vs. refiner corner gap (fraction of frame) that forces upload."
+              min={0}
+              max={0.5}
+              step={0.005}
+              decimalScale={3}
+              value={draft.cornerDisagreement}
+              onChange={(v) => setDraft((d) => ({ ...d, cornerDisagreement: numOrEmpty(v) }))}
+              disabled={!saved}
+            />
+            <NumberInput
+              label="Same-card cooldown"
+              description="Minimum wait before uploading another frame of the same card/failure."
+              min={0.5}
+              max={60}
+              step={0.5}
+              decimalScale={1}
+              suffix=" s"
+              value={draft.sameSubjectSeconds}
+              onChange={(v) => setDraft((d) => ({ ...d, sameSubjectSeconds: numOrEmpty(v) }))}
+              disabled={!saved}
+            />
+          </SimpleGrid>
+          <Group justify="flex-end">
+            <Button variant="default" disabled={!saved} onClick={() => setDraft(toDraft(defaultTrainingUploads))}>
+              Reset defaults
+            </Button>
+            <Button variant="gradient" loading={saving} disabled={!saved || !dirty} onClick={() => void save()}>
+              Save settings
+            </Button>
+          </Group>
+        </Stack>
+      </Paper>
+    </Stack>
   )
 }
 

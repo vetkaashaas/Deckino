@@ -1,6 +1,8 @@
 using Deckino.Api.Accounts;
 using Deckino.Api.Catalogue;
 using Deckino.Api.Data;
+using Deckino.Api.Training;
+using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 
@@ -25,6 +27,8 @@ public static class AdminEndpoints
         admin.MapPost("/catalogue/sync", StartSync);
         admin.MapGet("/beta-signups", GetBetaSignupsAsync);
         admin.MapPost("/beta-signups/{id:guid}/invite", SendBetaInviteAsync);
+        admin.MapGet("/training-uploads", GetTrainingUploadsAsync);
+        admin.MapPut("/training-uploads", SaveTrainingUploadsAsync);
     }
 
     private static async Task<CatalogueStatus> GetCatalogueAsync(DeckinoDbContext db, CatalogueSync sync, CancellationToken ct)
@@ -81,6 +85,47 @@ public static class AdminEndpoints
         signup.InvitedAt = DateTimeOffset.UtcNow;
         await db.SaveChangesAsync(ct);
         return TypedResults.NoContent();
+    }
+
+    private static async Task<TrainingUploadSettings> GetTrainingUploadsAsync(DeckinoDbContext db, CancellationToken ct)
+    {
+        var row = await db.TrainingUploadConfigs.AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == TrainingUploadConfig.SingletonId, ct);
+        return TrainingUploadSettings.From(row);
+    }
+
+    private static async Task<Results<Ok<TrainingUploadSettings>, ValidationProblem>> SaveTrainingUploadsAsync(
+        SaveTrainingUploadSettingsRequest request, DeckinoDbContext db, CancellationToken ct)
+    {
+        var errors = new Dictionary<string, string[]>();
+        if (!double.IsFinite(request.ClearMatchScore) || request.ClearMatchScore is < 0 or > 1)
+            errors["clearMatchScore"] = ["Use a score between 0 and 1."];
+        if (!double.IsFinite(request.ClearMatchMargin) || request.ClearMatchMargin is < 0 or > 1)
+            errors["clearMatchMargin"] = ["Use a margin between 0 and 1."];
+        if (!double.IsFinite(request.ClearAuditRate) || request.ClearAuditRate is < 0 or > 1)
+            errors["clearAuditRate"] = ["Use an audit rate between 0 and 1 (0% to 100%)."];
+        if (!double.IsFinite(request.CornerDisagreement) || request.CornerDisagreement is < 0 or > 0.5)
+            errors["cornerDisagreement"] = ["Use a corner disagreement between 0 and 0.5."];
+        if (request.SameSubjectIntervalMs is < 500 or > 60_000)
+            errors["sameSubjectIntervalMs"] = ["Use a cooldown between 500 ms and 60,000 ms."];
+        if (errors.Count > 0) return TypedResults.ValidationProblem(errors);
+
+        var now = DateTimeOffset.UtcNow;
+        var row = await db.TrainingUploadConfigs.FirstOrDefaultAsync(c => c.Id == TrainingUploadConfig.SingletonId, ct);
+        if (row is null)
+        {
+            row = new TrainingUploadConfig { Id = TrainingUploadConfig.SingletonId };
+            db.TrainingUploadConfigs.Add(row);
+        }
+        row.Enabled = request.Enabled;
+        row.ClearMatchScore = Math.Round(request.ClearMatchScore, 4);
+        row.ClearMatchMargin = Math.Round(request.ClearMatchMargin, 4);
+        row.ClearAuditRate = Math.Round(request.ClearAuditRate, 4);
+        row.CornerDisagreement = Math.Round(request.CornerDisagreement, 4);
+        row.SameSubjectIntervalMs = request.SameSubjectIntervalMs;
+        row.UpdatedAt = now;
+        await db.SaveChangesAsync(ct);
+        return TypedResults.Ok(TrainingUploadSettings.From(row));
     }
 }
 

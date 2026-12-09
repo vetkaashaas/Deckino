@@ -110,7 +110,7 @@ env:
     visible: "Lightning Bolt"
     timeout: 15000
 
-# Scan: the tray saves to this deck; the toast opens it again
+# Scan: pick this deck in the destination grid; the toast opens it again
 - tapOn: "Scan"
 - extendedWaitUntil:
     visible: "Help the scanner get better?" # asked the first time the scanner opens signed in
@@ -133,12 +133,16 @@ env:
     text: "View 2 cards"
     waitToSettleTimeoutMs: 500
 - extendedWaitUntil:
-    visible: "Add 2 cards to Goblins"
+    visible: "Add 2 cards"
+    timeout: 15000
+- tapOn:
+    text: "Add 2 cards"
+    waitToSettleTimeoutMs: 500
+- extendedWaitUntil:
+    visible: "Add the scanned cards to:"
     timeout: 15000
 - takeScreenshot: a6-05-scan-to-deck
-- tapOn:
-    text: "Add 2 cards to Goblins"
-    waitToSettleTimeoutMs: 500
+- tapOn: "Goblins"
 - extendedWaitUntil:
     visible: "Added 2 cards to Goblins"
     timeout: 15000

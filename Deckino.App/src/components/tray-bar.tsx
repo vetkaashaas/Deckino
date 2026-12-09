@@ -2,61 +2,32 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import Animated, { FadeIn, ZoomIn } from 'react-native-reanimated';
 
-import { cardCount, useBinders } from '@/api/binders';
-import { useDecks } from '@/api/decks';
+import { cardCount } from '@/api/binders';
 import { useSignedIn } from '@/api/session';
 import { CardImage } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
 import { Button } from '@/components/ui';
-import { usePreferences } from '@/preferences';
-import { saveTray, stepLast, trayCount, useTray, useWaitingCards, type TrayTarget } from '@/scan/tray';
+import { stepLast, trayCount, useSavingTray, useTray, useWaitingCards } from '@/scan/tray';
 import { colors, fonts, radius } from '@/theme';
 
-/** Where the tray goes: the deck or wishlist being scanned into, else the default binder; undefined until chosen. */
-export function useTrayTarget(): TrayTarget | undefined {
-  const { defaultBinderId, scanTo, currency } = usePreferences();
-  const deckId = scanTo?.kind === 'deck' ? scanTo.id : null;
-  const deck = useDecks(deckId !== null).data?.find((d) => d.id === deckId);
-  const binder = useBinders(currency).data?.find((b) => b.id === defaultBinderId);
-  if (scanTo?.kind === 'wishlist') return { kind: 'wishlist', id: '', name: 'your wishlist' };
-  if (deckId) return deck && { kind: 'deck', id: deck.id, name: deck.name };
-  return binder && { kind: 'binder', id: binder.id, name: binder.name };
-}
-
 /**
- * The button that saves the tray: "Add 5 cards to Trades ▾". The arrow chooses another binder or deck; with
- * nothing chosen yet the whole button does. Signed out: "Sign in to save these" (the tray stays).
+ * The button that saves the tray: "Add 5 cards", opening the destination grid. Signed out: "Sign in to save these"
+ * (the tray stays).
  */
 export function TrayButton() {
   const router = useRouter();
   const signedIn = useSignedIn();
   const tray = useTray();
-  const target = useTrayTarget();
+  const saving = useSavingTray();
   const count = cardCount(trayCount(tray));
 
   if (!signedIn) return <Button label="Sign in to save these" onPress={() => router.push('/sign-in')} />;
-  const choose = (save: boolean) => router.push({ pathname: '/tray-binder', params: save ? { save: '1' } : {} });
   return (
-    <View style={styles.button}>
-      <Pressable
-        onPress={() => (target ? void saveTray(target) : choose(true))}
-        accessibilityRole="button"
-        style={({ pressed }) => [styles.main, pressed && styles.pressed]}
-      >
-        <Text style={styles.label} numberOfLines={1}>
-          {target ? `Add ${count} to ${target.name}` : `Add ${count}`}
-        </Text>
-      </Pressable>
-      <Pressable
-        onPress={() => choose(false)}
-        accessibilityRole="button"
-        accessibilityLabel="Choose where they go"
-        hitSlop={6}
-        style={({ pressed }) => [styles.arrow, pressed && styles.pressed]}
-      >
-        <Icon name="expand_more" size={22} tintColor={colors.text} />
-      </Pressable>
-    </View>
+    <Button
+      label={saving ? 'Adding…' : `Add ${count}`}
+      disabled={saving}
+      onPress={() => router.push('/tray-binder')}
+    />
   );
 }
 
@@ -210,23 +181,7 @@ const styles = StyleSheet.create({
   waitingLabel: { fontFamily: fonts.body, fontSize: 14, color: colors.textMuted },
   flex: { flex: 1 },
   shrink: { flexShrink: 1 },
-  button: {
-    flexDirection: 'row',
-    alignItems: 'stretch',
-    minHeight: 52,
-    borderRadius: radius.pill,
-    overflow: 'hidden',
-    backgroundColor: colors.purple,
-  },
-  main: { flex: 1, justifyContent: 'center', paddingLeft: 20, paddingRight: 8 },
   label: { fontFamily: fonts.body, fontSize: 16, fontWeight: '600', color: colors.text },
-  arrow: {
-    width: 48,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderLeftWidth: 1,
-    borderLeftColor: 'rgba(255, 255, 255, 0.25)',
-  },
   pressed: { opacity: 0.8 },
   disabled: { opacity: 0.35 },
 });

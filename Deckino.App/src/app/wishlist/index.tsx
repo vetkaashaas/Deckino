@@ -10,7 +10,7 @@ import { CardImage, CardName, formatPrice, SetSymbol } from '@/components/card-v
 import { Icon } from '@/components/icon';
 import { attempt, showToast } from '@/components/toast';
 import { Backdrop, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
-import { setPreferences, usePreferences } from '@/preferences';
+import { usePreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
 
 // The cards you want, and what they'd cost; cards added by Scan or by name (AppPlan, Phase A7). Select some to
@@ -155,10 +155,7 @@ function Wanted({ list, refetch }: { list: WishlistEntry[]; refetch: () => Promi
             <Button
               label="Scan"
               icon="document_scanner"
-              onPress={() => {
-                setPreferences({ scanTo: { kind: 'wishlist' } }); // the scanner's tray saves here
-                router.navigate('/scan');
-              }}
+              onPress={() => router.navigate('/scan')}
               style={styles.flex}
             />
             <Button

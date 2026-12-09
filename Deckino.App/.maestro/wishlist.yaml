@@ -147,7 +147,7 @@ env:
     visible: "Scanner settings"
     timeout: 15000
 
-# Scan to wishlist: the three scanned cards, the wishlist as where they go
+# Scan to wishlist: the three scanned cards, picking Wishlist in the destination grid
 - tapOn:
     text: "View 3 cards"
     waitToSettleTimeoutMs: 500
@@ -155,16 +155,15 @@ env:
     visible: "Add 3 cards"
     timeout: 15000
 - tapOn:
-    text: "Choose where they go"
+    text: "Add 3 cards"
     waitToSettleTimeoutMs: 500
-- tapOn: "Wishlist"
 - extendedWaitUntil:
-    visible: "Add 3 cards to your wishlist"
+    visible: "Add the scanned cards to:"
     timeout: 15000
 - takeScreenshot: a7-07-scan-to-wishlist
-- tapOn:
-    text: "Add 3 cards to your wishlist"
-    waitToSettleTimeoutMs: 500
+- scrollUntilVisible:
+    element: "Wishlist"
+- tapOn: "Wishlist"
 - extendedWaitUntil:
     visible: "Added 3 cards to your wishlist"
     timeout: 15000

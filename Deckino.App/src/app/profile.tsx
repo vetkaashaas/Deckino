@@ -4,7 +4,6 @@ import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
 
 import { signOut, useAccount, useProfileSummary } from '@/api/account';
-import { useBinders } from '@/api/binders';
 import { API_URL, APP_VERSION } from '@/api/client';
 import { useSignedIn } from '@/api/session';
 import { formatPrice } from '@/components/card-visuals';
@@ -33,7 +32,6 @@ export default function ProfileScreen() {
   const router = useRouter();
   const signedIn = useSignedIn();
   const preferences = usePreferences();
-  const binders = useBinders().data;
   const isAdmin = useAccount().data?.isAdmin === true;
   // Signing in or out swaps the top of the page: show it, not whatever was scrolled to.
   const scroll = useRef<ScrollView>(null);
@@ -42,7 +40,7 @@ export default function ProfileScreen() {
   const choice = (key: ChoiceKey, title: string) => (
     <ListRow
       title={title}
-      trailing={<Value text={choiceLabel(key, preferences, binders)} />}
+      trailing={<Value text={choiceLabel(key, preferences)} />}
       onPress={() => router.push(`/preference/${key}`)}
     />
   );
@@ -59,7 +57,6 @@ export default function ProfileScreen() {
 
       <Section title="Preferences">
         {choice('currency', 'Currency')}
-        {signedIn ? choice('defaultBinderId', 'Default binder') : null}
         {choice('condition', 'Condition')}
         {choice('language', 'Language')}
         {choice('finish', 'Finish')}

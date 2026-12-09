@@ -23,7 +23,7 @@ import { Icon } from '@/components/icon';
 import { signedPrice } from '@/components/price-mover';
 import { attempt, showToast } from '@/components/toast';
 import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
-import { setPreferences, usePreferences } from '@/preferences';
+import { usePreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
 
 // A binder: one row per kind of card (Lightning Bolt ×4), and its cards added by Scan or by name (AppPlan, Phase A4).
@@ -232,10 +232,7 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
             <Button
               label="Scan"
               icon="document_scanner"
-              onPress={() => {
-                setPreferences({ defaultBinderId: binder.id, scanTo: null }); // the scanner's tray saves here
-                router.navigate('/scan');
-              }}
+              onPress={() => router.navigate('/scan')}
               style={styles.flex}
             />
             <Button

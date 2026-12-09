@@ -5,7 +5,6 @@ import { getJson, getText, send } from './client';
 import type * as Api from './generated';
 import { queryClient } from './query-client';
 import { useSignedIn } from './session';
-import { getPreferences, setPreferences } from '@/preferences';
 
 // Shapes returned by Deckino.Api/Decks/DeckEndpoints.cs (generated.ts) and the deck rules, as in Deckino.Web/src/decks/deck.ts.
 
@@ -95,8 +94,6 @@ export async function createDeck(name: string, format: string): Promise<DeckDeta
 
 export async function deleteDeck(id: string): Promise<void> {
   await send('DELETE', `/api/decks/${id}`);
-  const { scanTo } = getPreferences();
-  if (scanTo?.kind === 'deck' && scanTo.id === id) setPreferences({ scanTo: null }); // scans go to the binder again
   queryClient.removeQueries({ queryKey: ['deck', id] });
   void queryClient.invalidateQueries({ queryKey: ['decks'] });
 }

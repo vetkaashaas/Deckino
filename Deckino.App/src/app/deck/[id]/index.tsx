@@ -10,7 +10,6 @@ import { showDialog } from '@/components/dialog';
 import { Icon } from '@/components/icon';
 import { attempt, showToast } from '@/components/toast';
 import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
-import { setPreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
 
 // A deck: its art, whether it's legal, the cards by type, and cards added by Scan or by name (AppPlan, Phase A6).
@@ -94,10 +93,7 @@ function Cards({ deck, refetch }: { deck: DeckDetail; refetch: () => Promise<unk
           <Button
             label="Scan"
             icon="document_scanner"
-            onPress={() => {
-              setPreferences({ scanTo: { kind: 'deck', id: deck.id } }); // the scanner's tray saves here
-              router.navigate('/scan');
-            }}
+            onPress={() => router.navigate('/scan')}
             style={styles.flex}
           />
           <Button

@@ -1,6 +1,7 @@
+import { useRef } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { Image } from 'expo-image';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { cardCount, useBinders, type BinderSummary } from '@/api/binders';
@@ -9,38 +10,31 @@ import { ManaCost } from '@/components/card-visuals';
 import { ART } from '@/components/deck-tile';
 import { Icon, type IconName } from '@/components/icon';
 import { Skeleton } from '@/components/ui';
-import { setPreferences, usePreferences } from '@/preferences';
+import { usePreferences } from '@/preferences';
 import { saveTray, type TrayTarget } from '@/scan/tray';
 import { colors, fonts, radius, type } from '@/theme';
 
 const SIDE = 20;
 const GAP = 12;
 
-// Where the scanned cards go: a binder, a deck, a new one of either, or the wishlist. Remembered for next time.
-// `save`: add the tray right away once picked.
+// Where the scanned cards go: a binder, a deck, a new one of either, or the wishlist. Picking one adds the tray right away.
 export default function TrayBinderScreen() {
-  const { save } = useLocalSearchParams<{ save?: string }>();
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const tileWidth = (width - SIDE * 2 - GAP) / 2;
 
-  const { defaultBinderId, scanTo, currency } = usePreferences();
+  const { currency } = usePreferences();
   const binders = useBinders(currency);
   const decks = useDecks();
+  const picked = useRef(false);
 
   function choose(target: TrayTarget) {
-    setPreferences(
-      target.kind === 'binder'
-        ? { defaultBinderId: target.id, scanTo: null }
-        : { scanTo: target.kind === 'deck' ? { kind: 'deck', id: target.id } : { kind: 'wishlist' } },
-    );
+    if (picked.current) return;
+    picked.current = true;
     router.back();
-    if (save) void saveTray(target);
+    void saveTray(target);
   }
-
-  const scanParams = save ? { then: 'scan', save } : { then: 'scan' };
-  const wishlistSelected = scanTo?.kind === 'wishlist';
 
   return (
     <ScrollView
@@ -56,7 +50,7 @@ export default function TrayBinderScreen() {
         <CreateTile
           label="New binder"
           width={tileWidth}
-          onPress={() => router.push({ pathname: '/binder/new', params: scanParams })}
+          onPress={() => router.push({ pathname: '/binder/new', params: { then: 'scan' } })}
         />
         {binders.isPending && !binders.data ? (
           <Skeleton style={{ width: tileWidth, aspectRatio: ART, borderRadius: radius.md }} />
@@ -66,7 +60,6 @@ export default function TrayBinderScreen() {
               key={binder.id}
               binder={binder}
               width={tileWidth}
-              selected={scanTo === null && binder.id === defaultBinderId}
               onPress={() => choose({ kind: 'binder', id: binder.id, name: binder.name })}
             />
           ))
@@ -82,7 +75,7 @@ export default function TrayBinderScreen() {
         <CreateTile
           label="New deck"
           width={tileWidth}
-          onPress={() => router.push({ pathname: '/deck/new', params: scanParams })}
+          onPress={() => router.push({ pathname: '/deck/new', params: { then: 'scan' } })}
         />
         {decks.isPending && !decks.data ? (
           <Skeleton style={{ width: tileWidth, aspectRatio: ART, borderRadius: radius.md }} />
@@ -92,7 +85,6 @@ export default function TrayBinderScreen() {
               key={deck.id}
               deck={deck}
               width={tileWidth}
-              selected={scanTo?.kind === 'deck' && deck.id === scanTo.id}
               onPress={() => choose({ kind: 'deck', id: deck.id, name: deck.name })}
             />
           ))
@@ -104,12 +96,7 @@ export default function TrayBinderScreen() {
       <Pressable
         onPress={() => choose({ kind: 'wishlist', id: '', name: 'your wishlist' })}
         accessibilityRole="button"
-        accessibilityState={{ selected: wishlistSelected }}
-        style={({ pressed }) => [
-          styles.wishlistCard,
-          wishlistSelected && styles.wishlistSelected,
-          pressed && styles.pressed,
-        ]}
+        style={({ pressed }) => [styles.wishlistCard, pressed && styles.pressed]}
       >
         <View style={styles.wishlistIcon}>
           <Icon name="favorite" size={22} tintColor={colors.violet} />
@@ -118,13 +105,7 @@ export default function TrayBinderScreen() {
           <Text style={styles.tileName}>Wishlist</Text>
           <Text style={type.caption}>Cards you want to pick up</Text>
         </View>
-        {wishlistSelected ? (
-          <View style={styles.checkBadgeInline}>
-            <Icon name="check" size={14} tintColor={colors.text} weight="bold" />
-          </View>
-        ) : (
-          <Icon name="chevron_right" size={18} tintColor={colors.textDim} />
-        )}
+        <Icon name="chevron_right" size={18} tintColor={colors.textDim} />
       </Pressable>
     </ScrollView>
   );
@@ -157,12 +138,10 @@ function CreateTile({ label, width, onPress }: { label: string; width: number; o
 function BinderChoiceTile({
   binder,
   width,
-  selected,
   onPress,
 }: {
   binder: BinderSummary;
   width: number;
-  selected: boolean;
   onPress: () => void;
 }) {
   return (
@@ -172,7 +151,6 @@ function BinderChoiceTile({
       fallbackIcon="collections_bookmark"
       title={binder.name}
       subtitle={binder.cardCount > 0 ? cardCount(binder.cardCount) : 'Empty'}
-      selected={selected}
       onPress={onPress}
     />
   );
@@ -181,12 +159,10 @@ function BinderChoiceTile({
 function DeckChoiceTile({
   deck,
   width,
-  selected,
   onPress,
 }: {
   deck: DeckSummary;
   width: number;
-  selected: boolean;
   onPress: () => void;
 }) {
   return (
@@ -197,7 +173,6 @@ function DeckChoiceTile({
       title={deck.name}
       subtitle={`${formatLabel(deck.format)} · ${cardCount(deck.cardCount)}`}
       colorIdentity={deck.colorIdentity}
-      selected={selected}
       onPress={onPress}
     />
   );
@@ -210,7 +185,6 @@ function ChoiceTile({
   title,
   subtitle,
   colorIdentity,
-  selected,
   onPress,
 }: {
   width: number;
@@ -219,28 +193,21 @@ function ChoiceTile({
   title: string;
   subtitle: string;
   colorIdentity?: string[];
-  selected: boolean;
   onPress: () => void;
 }) {
   return (
     <Pressable
       onPress={onPress}
       accessibilityRole="button"
-      accessibilityState={{ selected }}
       style={({ pressed }) => [{ width }, styles.tile, pressed && styles.pressed]}
     >
       {/* Explicit width alongside aspectRatio avoids Android's 8dp art-shortfall bug (see deck-tile.tsx). */}
-      <View style={[styles.art, { width }, selected && styles.artSelected]}>
+      <View style={[styles.art, { width }]}>
         {cover ? (
           <Image source={{ uri: cover }} style={StyleSheet.absoluteFill} contentFit="cover" transition={150} />
         ) : (
           <Icon name={fallbackIcon} size={32} tintColor={colors.lavender} />
         )}
-        {selected ? (
-          <View style={styles.checkBadge}>
-            <Icon name="check" size={14} tintColor={colors.text} weight="bold" />
-          </View>
-        ) : null}
         {colorIdentity && colorIdentity.length > 0 ? (
           <View style={styles.colors}>
             <ManaCost cost={colorIdentity.map((c) => `{${c}}`).join('')} size={16} />
@@ -291,10 +258,6 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     marginBottom: 6,
   },
-  artSelected: {
-    borderWidth: 2,
-    borderColor: colors.violet,
-  },
   createArt: {
     backgroundColor: 'rgba(121, 17, 203, 0.08)',
     borderWidth: 1.5,
@@ -318,29 +281,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: colors.text,
   },
-  checkBadge: {
-    position: 'absolute',
-    top: 8,
-    right: 8,
-    width: 24,
-    height: 24,
-    borderRadius: radius.pill,
-    backgroundColor: colors.purple,
-    borderWidth: 1.5,
-    borderColor: colors.violet,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  checkBadgeInline: {
-    width: 24,
-    height: 24,
-    borderRadius: radius.pill,
-    backgroundColor: colors.purple,
-    borderWidth: 1.5,
-    borderColor: colors.violet,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   colors: {
     position: 'absolute',
     right: 6,
@@ -359,10 +299,6 @@ const styles = StyleSheet.create({
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.glassBorder,
-  },
-  wishlistSelected: {
-    borderWidth: 2,
-    borderColor: colors.violet,
   },
   wishlistIcon: {
     width: 42,

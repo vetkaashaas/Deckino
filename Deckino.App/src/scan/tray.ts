@@ -12,7 +12,7 @@ import { queryClient } from '@/api/query-client';
 import { changeDeck, putEntry, takeEntry } from '@/api/decks';
 import { changeWishlist, undoWishlist, type WishlistChange } from '@/api/wishlist';
 import { attempt, showToast } from '@/components/toast';
-import { getPreferences, setPreferences, type Preferences } from '@/preferences';
+import { getPreferences, type Preferences } from '@/preferences';
 
 // The scan tray (AppPlan, Phases A5-A7): cards scanned and not yet saved to a binder, deck or the wishlist. Kept on the phone, so a session
 // survives the app closing or losing signal, and signing in. Each change rewrites a plain file (documents/<key>.json):
@@ -119,6 +119,8 @@ const subscribe = (listener: () => void) => {
 export const useTray = (): TrayCard[] => useSyncExternalStore(subscribe, () => tray);
 
 export const useWaitingCards = (): WaitingCard[] => useSyncExternalStore(subscribe, () => waiting);
+
+export const useSavingTray = (): boolean => useSyncExternalStore(subscribe, () => saving);
 
 /** The values a tray card goes in with: its own, else today's defaults. */
 export function valuesOf(card: TrayCard, preferences: Preferences = getPreferences()) {
@@ -244,6 +246,11 @@ export const trayCount = (cards: TrayCard[]) => cards.reduce((sum, card) => sum 
 
 let saving = false;
 
+function setSaving(next: boolean) {
+  saving = next;
+  listeners.forEach((listener) => listener());
+}
+
 /** Where the tray goes: a binder, a deck's main deck (A6: no condition or language) or the wishlist (A7: printings only). */
 export interface TrayTarget {
   kind: 'binder' | 'deck' | 'wishlist';
@@ -254,7 +261,7 @@ export interface TrayTarget {
 /** Adds the whole tray in one request, then empties it. Undo takes the cards out and puts the tray back. */
 export async function saveTray(target: TrayTarget): Promise<boolean> {
   if (saving || tray.length === 0) return false;
-  saving = true;
+  setSaving(true);
   const cards = tray;
   const entries = cards.map((card) => ({ scryfallId: card.printing.id, quantity: card.copies, finish: valuesOf(card).finish }));
   let added: string[] = [];
@@ -276,9 +283,9 @@ export async function saveTray(target: TrayTarget): Promise<boolean> {
           );
         }
       } catch (error) {
-        // Deleted elsewhere (the website): forget it, so the button asks where next time.
+        // Deleted elsewhere (the website): refresh the lists so the picker drops it.
         if (!(error instanceof ApiError) || error.status !== 404) throw error;
-        setPreferences(target.kind === 'deck' ? { scanTo: null } : { defaultBinderId: null });
+        void queryClient.invalidateQueries({ queryKey: [target.kind === 'deck' ? 'decks' : 'binders'] });
         throw new Error(`${target.name} is gone. Choose where to add the cards.`);
       }
     });
@@ -308,6 +315,6 @@ export async function saveTray(target: TrayTarget): Promise<boolean> {
     });
     return true;
   } finally {
-    saving = false;
+    setSaving(false);
   }
 }

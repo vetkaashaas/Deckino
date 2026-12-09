@@ -29,7 +29,7 @@ export default function TrayScreen() {
   const tray = useTray();
   const newestFirst = useMemo(() => [...tray].reverse(), [tray]);
   const preferences = usePreferences();
-  const { currency, scanTo } = preferences;
+  const { currency } = preferences;
   // The row that shows the swipe: the newest when the list opens, not whichever row reaches the top later.
   const [peekKey] = useState(() => (peeked ? null : (tray.at(-1)?.key ?? null)));
   useEffect(() => {
@@ -57,7 +57,7 @@ export default function TrayScreen() {
         data={newestFirst}
         keyExtractor={(card) => card.key}
         contentContainerStyle={styles.list}
-        ListHeaderComponent={tray.length > 0 && scanTo?.kind !== 'wishlist' ? <DefaultsLine finishOnly={scanTo !== null} /> : null}
+        ListHeaderComponent={tray.length > 0 ? <DefaultsLine /> : null}
         ListEmptyComponent={
           <EmptyState
             icon="document_scanner"

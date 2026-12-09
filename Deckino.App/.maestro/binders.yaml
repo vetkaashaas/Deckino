@@ -43,22 +43,6 @@ env:
     timeout: 15000
 - tapOn: "No thanks"
 
-# Signed in, the scanner still says View; the tray's button asks where (no binder yet), and a new binder is made there
-- tapOn: "View 1 card"
-- tapOn: "Add 1 card"
-- extendedWaitUntil:
-    visible: "Add the scanned cards to:"
-    timeout: 15000
-- tapOn: "New binder"
-- tapOn:
-    id: field-binder-name
-- inputText: "Trades"
-- hideKeyboard
-- tapOn: "Create binder"
-- extendedWaitUntil:
-    visible: "Add 1 card to Trades" # back on the tray
-    timeout: 15000
-
 # Scan, scan, +1: Forest ×2. The Bolt gets checked in the card sheet; the Forests stay unchecked
 - openLink: deckino://e2e-scan?id=${output.forest}
 - extendedWaitUntil:
@@ -69,7 +53,7 @@ env:
 - waitForAnimationToEnd
 - takeScreenshot: a5-02-scanner-tray
 - tapOn: "View 3 cards"
-- assertVisible: "Adding as NM · English · Non-foil · Change"
+- assertVisible: "Adding as Near Mint · English · Non-foil · Change"
 - takeScreenshot: a5-03-tray
 - tapOn: "Lightning Bolt"
 - extendedWaitUntil:
@@ -80,8 +64,17 @@ env:
     element: "Save"
 - tapOn: "Save"
 - tapOn:
-    text: "Add 3 cards to Trades"
+    text: "Add 3 cards"
     waitToSettleTimeoutMs: 500
+- extendedWaitUntil:
+    visible: "Add the scanned cards to:"
+    timeout: 15000
+- tapOn: "New binder"
+- tapOn:
+    id: field-binder-name
+- inputText: "Trades"
+- hideKeyboard
+- tapOn: "Create binder"
 - extendedWaitUntil:
     visible: "Added 3 cards to Trades"
     timeout: 15000
@@ -160,7 +153,7 @@ env:
     visible: "Trade binder"
     timeout: 15000
 
-# Scan: the scanner, saving to this binder
+# Scan: opens the scanner, then clear the tray
 - tapOn: "Scan"
 - extendedWaitUntil:
     visible: "Scanner settings"
@@ -172,7 +165,7 @@ env:
 - tapOn:
     text: "View 1 card"
     waitToSettleTimeoutMs: 500
-- assertVisible: "Add 1 card to Trade binder"
+- assertVisible: "Add 1 card"
 - tapOn:
     text: "Clear"
     waitToSettleTimeoutMs: 500

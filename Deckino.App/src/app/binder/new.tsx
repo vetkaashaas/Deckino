@@ -5,14 +5,13 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { createBinder } from '@/api/binders';
 import { Field, FormMessage, FormScreen, useSubmit } from '@/components/form';
 import { Button } from '@/components/ui';
-import { setPreferences } from '@/preferences';
 import { saveTray } from '@/scan/tray';
 import { colors, type } from '@/theme';
 
-// A new binder needs only a name. `then`: open it (from Collection), go back (from Move), or make it where the
-// scanner saves (from the scan tray; `save`: add the tray right away).
+// A new binder needs only a name. `then`: open it (from Collection), go back (from Move), or save the scan tray
+// straight into it (from the destination picker).
 export default function NewBinderScreen() {
-  const { then = 'open', save } = useLocalSearchParams<{ then?: 'open' | 'back' | 'scan'; save?: string }>();
+  const { then = 'open' } = useLocalSearchParams<{ then?: 'open' | 'back' | 'scan' }>();
   const router = useRouter();
   const [name, setName] = useState('');
   const form = useSubmit();
@@ -29,9 +28,8 @@ export default function NewBinderScreen() {
       return;
     }
     if (then === 'scan') {
-      setPreferences({ defaultBinderId: id, scanTo: null });
       router.dismiss(2); // and the destination picker it came from: back to the scanned cards
-      if (save) void saveTray({ kind: 'binder', id, name: trimmed });
+      void saveTray({ kind: 'binder', id, name: trimmed });
       return;
     }
     router.back();

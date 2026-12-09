@@ -8,10 +8,6 @@ import { getTokens, subscribeSession } from '@/api/session';
 
 export interface Preferences {
   currency: 'usd' | 'eur';
-  /** Where scans are saved (A5); null asks each time. */
-  defaultBinderId: string | null;
-  /** Set while scanning into a deck (A6) or the wishlist (A7): the tray goes there instead of the binder. */
-  scanTo: ScanTo;
   condition: (typeof CONDITIONS)[number]['value'];
   language: (typeof LANGUAGES)[number]['value'];
   finish: 'nonfoil' | 'foil';
@@ -42,8 +38,6 @@ export interface Preferences {
 // download model updates, and upload training photos when the user said yes.
 export const debugTools = __DEV__ || process.env.EXPO_PUBLIC_E2E === '1';
 
-export type ScanTo = { kind: 'deck'; id: string } | { kind: 'wishlist' } | null;
-
 // The API's values (BinderEndpoints.Conditions, Languages) with the website's labels.
 export const CONDITIONS = [
   { value: 'NM', label: 'Near Mint' },
@@ -68,7 +62,7 @@ export const LANGUAGES = [
   { value: 'ph', label: 'Phyrexian' },
 ] as const;
 
-export type ChoiceKey = 'currency' | 'defaultBinderId' | 'condition' | 'language' | 'finish' | 'valuableAt';
+export type ChoiceKey = 'currency' | 'condition' | 'language' | 'finish' | 'valuableAt';
 
 export interface ChoiceOption {
   value: string | number | null;
@@ -83,7 +77,6 @@ export const CHOICES: Record<ChoiceKey, { title: string; options: ChoiceOption[]
       { value: 'eur', label: 'Euro (€)' },
     ],
   },
-  defaultBinderId: { title: 'Default binder', options: [{ value: null, label: 'Ask each time' }] }, // + the binders
   condition: { title: 'Condition', options: [...CONDITIONS] },
   language: { title: 'Language', options: [...LANGUAGES] },
   finish: {
@@ -109,17 +102,12 @@ export function choiceOptions(key: ChoiceKey, preferences: Preferences): ChoiceO
 }
 
 /** The label of a preference's current value, for its row in Profile. */
-export function choiceLabel(key: ChoiceKey, preferences: Preferences, binders?: { id: string; name: string }[]) {
-  if (key === 'defaultBinderId' && preferences.defaultBinderId !== null) {
-    return binders?.find((b) => b.id === preferences.defaultBinderId)?.name ?? 'Ask each time';
-  }
+export function choiceLabel(key: ChoiceKey, preferences: Preferences) {
   return choiceOptions(key, preferences).find((option) => option.value === preferences[key])?.label ?? '';
 }
 
 const DEFAULTS: Preferences = {
   currency: 'usd',
-  defaultBinderId: null,
-  scanTo: null,
   condition: 'NM',
   language: 'en',
   finish: 'nonfoil',

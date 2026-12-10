@@ -60,26 +60,20 @@
   background: var(--deckino-brand);
 }
 
-/* The app's Avatar: a 40px circle with the username's initial. */
-.avatar {
-  display: grid;
+/* The app's Avatar: a 40px circle with card art or the username's initial. */
+.avatarLink {
+  display: inline-flex;
   flex: none;
-  place-items: center;
-  width: 40px;
-  height: 40px;
-  border: var(--deckino-hairline);
   border-radius: 50%;
-  background: var(--mantine-color-dark-6);
-  color: var(--mantine-color-text);
-  font-family: var(--mantine-font-family-headings);
-  font-size: 1.125rem;
-  font-weight: 800;
   text-decoration: none;
+}
+
+.avatar {
   transition: border-color 150ms ease-out;
 }
 
-.avatar:hover,
-.avatar:focus-visible {
+.avatarLink:hover .avatar,
+.avatarLink:focus-visible .avatar {
   border-color: var(--mantine-color-purple-4);
 }
 

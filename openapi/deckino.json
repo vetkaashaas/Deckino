@@ -1289,6 +1289,45 @@
         }
       }
     },
+    "/api/account/avatar": {
+      "put": {
+        "tags": [
+          "AccountEndpoints"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeAvatarRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad Request",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/account/beta-signup": {
       "post": {
         "tags": [
@@ -2897,7 +2936,10 @@
           "hasPassword",
           "pickUsername",
           "hasUsedApp",
-          "showBetaPrompt"
+          "showBetaPrompt",
+          "avatarCardId",
+          "avatarUrl",
+          "avatarCrop"
         ],
         "type": "object",
         "properties": {
@@ -2929,6 +2971,29 @@
           },
           "showBetaPrompt": {
             "type": "boolean"
+          },
+          "avatarCardId": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "uuid"
+          },
+          "avatarUrl": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "avatarCrop": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AvatarCrop"
+              }
+            ]
           }
         }
       },
@@ -3175,6 +3240,28 @@
           },
           "message": {
             "type": "string"
+          }
+        }
+      },
+      "AvatarCrop": {
+        "required": [
+          "x",
+          "y",
+          "zoom"
+        ],
+        "type": "object",
+        "properties": {
+          "x": {
+            "type": "number",
+            "format": "double"
+          },
+          "y": {
+            "type": "number",
+            "format": "double"
+          },
+          "zoom": {
+            "type": "number",
+            "format": "double"
           }
         }
       },
@@ -3812,7 +3899,8 @@
           "image",
           "smallImage",
           "usd",
-          "eur"
+          "eur",
+          "artCrop"
         ],
         "type": "object",
         "properties": {
@@ -3873,6 +3961,12 @@
               "number"
             ],
             "format": "double"
+          },
+          "artCrop": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -3946,6 +4040,42 @@
             "items": {
               "$ref": "#/components/schemas/CatalogueRun"
             }
+          }
+        }
+      },
+      "ChangeAvatarRequest": {
+        "required": [
+          "scryfallId"
+        ],
+        "type": "object",
+        "properties": {
+          "scryfallId": {
+            "type": [
+              "null",
+              "string"
+            ],
+            "format": "uuid"
+          },
+          "x": {
+            "type": [
+              "null",
+              "number"
+            ],
+            "format": "double"
+          },
+          "y": {
+            "type": [
+              "null",
+              "number"
+            ],
+            "format": "double"
+          },
+          "zoom": {
+            "type": [
+              "null",
+              "number"
+            ],
+            "format": "double"
           }
         }
       },
@@ -5342,7 +5472,8 @@
           "illustrationIds",
           "smallImage",
           "bannedFormats",
-          "gameChanger"
+          "gameChanger",
+          "artCrop"
         ],
         "type": "object",
         "properties": {
@@ -5422,6 +5553,12 @@
           },
           "gameChanger": {
             "type": "boolean"
+          },
+          "artCrop": {
+            "type": [
+              "null",
+              "string"
+            ]
           }
         }
       },
@@ -5483,6 +5620,8 @@
           "id",
           "name",
           "owner",
+          "ownerAvatarUrl",
+          "ownerAvatarCrop",
           "isSelling",
           "cards"
         ],
@@ -5497,6 +5636,22 @@
           },
           "owner": {
             "type": "string"
+          },
+          "ownerAvatarUrl": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "ownerAvatarCrop": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AvatarCrop"
+              }
+            ]
           },
           "isSelling": {
             "type": "boolean"
@@ -5546,6 +5701,8 @@
         "required": [
           "deck",
           "owner",
+          "ownerAvatarUrl",
+          "ownerAvatarCrop",
           "legality"
         ],
         "type": "object",
@@ -5555,6 +5712,22 @@
           },
           "owner": {
             "type": "string"
+          },
+          "ownerAvatarUrl": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "ownerAvatarCrop": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AvatarCrop"
+              }
+            ]
           },
           "legality": {
             "type": "array",
@@ -5585,7 +5758,9 @@
       "PublicDeckSummary": {
         "required": [
           "deck",
-          "owner"
+          "owner",
+          "ownerAvatarUrl",
+          "ownerAvatarCrop"
         ],
         "type": "object",
         "properties": {
@@ -5594,6 +5769,22 @@
           },
           "owner": {
             "type": "string"
+          },
+          "ownerAvatarUrl": {
+            "type": [
+              "null",
+              "string"
+            ]
+          },
+          "ownerAvatarCrop": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AvatarCrop"
+              }
+            ]
           }
         }
       },

@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Deckino.Api.Accounts;
 using Deckino.Api.Catalogue;
 using Deckino.Api.Data;
 using Deckino.Api.Decks;
@@ -601,7 +602,7 @@ public static class BinderEndpoints
     {
         var found = await db.Binders.AsNoTracking()
             .Where(b => b.Id == id && b.IsPublic)
-            .Join(db.Users, b => b.OwnerId, u => u.Id, (b, u) => new { Binder = b, Owner = u.UserName! })
+            .Join(db.Users, b => b.OwnerId, u => u.Id, (b, u) => new { Binder = b, Owner = u.UserName!, u.AvatarCardId, u.AvatarX, u.AvatarY, u.AvatarZoom })
             .FirstOrDefaultAsync(ct);
         if (found is null) return TypedResults.NotFound();
 
@@ -615,7 +616,9 @@ public static class BinderEndpoints
                 DeckCard.From(cards[g.Key.ScryfallId])))
             .OrderBy(g => g.Card.Name).ThenBy(g => g.Card.SetName).ThenBy(g => g.Finish.Code()).ThenBy(g => g.Condition.Code())
             .ToList();
-        return TypedResults.Ok(new PublicBinder(found.Binder.Id, found.Binder.Name, found.Owner, found.Binder.IsSelling, groups));
+        var ownerAvatarUrl = await AccountEndpoints.LoadAvatarUrlAsync(found.AvatarCardId, db, ct);
+        var ownerAvatarCrop = AvatarCrop.From(ownerAvatarUrl, found.AvatarX, found.AvatarY, found.AvatarZoom);
+        return TypedResults.Ok(new PublicBinder(found.Binder.Id, found.Binder.Name, found.Owner, ownerAvatarUrl, ownerAvatarCrop, found.Binder.IsSelling, groups));
     }
 
     private static async Task<Dictionary<string, string[]>> ValidateCardAsync(BinderCardRequest? request, DeckinoDbContext db, CancellationToken ct)
@@ -720,6 +723,6 @@ public record BinderCardDetail(
     Guid Id, Guid ScryfallId, Finish Finish, Condition Condition, string Language, string? Notes, bool PrintingConfirmed,
     DateTimeOffset CreatedAt, decimal? PurchasePrice, Currency? PurchaseCurrency, DeckCard Card);
 
-public record PublicBinder(Guid Id, string Name, string Owner, bool IsSelling, List<PublicBinderCard> Cards);
+public record PublicBinder(Guid Id, string Name, string Owner, string? OwnerAvatarUrl, AvatarCrop? OwnerAvatarCrop, bool IsSelling, List<PublicBinderCard> Cards);
 
 public record PublicBinderCard(Guid ScryfallId, Finish Finish, Condition Condition, string Language, int Count, DeckCard Card);

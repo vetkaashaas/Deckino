@@ -75,6 +75,7 @@ function AppStack() {
       <Stack.Screen name="forgot-password" options={seeThrough} />
       <Stack.Screen name="verify-email" options={seeThrough} />
       <Stack.Screen name="reset-password" options={seeThrough} />
+      <Stack.Screen name="account/avatar" options={{ title: 'Profile picture' }} />
       <Stack.Screen name="account/username" options={{ title: 'Username' }} />
       <Stack.Screen name="account/password" options={{ title: 'Change password' }} />
       <Stack.Screen name="account/delete" options={{ title: 'Delete account' }} />

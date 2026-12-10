@@ -36,7 +36,11 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
         base.OnModelCreating(modelBuilder);
         modelBuilder.HasPostgresExtension("pg_trgm");
 
-        modelBuilder.Entity<User>().ToTable("users");
+        modelBuilder.Entity<User>(user =>
+        {
+            user.ToTable("users");
+            user.HasOne<Card>().WithMany().HasForeignKey(u => u.AvatarCardId).OnDelete(DeleteBehavior.SetNull);
+        });
         modelBuilder.Entity<IdentityUserClaim<Guid>>().ToTable("user_claims");
         modelBuilder.Entity<IdentityUserLogin<Guid>>().ToTable("user_logins");
         modelBuilder.Entity<IdentityUserToken<Guid>>().ToTable("user_tokens");

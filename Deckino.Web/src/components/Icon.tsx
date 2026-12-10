@@ -1,6 +1,7 @@
 import type { CSSProperties } from 'react'
 import accountCircle from '@material-symbols/svg-400/outlined/account_circle.svg'
 import acUnit from '@material-symbols/svg-400/outlined/ac_unit.svg'
+import arrowBack from '@material-symbols/svg-400/outlined/arrow_back.svg'
 import arrowDownward from '@material-symbols/svg-400/outlined/arrow_downward.svg'
 import arrowUpward from '@material-symbols/svg-400/outlined/arrow_upward.svg'
 import add from '@material-symbols/svg-400/outlined/add.svg'
@@ -101,6 +102,7 @@ import classes from './Icon.module.css'
 const icons = {
   account_circle: accountCircle,
   ac_unit: acUnit,
+  arrow_back: arrowBack,
   arrow_downward: arrowDownward,
   arrow_upward: arrowUpward,
   add,

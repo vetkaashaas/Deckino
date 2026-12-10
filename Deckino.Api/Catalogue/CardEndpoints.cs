@@ -164,7 +164,7 @@ public static class CardEndpoints
             p.c.Id, p.c.SetCode, p.c.SetName, p.c.CollectorNumber, p.c.ReleasedAt, p.c.Lang, p.c.Price.Usd, p.c.Price.Eur, p.c.IsDefaultPrinting,
             p.images?.Normal,
             p.c.Rarity, Codes.Finishes(p.c.Finishes), CardPrices.From(p.c.Price), p.c.IllustrationIds,
-            p.images?.Small, p.c.BannedFormats, p.c.GameChanger)).ToList();
+            p.images?.Small, p.c.BannedFormats, p.c.GameChanger, p.images?.ArtCrop)).ToList();
     }
 
     private static Task<List<SetSummary>> GetSetsAsync(DeckinoDbContext db, CancellationToken ct) =>
@@ -188,11 +188,11 @@ public record CardSearchResult(List<CardSummary> Cards, bool HasMore);
 
 public record CardSummary(
     Guid Id, string Name, string? ManaCost, decimal ManaValue, string? TypeLine, string SetCode, string SetName,
-    string Rarity, string? Image, string? SmallImage, decimal? Usd, decimal? Eur)
+    string Rarity, string? Image, string? SmallImage, decimal? Usd, decimal? Eur, string? ArtCrop)
 {
     public static CardSummary From(Card c) => new(
         c.Id, c.Name, c.ManaCost ?? c.Faces.FirstOrDefault()?.ManaCost, c.ManaValue, c.TypeLine, c.SetCode, c.SetName,
-        c.Rarity, c.FrontImages?.Normal, c.FrontImages?.Small, c.Price.Usd, c.Price.Eur);
+        c.Rarity, c.FrontImages?.Normal, c.FrontImages?.Small, c.Price.Usd, c.Price.Eur, c.FrontImages?.ArtCrop);
 }
 
 public record CardDetail(
@@ -240,7 +240,7 @@ public record PrintingDetail(
     Guid Id, string SetCode, string SetName, string CollectorNumber, DateOnly ReleasedAt, string Lang,
     decimal? Usd, decimal? Eur, bool IsDefault, string? Image,
     string Rarity, Finish[] Finishes, CardPrices Prices, Guid[] IllustrationIds, string? SmallImage,
-    string[] BannedFormats, bool GameChanger);
+    string[] BannedFormats, bool GameChanger, string? ArtCrop);
 
 // Icon: the set symbol's file at svgs.scryfall.io/sets/<icon>.svg; null until the next catalogue sync.
 public record SetSummary(string Code, string Name, string? Icon);

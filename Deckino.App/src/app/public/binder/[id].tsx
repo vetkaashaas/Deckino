@@ -9,7 +9,7 @@ import { ApiError } from '@/api/client';
 import { formatPrice } from '@/components/card-visuals';
 import { GroupRow } from '@/components/copy-row';
 import { Icon } from '@/components/icon';
-import { Backdrop, LATER_TITLE, EmptyState, ErrorState, Skeleton } from '@/components/ui';
+import { Backdrop, LATER_TITLE, EmptyState, ErrorState, Skeleton, UserAvatar } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { colors, type } from '@/theme';
 
@@ -78,10 +78,20 @@ export default function PublicBinderScreen() {
           keyExtractor={(row) => row.group.key}
           contentContainerStyle={[styles.list, { paddingBottom: 40 + insets.bottom }]}
           ListHeaderComponent={
-            <Text style={[type.label, styles.header]}>
-              by {found.data.owner} · {cardCount(count)} · {formatPrice(value, currency)}
-              {found.data.isSelling ? ' · For sale' : ''}
-            </Text>
+            <View style={styles.headerRow}>
+              {found.data.ownerAvatarUrl ? (
+                <UserAvatar
+                  username={found.data.owner}
+                  avatarUrl={found.data.ownerAvatarUrl}
+                  crop={found.data.ownerAvatarCrop}
+                  size={22}
+                />
+              ) : null}
+              <Text style={[type.label, styles.header]}>
+                by {found.data.owner} · {cardCount(count)} · {formatPrice(value, currency)}
+                {found.data.isSelling ? ' · For sale' : ''}
+              </Text>
+            </View>
           }
           ListEmptyComponent={
             <EmptyState icon="web_stories" title="Nothing in here yet" body="This binder is empty." />
@@ -105,5 +115,6 @@ const groups = (cards: PublicBinder['cards']) =>
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   list: { padding: 20, gap: 8 },
-  header: { marginBottom: 4 },
+  headerRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 },
+  header: { flexShrink: 1 },
 });

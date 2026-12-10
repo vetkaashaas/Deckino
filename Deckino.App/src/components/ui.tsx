@@ -12,6 +12,7 @@ import {
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, {
@@ -22,7 +23,7 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 
-import { useAccount } from '@/api/account';
+import { useAccount, type AvatarCrop } from '@/api/account';
 import { ping, useOffline } from '@/api/client';
 import { queryClient } from '@/api/query-client';
 import { Icon, type IconName } from '@/components/icon';
@@ -72,23 +73,76 @@ export function Screen({ title, children }: { title: string; children: ReactNode
   );
 }
 
-/** Opens Profile: the account's initial when signed in, else a person outline. */
+/** A circular user avatar: card art when set (with saved pan/zoom crop), else the username's initial. */
+export function UserAvatar({
+  username,
+  avatarUrl,
+  crop,
+  size = 40,
+  borderColor = colors.glassBorder,
+}: {
+  username?: string;
+  avatarUrl?: string | null;
+  crop?: AvatarCrop | null;
+  size?: number;
+  borderColor?: string;
+}) {
+  const initial = username?.slice(0, 1).toUpperCase();
+  const fontSize = Math.round(size * 0.44);
+  const x = crop?.x ?? 0.5;
+  const y = crop?.y ?? 0.5;
+  const zoom = crop?.zoom ?? 1;
+  return (
+    <View
+      style={[
+        styles.userAvatar,
+        {
+          width: size,
+          height: size,
+          borderColor,
+          backgroundColor: avatarUrl ? colors.surface : size >= 50 ? 'rgba(121, 17, 203, 0.35)' : colors.surface,
+        },
+      ]}
+    >
+      {avatarUrl ? (
+        <Image
+          source={avatarUrl}
+          style={[
+            styles.avatarImage,
+            zoom > 1 && {
+              transform: [
+                { translateX: (0.5 - x) * size * (zoom - 1) },
+                { translateY: (0.5 - y) * size * (zoom - 1) },
+                { scale: zoom },
+              ],
+            },
+          ]}
+          contentFit="cover"
+          contentPosition={{ left: `${x * 100}%`, top: `${y * 100}%` }}
+          accessibilityIgnoresInvertColors
+        />
+      ) : initial ? (
+        <Text style={[styles.initial, { fontSize }]}>{initial}</Text>
+      ) : (
+        <Icon name="person" size={Math.round(size * 0.5)} tintColor={colors.text} />
+      )}
+    </View>
+  );
+}
+
+/** Opens Profile: the account's card-art picture or initial when signed in, else a person outline. */
 export function Avatar() {
   const router = useRouter();
-  const initial = useAccount().data?.username.slice(0, 1).toUpperCase();
+  const account = useAccount().data;
   return (
     <Pressable
       onPress={() => router.push('/profile')}
       accessibilityRole="button"
       accessibilityLabel="Profile and settings"
       hitSlop={8}
-      style={({ pressed }) => [styles.avatar, pressed && styles.pressed]}
+      style={({ pressed }) => [pressed && styles.pressed]}
     >
-      {initial ? (
-        <Text style={styles.initial}>{initial}</Text>
-      ) : (
-        <Icon name="person" size={20} tintColor={colors.text} />
-      )}
+      <UserAvatar username={account?.username} avatarUrl={account?.avatarUrl} crop={account?.avatarCrop} size={40} />
     </Pressable>
   );
 }
@@ -410,16 +464,16 @@ const styles = StyleSheet.create({
   },
   title: { flexShrink: 1 },
   offline: { paddingHorizontal: 20, paddingBottom: 8 },
-  avatar: {
-    width: 40,
-    height: 40,
+  userAvatar: {
     borderRadius: radius.pill,
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.glassBorder,
   },
+  avatarImage: { width: '100%', height: '100%' },
   initial: { fontFamily: fonts.heading, fontSize: 18, fontWeight: '600', color: colors.text },
   pressed: { opacity: 0.8, transform: [{ scale: 0.98 }] },
   button: {

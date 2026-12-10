@@ -1,0 +1,53 @@
+.avatar {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  overflow: hidden;
+  border: var(--deckino-hairline);
+  border-radius: 50%;
+  background: var(--mantine-color-dark-6);
+  color: var(--mantine-color-text);
+  font-family: var(--mantine-font-family-headings);
+  font-weight: 800;
+  line-height: 1;
+  user-select: none;
+}
+
+.image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.xs {
+  width: 22px;
+  height: 22px;
+  font-size: 0.7rem;
+}
+
+.sm {
+  width: 32px;
+  height: 32px;
+  font-size: 0.9rem;
+}
+
+.md {
+  width: 40px;
+  height: 40px;
+  font-size: 1.125rem;
+}
+
+.lg {
+  width: 72px;
+  height: 72px;
+  font-size: 2rem;
+}
+
+@media (max-width: 48em) {
+  .lg {
+    width: 56px;
+    height: 56px;
+    font-size: 1.5rem;
+  }
+}

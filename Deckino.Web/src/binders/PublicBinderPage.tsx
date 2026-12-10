@@ -10,6 +10,7 @@ import { type PublicBinder } from './binder'
 import { CopyCells } from './CopyCells'
 import classes from './BinderPage.module.css'
 import { Icon } from '../components/Icon'
+import { UserAvatar } from '../components/UserAvatar'
 
 // A shared binder, for anyone with the link: what the cards are and how many. No notes, no editing.
 export default function PublicBinderPage() {
@@ -58,7 +59,12 @@ export default function PublicBinderPage() {
           {binder.name}
         </Title>
         <Group gap="md" mt="sm" className={classes.facts}>
-          <span>by {binder.owner}</span>
+          <Group gap={6} wrap="nowrap">
+            {binder.ownerAvatarUrl && (
+              <UserAvatar username={binder.owner} avatarUrl={binder.ownerAvatarUrl} crop={binder.ownerAvatarCrop} size="xs" />
+            )}
+            <span>by {binder.owner}</span>
+          </Group>
           <span data-testid="binder-count">
             {count} {count === 1 ? 'card' : 'cards'}
           </span>

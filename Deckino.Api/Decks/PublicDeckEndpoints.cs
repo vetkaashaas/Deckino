@@ -1,3 +1,4 @@
+using Deckino.Api.Accounts;
 using Deckino.Api.Catalogue;
 using Deckino.Api.Data;
 using Microsoft.AspNetCore.Http.HttpResults;
@@ -29,7 +30,7 @@ public static class PublicDeckEndpoints
             .Where(d => d.IsPublic)
             .Where(d => formatKey == "" || d.Format == formatKey)
             .Where(d => EF.Functions.ILike(d.Name, pattern, @"\"))
-            .Join(db.Users, d => d.OwnerId, u => u.Id, (d, u) => new { Deck = d, Owner = u.UserName! })
+            .Join(db.Users, d => d.OwnerId, u => u.Id, (d, u) => new { Deck = d, Owner = u.UserName!, u.AvatarCardId, u.AvatarX, u.AvatarY, u.AvatarZoom })
             .OrderByDescending(f => f.Deck.UpdatedAt).ThenBy(f => f.Deck.Id)
             .Skip((page - 1) * PageSize)
             .Take(PageSize + 1)
@@ -37,19 +38,30 @@ public static class PublicDeckEndpoints
 
         var shown = found.Take(PageSize).ToList();
         var cards = await DeckEndpoints.LoadCardsAsync(db, shown.SelectMany(f => f.Deck.Cards.Commander.Concat(f.Deck.Cards.Mainboard)), ct);
+        var avatars = await AccountEndpoints.LoadAvatarUrlsAsync(shown.Select(f => f.AvatarCardId), db, ct);
         return new PublicDeckSearchResult(
-            shown.Select(f => new PublicDeckSummary(DeckSummary.From(f.Deck, cards), f.Owner)).ToList(),
+            shown.Select(f =>
+            {
+                var avatarUrl = f.AvatarCardId is { } avatarId ? avatars.GetValueOrDefault(avatarId) : null;
+                return new PublicDeckSummary(
+                    DeckSummary.From(f.Deck, cards), f.Owner, avatarUrl,
+                    AvatarCrop.From(avatarUrl, f.AvatarX, f.AvatarY, f.AvatarZoom));
+            }).ToList(),
             found.Count > PageSize && page < MaxPage); // past MaxPage the same page would come again
     }
 
     private static async Task<Results<Ok<PublicDeck>, NotFound>> GetAsync(Guid id, DeckinoDbContext db, CancellationToken ct)
     {
-        var found = await FindAsync(db, id, ct);
+        var found = await db.Decks.AsNoTracking()
+            .Where(d => d.Id == id && d.IsPublic)
+            .Join(db.Users, d => d.OwnerId, u => u.Id, (d, u) => new { Deck = d, Owner = u.UserName!, u.AvatarCardId, u.AvatarX, u.AvatarY, u.AvatarZoom })
+            .FirstOrDefaultAsync(ct);
         if (found is null) return TypedResults.NotFound();
-        var (deck, owner) = found.Value;
-        var detail = await DeckEndpoints.DetailAsync(deck, db, ct);
-        var cards = await DeckEndpoints.LoadCardsAsync(db, deck.Cards.Commander.Concat(deck.Cards.Mainboard).Concat(deck.Cards.Sideboard), ct);
-        return TypedResults.Ok(new PublicDeck(detail, owner, DeckLegality.Check(deck.Format, deck.Cards, cards)));
+        var detail = await DeckEndpoints.DetailAsync(found.Deck, db, ct);
+        var cards = await DeckEndpoints.LoadCardsAsync(db, found.Deck.Cards.Commander.Concat(found.Deck.Cards.Mainboard).Concat(found.Deck.Cards.Sideboard), ct);
+        var ownerAvatarUrl = await AccountEndpoints.LoadAvatarUrlAsync(found.AvatarCardId, db, ct);
+        var ownerAvatarCrop = AvatarCrop.From(ownerAvatarUrl, found.AvatarX, found.AvatarY, found.AvatarZoom);
+        return TypedResults.Ok(new PublicDeck(detail, found.Owner, ownerAvatarUrl, ownerAvatarCrop, DeckLegality.Check(found.Deck.Format, found.Deck.Cards, cards)));
     }
 
     // A public deck and its owner's username, or null.
@@ -64,5 +76,5 @@ public static class PublicDeckEndpoints
 }
 
 public record PublicDeckSearchResult(List<PublicDeckSummary> Decks, bool HasMore);
-public record PublicDeckSummary(DeckSummary Deck, string Owner);
-public record PublicDeck(DeckDetail Deck, string Owner, List<string> Legality);
+public record PublicDeckSummary(DeckSummary Deck, string Owner, string? OwnerAvatarUrl, AvatarCrop? OwnerAvatarCrop);
+public record PublicDeck(DeckDetail Deck, string Owner, string? OwnerAvatarUrl, AvatarCrop? OwnerAvatarCrop, List<string> Legality);

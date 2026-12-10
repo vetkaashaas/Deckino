@@ -27,6 +27,7 @@ import { FanContentNotice } from './components/FanContentNotice'
 import MyDecks from './decks/MyDecks'
 import PlaytestPage from './goldfish/PlaytestPage'
 import { Icon, type IconName } from './components/Icon'
+import { UserAvatar } from './components/UserAvatar'
 
 // Dev and E2E builds only (`vite build --mode e2e`), like the app's.
 const Styleguide = import.meta.env.MODE === 'production' ? null : lazy(() => import('./styleguide/Styleguide'))
@@ -85,11 +86,17 @@ function NotFound() {
   )
 }
 
-// Signed in: the app's round avatar (the username's initial), opening the account page. Named by the username.
-function AccountAvatar({ username }: { username: string }) {
+// Signed in: the app's round avatar (card art or the username's initial), opening the account page. Named by the username.
+function AccountAvatar({ account }: { account: NonNullable<ReturnType<typeof useAuth>['account']> }) {
   return (
-    <Link to="/account" className={classes.avatar} aria-label={username} title={username}>
-      {username.slice(0, 1).toUpperCase()}
+    <Link to="/account" className={classes.avatarLink} aria-label={account.username} title={account.username}>
+      <UserAvatar
+        username={account.username}
+        avatarUrl={account.avatarUrl}
+        crop={account.avatarCrop}
+        size="md"
+        className={classes.avatar}
+      />
     </Link>
   )
 }
@@ -222,7 +229,7 @@ function Shell() {
               </nav>
             </Group>
             {account ? (
-              <AccountAvatar username={account.username} />
+              <AccountAvatar account={account} />
             ) : (
               <Group gap="sm" wrap="nowrap">
                 {account === null && (

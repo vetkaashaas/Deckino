@@ -16,6 +16,7 @@ import { DeckStatsLine } from './DeckStats'
 import { TextStyleBar, textStyleHint, useTextStyle } from './DeckTextEditor'
 import classes from './DeckPage.module.css'
 import { Icon } from '../components/Icon'
+import { UserAvatar } from '../components/UserAvatar'
 import { Playtest } from '../goldfish/Playtest'
 
 // "Copy to my decks": the same cards, as a new private deck of the visitor's own.
@@ -181,7 +182,7 @@ export default function PublicDeckPage() {
     )
   }
 
-  const { deck, owner, legality } = found
+  const { deck, owner, ownerAvatarUrl, ownerAvatarCrop, legality } = found
   const look = deckLook(deck)
   const all = [...deck.commander, ...deck.mainboard, ...deck.sideboard]
   const value = all.reduce((sum, e) => sum + (entryPrice(e, currency) ?? 0) * e.quantity, 0)
@@ -218,7 +219,10 @@ export default function PublicDeckPage() {
             {deck.name}
           </Title>
           <Group gap="md" mt="sm" className={classes.facts}>
-            <span>by {owner}</span>
+            <Group gap={6} wrap="nowrap">
+              {ownerAvatarUrl && <UserAvatar username={owner} avatarUrl={ownerAvatarUrl} crop={ownerAvatarCrop} size="xs" />}
+              <span>by {owner}</span>
+            </Group>
             <Badge variant="light" size="lg">
               {formatLabel(deck.format)}
             </Badge>

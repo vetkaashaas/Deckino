@@ -3,7 +3,7 @@ import { Pressable, SectionList, Share, StyleSheet, Text, View } from 'react-nat
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { useAccount } from '@/api/account';
+import { useAccount, type AvatarCrop } from '@/api/account';
 import { ApiError } from '@/api/client';
 import { copyDeck, exportPublicDeck, publicDeckUrl, useDecks, useDeckTokens, usePublicDeck, type DeckDetail } from '@/api/decks';
 import { useSignedIn } from '@/api/session';
@@ -11,7 +11,7 @@ import { DeckFacts, deckParts, EntryRow, PartTitle } from '@/components/deck-par
 import { Icon } from '@/components/icon';
 import { fileName, shareFile } from '@/components/share-file';
 import { attempt, showToast } from '@/components/toast';
-import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, ListRow, Sheet, Skeleton } from '@/components/ui';
+import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, ListRow, Sheet, Skeleton, UserAvatar } from '@/components/ui';
 import { colors, type } from '@/theme';
 
 // Someone's public deck, from Decks › Public or a deckino.com/deck link (AppPlan, Phase A8): read-only, with one main
@@ -68,7 +68,13 @@ export default function PublicDeckScreen() {
           <ErrorState message={found.error.message} onRetry={() => void found.refetch()} />
         )
       ) : (
-        <Deck owner={found.data.owner} legality={found.data.legality} deck={found.data.deck} />
+        <Deck
+          owner={found.data.owner}
+          ownerAvatarUrl={found.data.ownerAvatarUrl}
+          ownerAvatarCrop={found.data.ownerAvatarCrop}
+          legality={found.data.legality}
+          deck={found.data.deck}
+        />
       )}
       {/* One share button, as on your own deck's settings: the link, or the list as a file. */}
       <Sheet visible={sharing} title="Share" onClose={() => setSharing(false)}>
@@ -91,7 +97,19 @@ export default function PublicDeckScreen() {
   );
 }
 
-function Deck({ owner, legality, deck }: { owner: string; legality: string[]; deck: DeckDetail }) {
+function Deck({
+  owner,
+  ownerAvatarUrl,
+  ownerAvatarCrop,
+  legality,
+  deck,
+}: {
+  owner: string;
+  ownerAvatarUrl: string | null;
+  ownerAvatarCrop: AvatarCrop | null;
+  legality: string[];
+  deck: DeckDetail;
+}) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const signedIn = useSignedIn();
@@ -119,7 +137,10 @@ function Deck({ owner, legality, deck }: { owner: string; legality: string[]; de
         ListHeaderComponent={
           <View style={styles.header}>
             <DeckFacts deck={deck} warnings={legality} />
-            <Text style={[type.body, { color: colors.textMuted }]}>by {owner}</Text>
+            <View style={styles.ownerRow}>
+              {ownerAvatarUrl ? <UserAvatar username={owner} avatarUrl={ownerAvatarUrl} crop={ownerAvatarCrop} size={22} /> : null}
+              <Text style={[type.body, { color: colors.textMuted }]}>by {owner}</Text>
+            </View>
           </View>
         }
         renderSectionHeader={({ section }) => <PartTitle title={section.title} />}
@@ -144,6 +165,7 @@ const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: colors.background },
   list: { padding: 20, gap: 4 },
   header: { gap: 12, marginBottom: 4 },
+  ownerRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   bar: {
     position: 'absolute',
     left: 0,

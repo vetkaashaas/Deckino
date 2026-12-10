@@ -13,7 +13,6 @@ public interface IAccountEmails
     // Someone tried to register with an address that already has an account. The registration
     // response is the same either way (no account enumeration); the owner hears about it here.
     Task SendAlreadyRegisteredAsync(User user, string loginLink, string resetLink);
-    Task SendBetaInviteAsync(string toEmail);
 }
 
 public sealed record AccountEmail(DateTimeOffset SentAt, string To, string Subject, string Link);
@@ -35,9 +34,6 @@ public sealed class LogAccountEmails(ILogger<LogAccountEmails> logger, AccountEm
     public Task SendAlreadyRegisteredAsync(User user, string loginLink, string resetLink) =>
         SendAsync(user.Email!, templates.AlreadyRegistered(user.UserName!, loginLink, resetLink).Subject,
             $"{loginLink} (forgot your password? {resetLink})");
-
-    public Task SendBetaInviteAsync(string toEmail) =>
-        SendAsync(toEmail, templates.BetaInvite(toEmail, AccountEmailTemplates.BetaOptInLink).Subject, AccountEmailTemplates.BetaOptInLink);
 
     public IReadOnlyList<AccountEmail> SentTo(string email) =>
         _recent.Where(e => string.Equals(e.To, email, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -76,17 +72,12 @@ public sealed class ThrottledAccountEmails(IAccountEmails inner, ILogger<Throttl
     public Task SendAlreadyRegisteredAsync(User user, string loginLink, string resetLink) =>
         Allowed(user, "already-registered") ? inner.SendAlreadyRegisteredAsync(user, loginLink, resetLink) : Task.CompletedTask;
 
-    public Task SendBetaInviteAsync(string toEmail) =>
-        Allowed(toEmail, "beta-invite") ? inner.SendBetaInviteAsync(toEmail) : Task.CompletedTask;
-
     public void Dispose() => _limiter.Dispose();
 
-    private bool Allowed(User user, string kind) => Allowed(user.Email!, kind, user.Id.ToString());
-
-    private bool Allowed(string email, string kind, string? target = null)
+    private bool Allowed(User user, string kind)
     {
-        using var lease = _limiter.AttemptAcquire($"{kind}:{email.ToLowerInvariant()}");
-        if (!lease.IsAcquired) logger.LogWarning("Account email '{Kind}' to {Target} not sent: {PerHour} an hour already", kind, target ?? email, PerHour);
+        using var lease = _limiter.AttemptAcquire($"{kind}:{user.Email!.ToLowerInvariant()}");
+        if (!lease.IsAcquired) logger.LogWarning("Account email '{Kind}' to user {UserId} not sent: {PerHour} an hour already", kind, user.Id, PerHour);
         return lease.IsAcquired;
     }
 }

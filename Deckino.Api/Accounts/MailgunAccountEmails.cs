@@ -54,9 +54,6 @@ public sealed class MailgunAccountEmails(
     public Task SendAlreadyRegisteredAsync(User user, string loginLink, string resetLink) =>
         Enqueue(user.Email!, templates.AlreadyRegistered(user.UserName!, loginLink, resetLink));
 
-    public Task SendBetaInviteAsync(string toEmail) =>
-        Enqueue(toEmail, templates.BetaInvite(toEmail, AccountEmailTemplates.BetaOptInLink));
-
     public static void Configure(HttpClient http, MailgunOptions options)
     {
         http.BaseAddress = new Uri(options.BaseUrl + "/");

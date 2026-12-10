@@ -25,8 +25,6 @@ public static class AdminEndpoints
         });
         admin.MapGet("/catalogue", GetCatalogueAsync);
         admin.MapPost("/catalogue/sync", StartSync);
-        admin.MapGet("/beta-signups", GetBetaSignupsAsync);
-        admin.MapPost("/beta-signups/{id:guid}/invite", SendBetaInviteAsync);
         admin.MapGet("/training-uploads", GetTrainingUploadsAsync);
         admin.MapPut("/training-uploads", SaveTrainingUploadsAsync);
     }
@@ -59,31 +57,6 @@ public static class AdminEndpoints
                 Volatile.Write(ref _starting, 0);
             }
         });
-        return TypedResults.NoContent();
-    }
-
-    private static async Task<AdminBetaStatus> GetBetaSignupsAsync(DeckinoDbContext db, CancellationToken ct)
-    {
-        var webOnlyUsers = await db.Users.CountAsync(u => u.LastAppSignInAt == null, ct);
-        var signups = await (
-            from b in db.BetaSignups
-            join u in db.Users on b.UserId equals u.Id
-            orderby b.InvitedAt != null, b.CreatedAt descending
-            select new AdminBetaSignup(
-                b.Id, u.UserName ?? "", u.Email ?? "", b.GooglePlayEmail, b.PhoneModel, b.CreatedAt, b.InvitedAt,
-                u.LastAppSignInAt != null))
-            .ToListAsync(ct);
-        return new AdminBetaStatus(webOnlyUsers, signups);
-    }
-
-    private static async Task<IResult> SendBetaInviteAsync(
-        Guid id, DeckinoDbContext db, IAccountEmails emails, CancellationToken ct)
-    {
-        var signup = await db.BetaSignups.FirstOrDefaultAsync(b => b.Id == id, ct);
-        if (signup is null) return TypedResults.NotFound();
-        await emails.SendBetaInviteAsync(signup.GooglePlayEmail);
-        signup.InvitedAt = DateTimeOffset.UtcNow;
-        await db.SaveChangesAsync(ct);
         return TypedResults.NoContent();
     }
 
@@ -135,8 +108,3 @@ public record CatalogueRun(
     DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, DateTimeOffset BulkUpdatedAt, int CardsRead, int Inserted, int Updated,
     string? Error);
 
-public record AdminBetaStatus(int WebOnlyUsers, List<AdminBetaSignup> Signups);
-
-public record AdminBetaSignup(
-    Guid Id, string Username, string AccountEmail, string GooglePlayEmail, string? PhoneModel,
-    DateTimeOffset CreatedAt, DateTimeOffset? InvitedAt, bool HasUsedApp);

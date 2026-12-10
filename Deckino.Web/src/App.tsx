@@ -3,7 +3,6 @@ import { useDisclosure } from '@mantine/hooks'
 import { lazy, Suspense, useEffect } from 'react'
 import { createBrowserRouter, Link, Navigate, NavLink, Route, RouterProvider, Routes, useLocation } from 'react-router'
 import AccountPage, { PickUsernameDialog } from './account/AccountPage'
-import { AndroidBetaBanner } from './account/AndroidBetaBanner'
 import { useAuth } from './account/auth'
 import { AuthProvider } from './account/AuthProvider'
 import LoginPage from './account/LoginPage'
@@ -263,7 +262,6 @@ function Shell() {
       )}
 
       <AppShell.Main className={classes.main} data-tab-bar={account ? true : undefined}>
-        {account && !account.pickUsername && account.showBetaPrompt && <AndroidBetaBanner account={account} />}
         <div className={classes.page}>
           {pages}
         </div>

@@ -70,46 +70,6 @@ namespace Deckino.Api.Migrations
                     b.ToTable("app_sessions", (string)null);
                 });
 
-            modelBuilder.Entity("Deckino.Api.Accounts.BetaSignup", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uuid")
-                        .HasColumnName("id");
-
-                    b.Property<DateTimeOffset>("CreatedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("created_at");
-
-                    b.Property<string>("GooglePlayEmail")
-                        .IsRequired()
-                        .HasMaxLength(256)
-                        .HasColumnType("character varying(256)")
-                        .HasColumnName("google_play_email");
-
-                    b.Property<DateTimeOffset?>("InvitedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("invited_at");
-
-                    b.Property<string>("PhoneModel")
-                        .HasMaxLength(100)
-                        .HasColumnType("character varying(100)")
-                        .HasColumnName("phone_model");
-
-                    b.Property<Guid>("UserId")
-                        .HasColumnType("uuid")
-                        .HasColumnName("user_id");
-
-                    b.HasKey("Id")
-                        .HasName("pk_beta_signups");
-
-                    b.HasIndex("UserId")
-                        .IsUnique()
-                        .HasDatabaseName("ix_beta_signups_user_id");
-
-                    b.ToTable("beta_signups", (string)null);
-                });
-
             modelBuilder.Entity("Deckino.Api.Accounts.User", b =>
                 {
                     b.Property<Guid>("Id")
@@ -120,10 +80,6 @@ namespace Deckino.Api.Migrations
                     b.Property<int>("AccessFailedCount")
                         .HasColumnType("integer")
                         .HasColumnName("access_failed_count");
-
-                    b.Property<DateTimeOffset?>("BetaPromptDismissedAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("beta_prompt_dismissed_at");
 
                     b.Property<string>("ConcurrencyStamp")
                         .IsConcurrencyToken()
@@ -146,10 +102,6 @@ namespace Deckino.Api.Migrations
                     b.Property<bool>("IsAdmin")
                         .HasColumnType("boolean")
                         .HasColumnName("is_admin");
-
-                    b.Property<DateTimeOffset?>("LastAppSignInAt")
-                        .HasColumnType("timestamp with time zone")
-                        .HasColumnName("last_app_sign_in_at");
 
                     b.Property<bool>("LockoutEnabled")
                         .HasColumnType("boolean")
@@ -863,16 +815,6 @@ namespace Deckino.Api.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("fk_app_sessions_users_user_id");
-                });
-
-            modelBuilder.Entity("Deckino.Api.Accounts.BetaSignup", b =>
-                {
-                    b.HasOne("Deckino.Api.Accounts.User", null)
-                        .WithMany()
-                        .HasForeignKey("UserId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired()
-                        .HasConstraintName("fk_beta_signups_users_user_id");
                 });
 
             modelBuilder.Entity("Deckino.Api.Binders.Binder", b =>

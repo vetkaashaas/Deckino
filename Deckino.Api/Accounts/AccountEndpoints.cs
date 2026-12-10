@@ -51,8 +51,6 @@ public static class AccountEndpoints
             });
         account.MapPut("/password", ChangePasswordAsync).RequireAuthorization().RequireRateLimiting(PasswordCheckLimit)
             .Produces<AccessTokenResponse>();
-        account.MapPost("/beta-signup", BetaSignupAsync).RequireAuthorization();
-        account.MapPost("/beta-signup/dismiss", DismissBetaPromptAsync).RequireAuthorization();
         account.MapDelete("", DeleteAsync).RequireAuthorization().RequireRateLimiting(PasswordCheckLimit);
 
         // The app's sign-in: bearer tokens instead of the cookie (see AccountSetup). Every other endpoint takes both.
@@ -168,10 +166,7 @@ public static class AccountEndpoints
                 .SetProperty(x => x.RotatedAt, now)
                 .SetProperty(x => x.ExpiresAt, now + RefreshLifetime), ct);
         if (rotated == 1)
-        {
-            await db.Users.Where(u => u.Id == user.Id).ExecuteUpdateAsync(u => u.SetProperty(x => x.LastAppSignInAt, now), ct);
             return await IssueBearerAsync(signIn, user, sessionId, nextTokenId);
-        }
 
         var session = await db.AppSessions.FirstOrDefaultAsync(s => s.Id == sessionId && s.UserId == user.Id, ct);
         if (session is null || session.RevokedAt is not null || session.ExpiresAt <= now)
@@ -246,7 +241,6 @@ public static class AccountEndpoints
         db.AppSessions.Add(session);
         await db.AppSessions.Where(s => s.UserId == user.Id && (s.ExpiresAt <= now || s.RevokedAt != null)).ExecuteDeleteAsync();
         await db.SaveChangesAsync();
-        await db.Users.Where(u => u.Id == user.Id).ExecuteUpdateAsync(u => u.SetProperty(x => x.LastAppSignInAt, now));
         return await IssueBearerAsync(signIn, user, session.Id, session.CurrentTokenId);
     }
 
@@ -356,47 +350,6 @@ public static class AccountEndpoints
         return TypedResults.NoContent();
     }
 
-    private static async Task<Results<Ok<AccountResponse>, ValidationProblem, UnauthorizedHttpResult>> BetaSignupAsync(
-        BetaSignupRequest request, ClaimsPrincipal principal, UserManager<User> users, DeckinoDbContext db, CancellationToken ct)
-    {
-        if (await users.GetUserAsync(principal) is not { } user) return TypedResults.Unauthorized();
-        var googlePlayEmail = request.GooglePlayEmail?.Trim() ?? "";
-        if (!IsEmail(googlePlayEmail)) return Invalid("googlePlayEmail", "Enter a valid Google Play email address.");
-        var phoneModel = string.IsNullOrWhiteSpace(request.PhoneModel) ? null : request.PhoneModel.Trim();
-        if (phoneModel is { Length: > 100 }) return Invalid("phoneModel", "Phone model must be 100 characters or fewer.");
-
-        var now = DateTimeOffset.UtcNow;
-        var existing = await db.BetaSignups.FirstOrDefaultAsync(b => b.UserId == user.Id, ct);
-        if (existing is null)
-        {
-            db.BetaSignups.Add(new BetaSignup
-            {
-                Id = Guid.CreateVersion7(),
-                UserId = user.Id,
-                GooglePlayEmail = googlePlayEmail,
-                PhoneModel = phoneModel,
-                CreatedAt = now,
-            });
-        }
-        else
-        {
-            existing.GooglePlayEmail = googlePlayEmail;
-            existing.PhoneModel = phoneModel;
-        }
-        user.BetaPromptDismissedAt ??= now;
-        await db.SaveChangesAsync(ct);
-        return TypedResults.Ok(AccountResponse.From(user));
-    }
-
-    private static async Task<Results<Ok<AccountResponse>, UnauthorizedHttpResult>> DismissBetaPromptAsync(
-        ClaimsPrincipal principal, UserManager<User> users, DeckinoDbContext db, CancellationToken ct)
-    {
-        if (await users.GetUserAsync(principal) is not { } user) return TypedResults.Unauthorized();
-        user.BetaPromptDismissedAt ??= DateTimeOffset.UtcNow;
-        await db.SaveChangesAsync(ct);
-        return TypedResults.Ok(AccountResponse.From(user));
-    }
-
     // Permanent: the account and everything it owns. Later phases' tables cascade from the user.
     private static async Task<Results<NoContent, ValidationProblem, UnauthorizedHttpResult>> DeleteAsync(
         [FromBody] DeleteAccountRequest request, ClaimsPrincipal principal, UserManager<User> users, SignInManager<User> signIn)
@@ -462,13 +415,11 @@ public record ChangeUsernameRequest(string? Username);
 public record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
 public record DeleteAccountRequest(string? Password);
 public record RefreshRequest(string? RefreshToken);
-public record BetaSignupRequest(string? GooglePlayEmail, string? PhoneModel);
 
 // HasPassword is false for an account made with Google or Apple until forgot password sets one.
 public record AccountResponse(Guid Id, string Username, string Email, DateTimeOffset CreatedAt, bool IsAdmin, bool HasPassword,
-    bool PickUsername, bool HasUsedApp, bool ShowBetaPrompt)
+    bool PickUsername)
 {
     public static AccountResponse From(User user) =>
-        new(user.Id, user.UserName!, user.Email!, user.CreatedAt, user.IsAdmin, user.PasswordHash is not null, user.PickUsername,
-            user.LastAppSignInAt is not null, user.LastAppSignInAt is null && user.BetaPromptDismissedAt is null);
+        new(user.Id, user.UserName!, user.Email!, user.CreatedAt, user.IsAdmin, user.PasswordHash is not null, user.PickUsername);
 }

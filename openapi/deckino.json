@@ -1289,64 +1289,6 @@
         }
       }
     },
-    "/api/account/beta-signup": {
-      "post": {
-        "tags": [
-          "AccountEndpoints"
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BetaSignupRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccountResponse"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Bad Request",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/account/beta-signup/dismiss": {
-      "post": {
-        "tags": [
-          "AccountEndpoints"
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AccountResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/api/account": {
       "delete": {
         "tags": [
@@ -2760,48 +2702,6 @@
         }
       }
     },
-    "/api/admin/beta-signups": {
-      "get": {
-        "tags": [
-          "AdminEndpoints"
-        ],
-        "responses": {
-          "200": {
-            "description": "OK",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AdminBetaStatus"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/admin/beta-signups/{id}/invite": {
-      "post": {
-        "tags": [
-          "AdminEndpoints"
-        ],
-        "parameters": [
-          {
-            "name": "id",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "format": "uuid"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "OK"
-          }
-        }
-      }
-    },
     "/api/admin/training-uploads": {
       "get": {
         "tags": [
@@ -2895,9 +2795,7 @@
           "createdAt",
           "isAdmin",
           "hasPassword",
-          "pickUsername",
-          "hasUsedApp",
-          "showBetaPrompt"
+          "pickUsername"
         ],
         "type": "object",
         "properties": {
@@ -2922,12 +2820,6 @@
             "type": "boolean"
           },
           "pickUsername": {
-            "type": "boolean"
-          },
-          "hasUsedApp": {
-            "type": "boolean"
-          },
-          "showBetaPrompt": {
             "type": "boolean"
           }
         }
@@ -3027,73 +2919,6 @@
           }
         }
       },
-      "AdminBetaSignup": {
-        "required": [
-          "id",
-          "username",
-          "accountEmail",
-          "googlePlayEmail",
-          "phoneModel",
-          "createdAt",
-          "invitedAt",
-          "hasUsedApp"
-        ],
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "username": {
-            "type": "string"
-          },
-          "accountEmail": {
-            "type": "string"
-          },
-          "googlePlayEmail": {
-            "type": "string"
-          },
-          "phoneModel": {
-            "type": [
-              "null",
-              "string"
-            ]
-          },
-          "createdAt": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "invitedAt": {
-            "type": [
-              "null",
-              "string"
-            ],
-            "format": "date-time"
-          },
-          "hasUsedApp": {
-            "type": "boolean"
-          }
-        }
-      },
-      "AdminBetaStatus": {
-        "required": [
-          "webOnlyUsers",
-          "signups"
-        ],
-        "type": "object",
-        "properties": {
-          "webOnlyUsers": {
-            "type": "integer",
-            "format": "int32"
-          },
-          "signups": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/AdminBetaSignup"
-            }
-          }
-        }
-      },
       "AppConfigResponse": {
         "required": [
           "minimumVersion",
@@ -3175,27 +3000,6 @@
           },
           "message": {
             "type": "string"
-          }
-        }
-      },
-      "BetaSignupRequest": {
-        "required": [
-          "googlePlayEmail",
-          "phoneModel"
-        ],
-        "type": "object",
-        "properties": {
-          "googlePlayEmail": {
-            "type": [
-              "null",
-              "string"
-            ]
-          },
-          "phoneModel": {
-            "type": [
-              "null",
-              "string"
-            ]
           }
         }
       },

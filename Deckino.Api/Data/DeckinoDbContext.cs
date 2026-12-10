@@ -25,7 +25,6 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
     public DbSet<WantedCard> WantedCards => Set<WantedCard>();
     public DbSet<CardPriceSnapshot> CardPriceSnapshots => Set<CardPriceSnapshot>();
     public DbSet<AppSession> AppSessions => Set<AppSession>();
-    public DbSet<BetaSignup> BetaSignups => Set<BetaSignup>();
     public DbSet<TrainingUploadConfig> TrainingUploadConfigs => Set<TrainingUploadConfig>();
 
     // Encrypt login cookies and email tokens; stored here so they survive redeploys.
@@ -45,13 +44,6 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
             session.HasOne<User>().WithMany().HasForeignKey(s => s.UserId).OnDelete(DeleteBehavior.Cascade);
             session.HasIndex(s => s.UserId);
             session.HasIndex(s => s.ExpiresAt);
-        });
-        modelBuilder.Entity<BetaSignup>(signup =>
-        {
-            signup.HasOne<User>().WithMany().HasForeignKey(b => b.UserId).OnDelete(DeleteBehavior.Cascade);
-            signup.HasIndex(b => b.UserId).IsUnique();
-            signup.Property(b => b.GooglePlayEmail).HasMaxLength(256);
-            signup.Property(b => b.PhoneModel).HasMaxLength(100);
         });
         modelBuilder.Entity<TrainingUploadConfig>(config =>
         {

@@ -78,7 +78,11 @@ export function CardSheet({
   return (
     <View style={styles.screen}>
       <Backdrop />
-      <ScrollView contentContainerStyle={[styles.content, { paddingBottom: 24 + insets.bottom }]}>
+      <ScrollView
+        contentContainerStyle={[styles.content, { paddingBottom: 24 + insets.bottom }]}
+        keyboardDismissMode="interactive"
+        automaticallyAdjustKeyboardInsets
+      >
         <View style={styles.head}>
           {/* The other printings right under the picture they'd replace. */}
           <View style={styles.pictureColumn}>

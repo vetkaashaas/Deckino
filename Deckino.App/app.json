@@ -84,6 +84,7 @@
       "expo-dev-client",
       "expo-asset",
       "onnxruntime-react-native",
+      "./plugins/with-ort-local-pod",
       "expo-image",
       [
         "expo-build-properties",

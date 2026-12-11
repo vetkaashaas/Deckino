@@ -41,6 +41,7 @@ example
 # generated native folders
 /ios
 /android
+/.ort-ios-pod
 
 # E2E (scripts/app-e2e.ps1)
 e2e-results/

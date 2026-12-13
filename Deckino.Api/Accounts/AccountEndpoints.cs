@@ -51,6 +51,7 @@ public static class AccountEndpoints
             });
         account.MapPut("/password", ChangePasswordAsync).RequireAuthorization().RequireRateLimiting(PasswordCheckLimit)
             .Produces<AccessTokenResponse>();
+        account.MapPut("/avatar", ChangeAvatarAsync).RequireAuthorization();
         account.MapDelete("", DeleteAsync).RequireAuthorization().RequireRateLimiting(PasswordCheckLimit);
 
         // The app's sign-in: bearer tokens instead of the cookie (see AccountSetup). Every other endpoint takes both.
@@ -123,12 +124,12 @@ public static class AccountEndpoints
     }
 
     private static async Task<Results<Ok<AccountResponse>, ProblemHttpResult>> LoginAsync(
-        LoginRequest request, UserManager<User> users, SignInManager<User> signIn)
+        LoginRequest request, UserManager<User> users, SignInManager<User> signIn, DeckinoDbContext db, CancellationToken ct)
     {
         var (user, problem) = await CheckLoginAsync(request, users, signIn);
         if (user is null) return problem!;
         await signIn.SignInAsync(user, isPersistent: true);
-        return TypedResults.Ok(AccountResponse.From(user));
+        return TypedResults.Ok(await AccountResponseAsync(user, db, ct));
     }
 
     // The app's login: the website's rules and answers, with a token pair instead of a cookie.
@@ -314,7 +315,7 @@ public static class AccountEndpoints
     }
 
     private static async Task<Results<Ok<AccountResponse>, UnauthorizedHttpResult>> MeAsync(
-        ClaimsPrincipal principal, UserManager<User> users, SignInManager<User> signIn)
+        ClaimsPrincipal principal, UserManager<User> users, SignInManager<User> signIn, DeckinoDbContext db, CancellationToken ct)
     {
         if (principal.Identity?.IsAuthenticated != true) return TypedResults.Unauthorized();
         if (await users.GetUserAsync(principal) is not { } user)
@@ -322,19 +323,51 @@ public static class AccountEndpoints
             await signIn.SignOutAsync(); // the account was deleted
             return TypedResults.Unauthorized();
         }
-        return TypedResults.Ok(AccountResponse.From(user));
+        return TypedResults.Ok(await AccountResponseAsync(user, db, ct));
     }
 
     // The app (bearer) gets a new token pair instead of the account; see RenewSessionAsync.
     private static async Task<Results<Ok<AccountResponse>, SignInHttpResult, ValidationProblem, UnauthorizedHttpResult>> ChangeUsernameAsync(
-        ChangeUsernameRequest request, HttpContext http, ClaimsPrincipal principal, UserManager<User> users, SignInManager<User> signIn, DeckinoDbContext db)
+        ChangeUsernameRequest request, HttpContext http, ClaimsPrincipal principal, UserManager<User> users, SignInManager<User> signIn, DeckinoDbContext db, CancellationToken ct)
     {
         if (await users.GetUserAsync(principal) is not { } user) return TypedResults.Unauthorized();
         user.PickUsername = false; // saved with the name, even an unchanged one (keeping the suggestion)
         var result = await users.SetUserNameAsync(user, request.Username?.Trim());
         if (!result.Succeeded) return Invalid(result.Errors);
         if (await RenewSessionAsync(http, signIn, db, user) is { } tokens) return tokens;
-        return TypedResults.Ok(AccountResponse.From(user));
+        return TypedResults.Ok(await AccountResponseAsync(user, db, ct));
+    }
+
+    // Profile pictures come only from MTG card art in the catalogue (or null to clear back to the initial).
+    private static async Task<Results<Ok<AccountResponse>, ValidationProblem, UnauthorizedHttpResult>> ChangeAvatarAsync(
+        ChangeAvatarRequest request, ClaimsPrincipal principal, UserManager<User> users, DeckinoDbContext db, CancellationToken ct)
+    {
+        if (await users.GetUserAsync(principal) is not { } user) return TypedResults.Unauthorized();
+        if (request.ScryfallId is null)
+        {
+            user.AvatarCardId = null;
+            user.AvatarX = null;
+            user.AvatarY = null;
+            user.AvatarZoom = null;
+            await db.SaveChangesAsync(ct);
+            return TypedResults.Ok(AccountResponse.From(user, null));
+        }
+
+        var card = await db.Cards.AsNoTracking().FirstOrDefaultAsync(c => c.Id == request.ScryfallId.Value, ct);
+        if (card is null) return Invalid("scryfallId", "That card doesn't exist.");
+        var artUrl = card.FrontImages?.ArtCrop;
+        if (string.IsNullOrEmpty(artUrl)) return Invalid("scryfallId", "That printing has no artwork.");
+
+        var x = request.X is { } rx && double.IsFinite(rx) ? Math.Clamp(rx, 0.0, 1.0) : 0.5;
+        var y = request.Y is { } ry && double.IsFinite(ry) ? Math.Clamp(ry, 0.0, 1.0) : 0.5;
+        var zoom = request.Zoom is { } rz && double.IsFinite(rz) ? Math.Clamp(rz, 1.0, 4.0) : 1.0;
+
+        user.AvatarCardId = card.Id;
+        user.AvatarX = x;
+        user.AvatarY = y;
+        user.AvatarZoom = zoom;
+        await db.SaveChangesAsync(ct);
+        return TypedResults.Ok(AccountResponse.From(user, artUrl));
     }
 
     // The app (bearer) gets a new token pair instead of 204; see RenewSessionAsync.
@@ -377,6 +410,24 @@ public static class AccountEndpoints
             : field == "currentPassword" ? "Current password is incorrect." : "Password is incorrect.");
     }
 
+    private static async Task<AccountResponse> AccountResponseAsync(User user, DeckinoDbContext db, CancellationToken ct) =>
+        AccountResponse.From(user, await LoadAvatarUrlAsync(user.AvatarCardId, db, ct));
+
+    internal static async Task<string?> LoadAvatarUrlAsync(Guid? avatarCardId, DeckinoDbContext db, CancellationToken ct)
+    {
+        if (avatarCardId is not { } id) return null;
+        var card = await db.Cards.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id, ct);
+        return card?.FrontImages?.ArtCrop;
+    }
+
+    internal static async Task<Dictionary<Guid, string?>> LoadAvatarUrlsAsync(IEnumerable<Guid?> avatarCardIds, DeckinoDbContext db, CancellationToken ct)
+    {
+        var ids = avatarCardIds.Where(id => id is not null).Select(id => id!.Value).Distinct().ToList();
+        if (ids.Count == 0) return [];
+        var cards = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToListAsync(ct);
+        return cards.ToDictionary(c => c.Id, c => c.FrontImages?.ArtCrop);
+    }
+
     private static async Task SendVerificationAsync(User user, UserManager<User> users, IAccountEmails emails, SiteLinks links)
     {
         var token = await users.GenerateEmailConfirmationTokenAsync(user);
@@ -412,14 +463,21 @@ public record EmailRequest(string? Email);
 public record LoginRequest(string? Email, string? Password);
 public record ResetPasswordRequest(Guid UserId, string? Token, string? Password);
 public record ChangeUsernameRequest(string? Username);
+public record ChangeAvatarRequest(Guid? ScryfallId, double? X = null, double? Y = null, double? Zoom = null);
+public record AvatarCrop(double X, double Y, double Zoom)
+{
+    public static AvatarCrop? From(string? avatarUrl, double? x, double? y, double? zoom) =>
+        string.IsNullOrEmpty(avatarUrl) ? null : new(x ?? 0.5, y ?? 0.5, zoom ?? 1.0);
+}
 public record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
 public record DeleteAccountRequest(string? Password);
 public record RefreshRequest(string? RefreshToken);
 
 // HasPassword is false for an account made with Google or Apple until forgot password sets one.
 public record AccountResponse(Guid Id, string Username, string Email, DateTimeOffset CreatedAt, bool IsAdmin, bool HasPassword,
-    bool PickUsername)
+    bool PickUsername, Guid? AvatarCardId, string? AvatarUrl, AvatarCrop? AvatarCrop)
 {
-    public static AccountResponse From(User user) =>
-        new(user.Id, user.UserName!, user.Email!, user.CreatedAt, user.IsAdmin, user.PasswordHash is not null, user.PickUsername);
+    public static AccountResponse From(User user, string? avatarUrl) =>
+        new(user.Id, user.UserName!, user.Email!, user.CreatedAt, user.IsAdmin, user.PasswordHash is not null, user.PickUsername,
+            user.AvatarCardId, avatarUrl, AvatarCrop.From(avatarUrl, user.AvatarX, user.AvatarY, user.AvatarZoom));
 }

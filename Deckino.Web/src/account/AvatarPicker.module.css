@@ -1,0 +1,150 @@
+.body {
+  max-height: min(76dvh, 640px);
+  overflow-y: auto;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: var(--mantine-spacing-md) var(--mantine-spacing-sm);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.skeletonCell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+}
+
+.option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 8px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--mantine-radius-md);
+  text-align: center;
+  transition:
+    background-color 150ms ease-out,
+    border-color 150ms ease-out,
+    transform 150ms ease-out;
+}
+
+.option:hover,
+.option:focus-visible {
+  background: rgb(121 17 203 / 0.14);
+  border-color: var(--mantine-color-purple-4);
+}
+
+.option[data-current] {
+  background: rgb(121 17 203 / 0.22);
+  border-color: var(--mantine-color-purple-4);
+}
+
+.circle {
+  position: relative;
+  display: block;
+  width: 92px;
+  height: 92px;
+  overflow: hidden;
+  border: var(--deckino-hairline);
+  border-radius: 50%;
+  background: var(--mantine-color-dark-6);
+}
+
+.option[data-current] .circle {
+  border-color: var(--mantine-color-purple-4);
+}
+
+.art {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.badge {
+  position: absolute;
+  inset: auto 50% 4px auto;
+  transform: translateX(50%);
+}
+
+.name {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  color: var(--mantine-color-text);
+  font-size: var(--mantine-font-size-xs);
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.meta {
+  color: var(--mantine-color-dimmed);
+  font-size: 11px;
+}
+
+.footer {
+  padding-top: var(--mantine-spacing-sm);
+  border-top: var(--deckino-hairline);
+}
+
+.currentBar {
+  padding: var(--mantine-spacing-sm) var(--mantine-spacing-md);
+  border: var(--deckino-hairline);
+  border-radius: var(--mantine-radius-md);
+  background: var(--deckino-surface);
+}
+
+/* Interactive circular crop stage: full art underneath, dark mask with circular cutout on top. */
+.stage {
+  position: relative;
+  overflow: hidden;
+  border: var(--deckino-hairline);
+  border-radius: var(--mantine-radius-lg);
+  background: var(--mantine-color-dark-8);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.stage:active {
+  cursor: grabbing;
+}
+
+.stageImage {
+  position: absolute;
+  max-width: none;
+  pointer-events: none;
+  user-select: none;
+}
+
+.stageMask {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  border: 2px solid var(--mantine-color-purple-4);
+  border-radius: 50%;
+  box-shadow: 0 0 0 9999px rgb(11 6 16 / 0.72);
+  pointer-events: none;
+}
+
+.zoomBar {
+  display: flex;
+  align-items: center;
+  gap: var(--mantine-spacing-sm);
+  width: min(280px, 100%);
+  color: var(--mantine-color-dimmed);
+}
+
+.cropActions {
+  padding-top: var(--mantine-spacing-sm);
+  border-top: var(--deckino-hairline);
+}

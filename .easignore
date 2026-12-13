@@ -29,6 +29,7 @@ yarn-error.*
 /Deckino.App/android
 /Deckino.App/modules/*/android/build
 /Deckino.App/ios
+/Deckino.App/.ort-ios-pod
 /Deckino.App/e2e-results
 /Deckino.App/example
 /Deckino.App/assets/models/**/*.pt

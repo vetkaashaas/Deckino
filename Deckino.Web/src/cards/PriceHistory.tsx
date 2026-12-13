@@ -11,9 +11,15 @@ import { Icon } from '../components/Icon'
 
 // GET /api/cards/{id}/prices: one row per day, oldest first, up to 90 days.
 type PricePoint = Api.PricePoint
+type PriceCard = Pick<CardDetail, 'id' | 'finishes' | 'prices'>
 
-const height = 220
-const pad = { top: 12, right: 16, bottom: 28, left: 64 }
+const periods = [
+  { value: '7', label: '7d', days: 7 },
+  { value: '30', label: '30d', days: 30 },
+  { value: '90', label: '90d', days: 90 },
+] as const
+type Period = (typeof periods)[number]['value']
+
 const day = 86_400_000
 
 // Round tick values from at or below min to at or above max, so the line stays inside the chart (the last tick
@@ -71,17 +77,34 @@ function Movement({ label, now, then, currency }: { label: string; now: number |
   )
 }
 
-// A printing's 90-day price chart in one finish and currency, with 24h / 7d / 30d movement against today's price.
-export function PriceHistory({ card, currency }: { card: CardDetail; currency: Currency }) {
+// A printing's price chart in one finish and currency, with 24h / 7d / 30d movement against today's price
+// and a selectable time period (7d / 30d / 90d).
+export function PriceHistory({
+  card,
+  currency,
+  finish: controlledFinish,
+  compact = false,
+}: {
+  card: PriceCard
+  currency: Currency
+  finish?: Finish
+  compact?: boolean
+}) {
   const [points, setPoints] = useState<PricePoint[] | null>()
   const finishes = card.finishes.filter((f) => priceOf(card.prices, f, currency) !== null)
   const [chosen, setChosen] = useState<Finish | null>(null)
-  const finish = chosen && finishes.includes(chosen) ? chosen : (finishes[0] ?? 'nonfoil')
+  const [period, setPeriod] = useState<Period>('90')
+  const finish = controlledFinish ?? (chosen && finishes.includes(chosen) ? chosen : (finishes[0] ?? 'nonfoil'))
   const { ref, width } = useElementSize()
   const [hover, setHover] = useState<number | null>(null)
 
+  const height = compact ? 148 : 220
+  const pad = compact ? { top: 10, right: 12, bottom: 24, left: 52 } : { top: 12, right: 16, bottom: 28, left: 64 }
+
   useEffect(() => {
     let current = true
+    setPoints(undefined)
+    setHover(null)
     getJson(`/api/cards/${card.id}/prices`)
       .then((p) => current && setPoints(p))
       .catch(() => current && setPoints(null))
@@ -90,14 +113,17 @@ export function PriceHistory({ card, currency }: { card: CardDetail; currency: C
     }
   }, [card.id])
 
-  const series = (points ?? []).flatMap((p) => {
+  const fullSeries = (points ?? []).flatMap((p) => {
     const value = priceOf(p, finish, currency)
     return value === null ? [] : [{ date: p.date, value }]
   })
+  const periodDays = periods.find((p) => p.value === period)!.days
+  const cutoff = new Date(Date.now() - periodDays * day).toISOString().slice(0, 10)
+  const series = period === '90' ? fullSeries : fullSeries.filter((p) => p.date >= cutoff)
   const now = priceOf(card.prices, finish, currency)
 
   if (points === undefined) return <div className={classes.chart} style={{ height }} aria-busy="true" />
-  if (finishes.length === 0) return null
+  if (finishes.length === 0 && fullSeries.length === 0) return null
 
   const values = series.map((p) => p.value)
   const yTicks = series.length ? ticks(Math.min(...values), Math.max(...values)) : []
@@ -111,7 +137,7 @@ export function PriceHistory({ card, currency }: { card: CardDetail; currency: C
   const line = series.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.value).toFixed(1)}`).join('')
   const area = series.length > 1 ? `${line}L${x(series.length - 1)},${pad.top + plotH}L${x(0)},${pad.top + plotH}Z` : ''
   const last = series.length - 1
-  const shown = hover ?? null
+  const shown = hover !== null && hover < series.length ? hover : null
 
   function pick(clientX: number, rect: DOMRect) {
     const px = clientX - rect.left
@@ -122,24 +148,59 @@ export function PriceHistory({ card, currency }: { card: CardDetail; currency: C
     setHover(best)
   }
 
+  const periodControl = (
+    <SegmentedControl
+      aria-label="Time period"
+      size="xs"
+      value={period}
+      onChange={(p) => {
+        setPeriod(p as Period)
+        setHover(null)
+      }}
+      data={periods.map((p) => ({ value: p.value, label: p.label }))}
+    />
+  )
+
   return (
     <div>
-      <Group justify="space-between" align="flex-end" mb="sm" gap="md">
-        <Group gap="lg">
-          <Movement label="24h" now={now} then={priceAgo(series, 1)} currency={currency} />
-          <Movement label="7d" now={now} then={priceAgo(series, 7)} currency={currency} />
-          <Movement label="30d" now={now} then={priceAgo(series, 30)} currency={currency} />
+      {compact ? (
+        <>
+          <Group justify="space-between" align="center" mb="xs" gap="xs">
+            <Text fw={600} size="sm">
+              Price history
+            </Text>
+            {periodControl}
+          </Group>
+          <Group gap="md" mb="xs" wrap="wrap">
+            <Movement label="24h" now={now} then={priceAgo(fullSeries, 1)} currency={currency} />
+            <Movement label="7d" now={now} then={priceAgo(fullSeries, 7)} currency={currency} />
+            <Movement label="30d" now={now} then={priceAgo(fullSeries, 30)} currency={currency} />
+          </Group>
+        </>
+      ) : (
+        <Group justify="space-between" align="flex-end" mb="sm" gap="md" wrap="wrap">
+          <Group gap="lg">
+            <Movement label="24h" now={now} then={priceAgo(fullSeries, 1)} currency={currency} />
+            <Movement label="7d" now={now} then={priceAgo(fullSeries, 7)} currency={currency} />
+            <Movement label="30d" now={now} then={priceAgo(fullSeries, 30)} currency={currency} />
+          </Group>
+          <Group gap="xs" wrap="wrap">
+            {periodControl}
+            {!controlledFinish && finishes.length > 1 && (
+              <SegmentedControl
+                aria-label="Finish"
+                size="xs"
+                value={finish}
+                onChange={(f) => {
+                  setChosen(f as Finish)
+                  setHover(null)
+                }}
+                data={finishes.map((f) => ({ value: f, label: finishLabels[f] }))}
+              />
+            )}
+          </Group>
         </Group>
-        {finishes.length > 1 && (
-          <SegmentedControl
-            aria-label="Finish"
-            size="xs"
-            value={finish}
-            onChange={(f) => setChosen(f as Finish)}
-            data={finishes.map((f) => ({ value: f, label: finishLabels[f] }))}
-          />
-        )}
-      </Group>
+      )}
 
       <div ref={ref} className={classes.chart}>
         {series.length === 0 ? (
@@ -199,7 +260,7 @@ export function PriceHistory({ card, currency }: { card: CardDetail; currency: C
         )}
       </div>
 
-      {series.length > 0 && (
+      {!compact && series.length > 0 && (
         <details className={classes.table}>
           <summary>Show as table</summary>
           <Table striped withRowBorders={false} fz="sm">

@@ -10,7 +10,7 @@ import { formatPrice } from '@/components/card-visuals';
 import { Icon, type IconName } from '@/components/icon';
 import { showToast } from '@/components/toast';
 import { showDialog } from '@/components/dialog';
-import { Button, ListRow, Skeleton, SwitchRow } from '@/components/ui';
+import { Button, ListRow, Skeleton, SwitchRow, UserAvatar } from '@/components/ui';
 import { choiceLabel, setPreferences, usePreferences, type ChoiceKey } from '@/preferences';
 import {
   checkModelUpdates,
@@ -146,6 +146,7 @@ function SignInPanel() {
 }
 
 function AccountHeader() {
+  const router = useRouter();
   const account = useAccount().data;
   const { currency } = usePreferences();
   const summary = useProfileSummary(currency);
@@ -153,9 +154,21 @@ function AccountHeader() {
   return (
     <View style={styles.panel}>
       <View style={styles.identity}>
-        <View style={styles.initial}>
-          <Text style={styles.initialText}>{account?.username.slice(0, 1).toUpperCase() ?? ''}</Text>
-        </View>
+        <Pressable
+          onPress={() => router.push('/account/avatar')}
+          accessibilityRole="button"
+          accessibilityLabel="Change profile picture"
+          hitSlop={4}
+          style={({ pressed }) => [pressed && { opacity: 0.8 }]}
+        >
+          <UserAvatar
+            username={account?.username}
+            avatarUrl={account?.avatarUrl}
+            crop={account?.avatarCrop}
+            size={56}
+            borderColor={colors.lavender}
+          />
+        </Pressable>
         <View style={styles.flex}>
           {account ? (
             <>
@@ -183,6 +196,11 @@ function AccountRows() {
   const account = useAccount().data;
   return (
     <>
+      <ListRow
+        title="Profile picture"
+        trailing={<Value text={account?.avatarUrl ? 'Card art' : 'None'} chevron />}
+        onPress={() => router.push('/account/avatar')}
+      />
       <ListRow title="Username" trailing={<Value text={account?.username ?? ''} chevron />} onPress={() => router.push('/account/username')} />
       <ListRow title="Email" trailing={<Value text={account?.email ?? ''} />} />
       {account?.hasPassword === false ? (
@@ -361,17 +379,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(121, 17, 203, 0.18)',
   },
   identity: { flexDirection: 'row', alignItems: 'center', gap: 14 },
-  initial: {
-    width: 56,
-    height: 56,
-    borderRadius: radius.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: 'rgba(121, 17, 203, 0.35)',
-    borderWidth: 1,
-    borderColor: colors.lavender,
-  },
-  initialText: { fontFamily: fonts.heading, fontSize: 24, fontWeight: '600', color: colors.text },
   nameSkeleton: { height: 24, width: '60%' },
   stats: { flexDirection: 'row', marginTop: 8 },
   stat: { flex: 1, alignItems: 'center', gap: 2 },

@@ -8,7 +8,9 @@ import { conditions, languages, useDefaultCondition, useDefaultLanguage, type Co
 import { ArtHeader } from '../components/ArtHeader'
 import { useCurrency } from '../components/currency'
 import { CurrencyToggle } from '../components/CurrencyToggle'
+import { UserAvatar } from '../components/UserAvatar'
 import { useAuth, type Account } from './auth'
+import { AvatarPicker } from './AvatarPicker'
 import classes from './AccountPage.module.css'
 import { rules, useApiSubmit } from './forms'
 
@@ -86,6 +88,41 @@ export function PickUsernameDialog({ account }: { account: Account }) {
         </Stack>
       </form>
     </Modal>
+  )
+}
+
+function AvatarRow({
+  account,
+  onOpen,
+  savedMessage,
+}: {
+  account: Account
+  onOpen: () => void
+  savedMessage: string | null
+}) {
+  return (
+    <Row
+      title="Profile picture"
+      description="Art from any Magic card."
+      action={
+        <Button
+          variant="default"
+          size="xs"
+          aria-label={account.avatarUrl ? 'Change profile picture' : 'Choose profile picture'}
+          onClick={onOpen}
+        >
+          {account.avatarUrl ? 'Change' : 'Choose'}
+        </Button>
+      }
+    >
+      <Group gap="sm" wrap="nowrap">
+        <UserAvatar username={account.username} avatarUrl={account.avatarUrl} crop={account.avatarCrop} size="sm" />
+        <Text size="sm" c={account.avatarUrl ? undefined : 'dimmed'}>
+          {account.avatarUrl ? 'Card art selected' : 'Using your initial'}
+        </Text>
+      </Group>
+      {savedMessage && <Saved>{savedMessage}</Saved>}
+    </Row>
   )
 }
 
@@ -302,19 +339,37 @@ export default function AccountPage() {
   // Set when the user logs out or deletes the account here, so the signed-out state that follows
   // sends them home rather than to the login page.
   const [leaving, setLeaving] = useState(false)
+  const [avatarOpen, avatarModal] = useDisclosure()
+  const [avatarSaved, setAvatarSaved] = useState<string | null>(null)
 
   if (account === undefined || (account === null && leaving)) return null
   if (account === null) return <Navigate to={`/login?returnTo=${encodeURIComponent(location.pathname)}`} replace />
+
+  const openAvatarPicker = () => {
+    setAvatarSaved(null)
+    avatarModal.open()
+  }
 
   const since = new Date(account.createdAt).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
   return (
     <>
       <ArtHeader>
         <div className={classes.identity}>
-          {/* The top bar's avatar, bigger. */}
-          <span className={classes.avatar} aria-hidden="true">
-            {account.username.slice(0, 1).toUpperCase()}
-          </span>
+          {/* The top bar's avatar, bigger; clicking opens the card-art picker. */}
+          <button
+            type="button"
+            className={classes.avatarButton}
+            aria-label="Edit profile picture"
+            onClick={openAvatarPicker}
+          >
+            <UserAvatar
+              username={account.username}
+              avatarUrl={account.avatarUrl}
+              crop={account.avatarCrop}
+              size="lg"
+              className={classes.avatar}
+            />
+          </button>
           <div className={classes.who}>
             <Text size="xs" c="dimmed" fw={700} tt="uppercase" className={classes.eyebrow}>
               Your account
@@ -341,6 +396,7 @@ export default function AccountPage() {
       </ArtHeader>
       <Container size="lg">
         <Panel title="Account">
+          <AvatarRow account={account} onOpen={openAvatarPicker} savedMessage={avatarSaved} />
           <UsernameRow account={account} />
           <Row title="Email" description="Private. Only used for account emails.">
             <Text className={classes.text}>{account.email}</Text>
@@ -372,6 +428,12 @@ export default function AccountPage() {
           />
         </Panel>
       </Container>
+      <AvatarPicker
+        opened={avatarOpen}
+        onClose={avatarModal.close}
+        account={account}
+        onSaved={(removed) => setAvatarSaved(removed ? 'Profile picture removed' : 'Profile picture saved')}
+      />
     </>
   )
 }

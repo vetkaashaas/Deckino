@@ -12,7 +12,7 @@ import {
   Text,
   TextInput,
 } from '@mantine/core'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router'
 import { getJson, sendJson } from '../api'
 import { CardImage } from '../components/CardImage'
@@ -73,6 +73,7 @@ export function AllCards({
   const [hasMore, setHasMore] = useState(false)
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [reload, setReload] = useState(0)
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
 
   const [selected, setSelected] = useState<Set<string>>(() => new Set())
   const [inspecting, setInspecting] = useState<CollectionCardGroup | null>(null)
@@ -114,6 +115,23 @@ export function AllCards({
       current = false
     }
   }, [q, binderFilter, sortOption, currency, page, reload])
+
+  useEffect(() => {
+    if (!hasMore || state !== 'ready') return
+    const node = loadMoreRef.current
+    if (!node || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setState('loading')
+          setPage((p) => p + 1)
+        }
+      },
+      { rootMargin: '400px 0px' },
+    )
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [hasMore, state])
 
   const selectedGroups = useMemo(() => cards.filter((c) => selected.has(c.oracleId)), [cards, selected])
   const selectedCopyCount = useMemo(() => selectedGroups.reduce((sum, g) => sum + g.count, 0), [selectedGroups])
@@ -247,17 +265,19 @@ export function AllCards({
           </ul>
 
           {hasMore && (
-            <Button
-              variant="default"
-              mt="md"
-              loading={state === 'loading'}
-              onClick={() => {
-                setState('loading')
-                setPage((p) => p + 1)
-              }}
-            >
-              Show more
-            </Button>
+            <div ref={loadMoreRef}>
+              <Button
+                variant="default"
+                mt="md"
+                loading={state === 'loading'}
+                onClick={() => {
+                  setState('loading')
+                  setPage((p) => p + 1)
+                }}
+              >
+                Show more
+              </Button>
+            </div>
           )}
         </>
       )}

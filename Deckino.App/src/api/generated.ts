@@ -662,6 +662,9 @@ export interface paths {
                 query?: {
                     currency?: string;
                     page?: number;
+                    q?: string;
+                    sort?: string;
+                    dir?: string;
                 };
                 header?: never;
                 path?: never;
@@ -1583,6 +1586,54 @@ export interface paths {
                         [name: string]: unknown;
                     };
                     content?: never;
+                };
+                /** @description Bad Request */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/problem+json": components["schemas"]["HttpValidationProblemDetails"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/account/avatar": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChangeAvatarRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AccountResponse"];
+                    };
                 };
                 /** @description Bad Request */
                 400: {
@@ -3276,6 +3327,10 @@ export interface components {
             isAdmin: boolean;
             hasPassword: boolean;
             pickUsername: boolean;
+            /** Format: uuid */
+            avatarCardId: null | string;
+            avatarUrl: null | string;
+            avatarCrop: null | components["schemas"]["AvatarCrop"];
         };
         AddBinderCardsRequest: {
             card: null | components["schemas"]["BinderCardRequest"];
@@ -3321,6 +3376,14 @@ export interface components {
             time: number;
             level: string;
             message: string;
+        };
+        AvatarCrop: {
+            /** Format: double */
+            x: number;
+            /** Format: double */
+            y: number;
+            /** Format: double */
+            zoom: number;
         };
         BinderCardDetail: {
             /** Format: uuid */
@@ -3476,6 +3539,7 @@ export interface components {
             usd: null | number;
             /** Format: double */
             eur: null | number;
+            artCrop: null | string;
         };
         CatalogueRun: {
             /** Format: date-time */
@@ -3497,6 +3561,16 @@ export interface components {
             /** Format: date-time */
             lastCheckedAt: null | string;
             runs: components["schemas"]["CatalogueRun"][];
+        };
+        ChangeAvatarRequest: {
+            /** Format: uuid */
+            scryfallId: null | string;
+            /** Format: double */
+            x?: null | number;
+            /** Format: double */
+            y?: null | number;
+            /** Format: double */
+            zoom?: null | number;
         };
         ChangePasswordRequest: {
             currentPassword: null | string;
@@ -3877,6 +3951,7 @@ export interface components {
             smallImage: null | string;
             bannedFormats: string[];
             gameChanger: boolean;
+            artCrop: null | string;
         };
         PrintingSummary: {
             /** Format: uuid */
@@ -3898,6 +3973,8 @@ export interface components {
             id: string;
             name: string;
             owner: string;
+            ownerAvatarUrl: null | string;
+            ownerAvatarCrop: null | components["schemas"]["AvatarCrop"];
             isSelling: boolean;
             cards: components["schemas"]["PublicBinderCard"][];
         };
@@ -3914,6 +3991,8 @@ export interface components {
         PublicDeck: {
             deck: components["schemas"]["DeckDetail"];
             owner: string;
+            ownerAvatarUrl: null | string;
+            ownerAvatarCrop: null | components["schemas"]["AvatarCrop"];
             legality: string[];
         };
         PublicDeckSearchResult: {
@@ -3923,6 +4002,8 @@ export interface components {
         PublicDeckSummary: {
             deck: components["schemas"]["DeckSummary"];
             owner: string;
+            ownerAvatarUrl: null | string;
+            ownerAvatarCrop: null | components["schemas"]["AvatarCrop"];
         };
         /** @enum {unknown} */
         RecognitionMethod: "embeddings" | "ocr-top5" | "ocr-all" | null;
@@ -4054,6 +4135,7 @@ export type AppConfigResponse = components['schemas']['AppConfigResponse'];
 export type AppliedChange = components['schemas']['AppliedChange'];
 export type AppLogBatch = components['schemas']['AppLogBatch'];
 export type AppLogEntry = components['schemas']['AppLogEntry'];
+export type AvatarCrop = components['schemas']['AvatarCrop'];
 export type BinderCardDetail = components['schemas']['BinderCardDetail'];
 export type BinderCardRequest = components['schemas']['BinderCardRequest'];
 export type BinderDetail = components['schemas']['BinderDetail'];
@@ -4068,6 +4150,7 @@ export type CardSearchResult = components['schemas']['CardSearchResult'];
 export type CardSummary = components['schemas']['CardSummary'];
 export type CatalogueRun = components['schemas']['CatalogueRun'];
 export type CatalogueStatus = components['schemas']['CatalogueStatus'];
+export type ChangeAvatarRequest = components['schemas']['ChangeAvatarRequest'];
 export type ChangePasswordRequest = components['schemas']['ChangePasswordRequest'];
 export type ChangeUsernameRequest = components['schemas']['ChangeUsernameRequest'];
 export type CollectionBinderCount = components['schemas']['CollectionBinderCount'];

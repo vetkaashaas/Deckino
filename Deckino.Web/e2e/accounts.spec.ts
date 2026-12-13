@@ -272,3 +272,69 @@ test('re-entering the password on a signed-in account counts towards lockout', a
   expect((await locked.json()).errors.password).toEqual(['Too many wrong passwords. Try again in 15 minutes.'])
   expect((await request.get('/api/account/me')).status()).toBe(200) // not deleted
 })
+
+test('a user can pick MTG card art as their profile picture and remove it', async ({ page, request }, testInfo) => {
+  test.skip(!local, 'creates an account')
+  const user = newUser()
+  await registerVerified(request, user)
+  await logIn(page, user.email, user.password)
+  await expect(page).toHaveURL(/\/$/)
+
+  // Invalid card IDs are rejected by the API (only real MTG card art from the catalogue is allowed).
+  const invalid = await page.request.put('/api/account/avatar', {
+    data: { scryfallId: '00000000-0000-0000-0000-000000000000' },
+  })
+  expect(invalid.status()).toBe(400)
+
+  await page.goto('/account')
+  await page.getByRole('button', { name: 'Choose profile picture' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Choose a profile picture' })
+  await expect(dialog).toBeVisible()
+  await dialog.getByLabel('Search cards for profile picture').fill('Lightning Bolt')
+  const boltOption = dialog.getByRole('button', { name: 'Lightning Bolt' }).first()
+  await expect(boltOption).toBeVisible()
+  await milestone(page, testInfo, '15-avatar-picker', 'screen')
+  await boltOption.click()
+
+  // Lightning Bolt has multiple distinct artworks; pick the first one to open the position & zoom editor.
+  const artworks = page.getByRole('list', { name: 'Artworks' })
+  await expect(artworks).toBeVisible()
+  await artworks.getByRole('button').first().click()
+
+  // Position & zoom editor: zoom in and drag the art inside the circle, then save.
+  const stage = page.getByRole('application', { name: 'Drag to reposition card art' })
+  await expect(stage).toBeVisible()
+  const zoomSlider = page.getByRole('slider', { name: 'Zoom' })
+  await zoomSlider.focus()
+  await zoomSlider.press('ArrowRight')
+  await zoomSlider.press('ArrowRight')
+  await zoomSlider.press('ArrowRight')
+  await zoomSlider.press('ArrowRight')
+  const box = (await stage.boundingBox())!
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width / 2 - 40, box.y + box.height / 2 - 20, { steps: 5 })
+  await page.mouse.up()
+  await milestone(page, testInfo, '15b-avatar-crop', 'screen')
+  await page.getByRole('button', { name: 'Save picture' }).click()
+
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await expect(page.getByRole('status').filter({ hasText: 'Profile picture saved' })).toBeVisible()
+  const headerImg = header(page).getByRole('link', { name: user.username }).locator('img')
+  await expect(headerImg).toBeVisible()
+  await milestone(page, testInfo, '16-account-with-avatar')
+
+  // Persists across reload (including the saved zoom/crop transform).
+  await page.reload()
+  await expect(headerImg).toBeVisible()
+  const me = await (await page.request.get('/api/account/me')).json()
+  expect(me.avatarCrop.zoom).toBeGreaterThan(1)
+  expect(me.avatarCrop.x).not.toBe(0.5)
+
+  // Removing reverts to the username initial.
+  await page.getByRole('button', { name: 'Change profile picture' }).click()
+  await expect(page.getByRole('button', { name: 'Adjust crop' })).toBeVisible()
+  await page.getByRole('button', { name: 'Remove picture' }).click()
+  await expect(page.getByRole('status').filter({ hasText: 'Profile picture removed' })).toBeVisible()
+  await expect(header(page).getByRole('link', { name: user.username }).locator('img')).toHaveCount(0)
+})

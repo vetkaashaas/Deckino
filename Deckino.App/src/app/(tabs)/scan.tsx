@@ -630,7 +630,11 @@ export default function ScanScreen() {
         return { ...mapped, name: corner.name };
       });
       const preview = cameraRef.current;
-      if (preview == null) {
+      // On iOS with enablePhysicalBufferRotation, VisionCamera's convertFramePointToCameraPoint returns upright
+      // normalized buffer coords while AVCaptureVideoPreviewLayer.layerPointConverted(fromCaptureDevicePoint:) expects
+      // landscape-sensor coords, rotating the overlay 90° CW. Preview and frame output share the same activeFormat
+      // FOV with resizeAspectFill, so coverMap matches the preview directly.
+      if (Platform.OS === 'ios' || preview == null) {
         return covered;
       }
       try {

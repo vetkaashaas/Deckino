@@ -1,7 +1,7 @@
-import { Alert, Button, Container, Group, Modal, Skeleton, Stack, Text, TextInput } from '@mantine/core'
+import { ActionIcon, Alert, Button, CloseButton, Container, Group, Menu, Modal, Skeleton, Stack, Text, TextInput } from '@mantine/core'
 import { useForm } from '@mantine/form'
 import { useDisclosure } from '@mantine/hooks'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router'
 import { getJson, sendJson } from '../api'
 import { useAuth } from '../account/auth'
@@ -114,7 +114,7 @@ export default function Collection() {
       <Container size="lg">
         <PageTabs label="Collection" tabs={tabs} />
         {tab === 'prices' ? (
-          <Movers currency={currency} />
+          <Movers key={currency} currency={currency} />
         ) : tab === 'cards' ? (
           <AllCards binders={binders} onChanged={() => setRefresh((n) => n + 1)} />
         ) : tab === 'wishlist' ? (
@@ -161,17 +161,54 @@ function Binders({ binders }: { binders: BinderSummary[] | null | undefined }) {
 
 type PriceMover = Api.PriceMover
 
-// Every card of yours whose price changed this week, by how much it moved your total, a page at a time.
+const moverSortings = [
+  { value: 'impact', label: 'Biggest move', ascending: 'Smallest move first', descending: 'Biggest move first', startDescending: true },
+  { value: 'change', label: 'Price change', ascending: 'Biggest drop first', descending: 'Biggest gain first', startDescending: true },
+  { value: 'percent', label: '% change', ascending: 'Biggest % drop first', descending: 'Biggest % gain first', startDescending: true },
+  { value: 'price', label: 'Current price', ascending: 'Lowest first', descending: 'Highest first', startDescending: true },
+  { value: 'name', label: 'Name', ascending: 'A–Z', descending: 'Z–A', startDescending: false },
+] as const
+
+type MoverSorting = (typeof moverSortings)[number]['value']
+
+// Every card of yours whose price changed this week, filterable and sortable, a page at a time.
 function Movers({ currency }: { currency: Currency }) {
   const [movers, setMovers] = useState<PriceMover[]>([])
+  const [searchInput, setSearchInput] = useState('')
+  const [q, setQ] = useState('')
+  const [sort, setSort] = useState<MoverSorting>('impact')
+  const [descending, setDescending] = useState(true)
   const [page, setPage] = useState(1)
   const [more, setMore] = useState(false)
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [attempt, setAttempt] = useState(0) // a retry of the same page
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
+  const activeSort = moverSortings.find((s) => s.value === sort)!
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const next = searchInput.trim()
+      if (next !== q) {
+        setQ(next)
+        setPage(1)
+        setMovers([])
+        setMore(false)
+        setState('loading')
+      }
+    }, 250)
+    return () => clearTimeout(t)
+  }, [searchInput, q])
 
   useEffect(() => {
     let current = true
-    getJson(`/api/collection/movers?currency=${currency}&page=${page}`)
+    const params = new URLSearchParams({
+      currency,
+      page: String(page),
+      sort,
+      dir: descending ? 'desc' : 'asc',
+    })
+    if (q) params.set('q', q)
+    getJson(`/api/collection/movers?${params.toString()}`)
       .then((result) => {
         if (!current) return
         setMovers((shown) => (page === 1 ? result.movers : [...shown, ...result.movers]))
@@ -182,30 +219,150 @@ function Movers({ currency }: { currency: Currency }) {
     return () => {
       current = false
     }
-  }, [currency, page, attempt])
+  }, [currency, q, sort, descending, page, attempt])
+
+  useEffect(() => {
+    if (!more || state !== 'ready') return
+    const node = loadMoreRef.current
+    if (!node || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setState('loading')
+          setPage((p) => p + 1)
+        }
+      },
+      { rootMargin: '400px 0px' },
+    )
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [more, state])
+
+  const controls = (
+    <div className={classes.moverControls}>
+      <TextInput
+        className={classes.moverSearch}
+        size="sm"
+        aria-label="Search price changes"
+        placeholder="Search price changes by card or set…"
+        leftSection={<Icon name="search" size={16} />}
+        rightSection={
+          searchInput ? (
+            <CloseButton
+              size="sm"
+              aria-label="Clear search"
+              onClick={() => setSearchInput('')}
+            />
+          ) : null
+        }
+        value={searchInput}
+        onChange={(e) => setSearchInput(e.currentTarget.value)}
+      />
+      <Group gap={4} wrap="nowrap">
+        <Menu position="bottom-end" withinPortal>
+          <Menu.Target>
+            <Button
+              variant="subtle"
+              color="gray"
+              size="xs"
+              aria-label={`Sort by ${activeSort.label.toLowerCase()}`}
+              leftSection={<Icon name="sort" size={16} />}
+              rightSection={<Icon name="keyboard_arrow_down" size={14} />}
+            >
+              {activeSort.label}
+            </Button>
+          </Menu.Target>
+          <Menu.Dropdown>
+            <Menu.Label>Sort by</Menu.Label>
+            {moverSortings.map((s) => (
+              <Menu.Item
+                key={s.value}
+                leftSection={s.value === sort ? <Icon name="check" size={14} /> : <span style={{ width: 14, display: 'inline-block' }} />}
+                onClick={() => {
+                  setSort(s.value)
+                  setDescending(s.startDescending)
+                  setPage(1)
+                  setMovers([])
+                  setMore(false)
+                  setState('loading')
+                }}
+              >
+                {s.label}
+              </Menu.Item>
+            ))}
+          </Menu.Dropdown>
+        </Menu>
+        <ActionIcon
+          variant="subtle"
+          color="gray"
+          size="sm"
+          aria-label={`Order: ${descending ? activeSort.descending : activeSort.ascending}. Reverse`}
+          title={descending ? activeSort.descending : activeSort.ascending}
+          onClick={() => {
+            setDescending((d) => !d)
+            setPage(1)
+            setMovers([])
+            setMore(false)
+            setState('loading')
+          }}
+        >
+          <Icon name={descending ? 'arrow_downward' : 'arrow_upward'} size={16} />
+        </ActionIcon>
+      </Group>
+    </div>
+  )
 
   if (state === 'loading' && movers.length === 0) {
     return (
-      <Stack gap="xs" aria-busy="true">
-        {Array.from({ length: 4 }, (_, i) => (
-          <Skeleton key={i} height={56} />
-        ))}
-      </Stack>
+      <>
+        {controls}
+        <Stack gap="xs" aria-busy="true">
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} height={56} />
+          ))}
+        </Stack>
+      </>
     )
   }
   if (state === 'failed' && movers.length === 0) {
     return (
-      <Alert color="danger" title="The price changes didn't load" role="alert">
-        Deckino didn't respond. Reload the page to try again.
-      </Alert>
+      <>
+        {controls}
+        <Alert color="danger" title="The price changes didn't load" role="alert">
+          Deckino didn't respond. Reload the page to try again.
+        </Alert>
+      </>
     )
   }
-  if (movers.length === 0) return <Text c="dimmed">None of your cards changed price this week.</Text>
+  if (movers.length === 0) {
+    return (
+      <>
+        {q ? (
+          <>
+            {controls}
+            <EmptyState
+              title="No matching price changes"
+              action={
+                <Button variant="default" size="sm" onClick={() => setSearchInput('')}>
+                  Clear search
+                </Button>
+              }
+            >
+              No cards that changed price this week match "{q}".
+            </EmptyState>
+          </>
+        ) : (
+          <Text c="dimmed">None of your cards changed price this week.</Text>
+        )}
+      </>
+    )
+  }
 
   return (
     <>
+      {controls}
       <Text size="sm" c="dimmed" mb="sm">
-        This week's changes to your cards, biggest first.
+        This week's changes to your cards, {descending ? activeSort.descending.toLowerCase() : activeSort.ascending.toLowerCase()}.
       </Text>
       <ul className={classes.movers} aria-label="Price changes">
         {movers.map((m) => (
@@ -232,18 +389,20 @@ function Movers({ currency }: { currency: Currency }) {
         ))}
       </ul>
       {more && (
-        <Button
-          variant="default"
-          mt="md"
-          loading={state === 'loading'}
-          onClick={() => {
-            setState('loading')
-            if (state === 'failed') setAttempt((a) => a + 1)
-            else setPage((p) => p + 1)
-          }}
-        >
-          {state === 'failed' ? "Couldn't load more. Try again" : 'Show more'}
-        </Button>
+        <div ref={loadMoreRef}>
+          <Button
+            variant="default"
+            mt="md"
+            loading={state === 'loading'}
+            onClick={() => {
+              setState('loading')
+              if (state === 'failed') setAttempt((a) => a + 1)
+              else setPage((p) => p + 1)
+            }}
+          >
+            {state === 'failed' ? "Couldn't load more. Try again" : 'Show more'}
+          </Button>
+        </div>
       )}
     </>
   )

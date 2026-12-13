@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Deckino.Api.Accounts;
 using Deckino.Api.Catalogue;
 using Deckino.Api.Data;
 using Deckino.Api.Decks;
@@ -394,91 +395,139 @@ public static class BinderEndpoints
         }
 
         var binderIds = binderId is { } selected ? new List<Guid> { selected } : binderNames.Keys.ToList();
-        var query = db.BinderCards.AsNoTracking().Where(bc => binderIds.Contains(bc.BinderId));
-
         var search = q?.Trim();
-        if (!string.IsNullOrEmpty(search))
+        var pattern = string.IsNullOrEmpty(search)
+            ? null
+            : $"%{search.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_")}%";
+
+        // Aggregate, filter, sort, and paginate by Oracle card in PostgreSQL so large collections (10k–100k+ cards)
+        // never pull every BinderCard or Card JSONB column into memory just to return one page of 60 groups.
+        var joined = db.BinderCards.AsNoTracking()
+            .Where(bc => binderIds.Contains(bc.BinderId))
+            .Join(db.Cards.AsNoTracking(), bc => bc.ScryfallId, c => c.Id, (bc, c) => new { bc, c });
+
+        if (pattern is not null)
         {
-            var escaped = search.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_");
-            var pattern = $"%{escaped}%";
-            query = query.Where(bc => db.Cards.Any(c =>
-                c.Id == bc.ScryfallId &&
-                (EF.Functions.ILike(c.Name, pattern, "\\") ||
-                 EF.Functions.ILike(c.SetName, pattern, "\\") ||
-                 EF.Functions.ILike(c.SetCode, pattern, "\\"))));
+            joined = joined.Where(x =>
+                EF.Functions.ILike(x.c.Name, pattern, "\\") ||
+                EF.Functions.ILike(x.c.SetName, pattern, "\\") ||
+                EF.Functions.ILike(x.c.SetCode, pattern, "\\"));
         }
 
-        var rows = await query.ToListAsync(ct);
-        var totalCards = rows.Count;
-        if (totalCards == 0) return new CollectionCardsPage(0, 0, false, []);
-
-        // Load each distinct printing once instead of duplicating full Card JSONB columns for every copy.
-        var cards = await LoadCardsAsync(db, rows.Select(r => r.ScryfallId), ct);
-        var deckCards = cards.ToDictionary(kv => kv.Key, kv => DeckCard.From(kv.Value));
-        var grouped = rows
-            .GroupBy(r => cards[r.ScryfallId].OracleId)
-            .Select(g =>
+        var euros = money == "eur";
+        var groupedQuery = joined
+            .GroupBy(x => x.c.OracleId)
+            .Select(g => new
             {
-                var copies = g
-                    .OrderByDescending(r => r.CreatedAt)
-                    .ThenBy(r => binderNames[r.BinderId], StringComparer.OrdinalIgnoreCase)
-                    .Select(r => new CollectionCardCopy(
-                        r.Id,
-                        r.BinderId,
-                        binderNames[r.BinderId],
-                        r.ScryfallId,
-                        Codes.Parse<Finish>(r.Finish),
-                        Codes.Parse<Condition>(r.Condition),
-                        r.Language,
-                        r.Notes,
-                        r.CreatedAt,
-                        r.PurchasePrice,
-                        r.PurchaseCurrency is null ? null : Codes.Parse<Currency>(r.PurchaseCurrency),
-                        deckCards[r.ScryfallId]))
-                    .ToList();
-                var totalValue = g.Sum(r =>
-                {
-                    var price = cards[r.ScryfallId].Price;
-                    return Prices.PriceEndpoints.Price(
-                        r.Finish, money, price.Usd, price.UsdFoil, price.UsdEtched, price.Eur, price.EurFoil) ?? 0;
-                });
-                var repId = copies[0].ScryfallId;
-                var rep = cards[repId];
-                var perBinder = g
-                    .GroupBy(r => r.BinderId)
-                    .Select(bg => new CollectionBinderCount(bg.Key, binderNames[bg.Key], bg.Count()))
-                    .OrderByDescending(b => b.Count)
-                    .ThenBy(b => b.BinderName, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                return new CollectionCardGroup(
-                    g.Key,
-                    rep.Name,
-                    copies.Count,
-                    totalValue,
-                    copies[0].CreatedAt,
-                    deckCards[repId],
-                    perBinder,
-                    copies);
+                OracleId = g.Key,
+                Name = g.Min(x => x.c.Name)!,
+                Count = g.Count(),
+                LatestAddedAt = g.Max(x => x.bc.CreatedAt),
+                TotalValue = g.Sum(x =>
+                    euros
+                        ? (x.bc.Finish == "nonfoil" ? x.c.Price.Eur : x.bc.Finish == "foil" ? x.c.Price.EurFoil : null) ?? 0m
+                        : (x.bc.Finish == "nonfoil" ? x.c.Price.Usd : x.bc.Finish == "foil" ? x.c.Price.UsdFoil : x.c.Price.UsdEtched) ?? 0m),
             });
 
+        var totals = await groupedQuery
+            .GroupBy(_ => 1)
+            .Select(g => new { TotalUnique = g.Count(), TotalCards = g.Sum(x => x.Count) })
+            .FirstOrDefaultAsync(ct);
+
+        if (totals is null || totals.TotalCards == 0)
+        {
+            return new CollectionCardsPage(0, 0, false, []);
+        }
+
         var descending = dir == "desc" || (dir is null && sort is "price" or "added");
-        var ordered = sort switch
+        var orderedQuery = sort switch
         {
             "price" => descending
-                ? grouped.OrderByDescending(g => g.TotalValue).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
-                : grouped.OrderBy(g => g.TotalValue).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase),
+                ? groupedQuery.OrderByDescending(g => g.TotalValue).ThenBy(g => g.Name).ThenBy(g => g.OracleId)
+                : groupedQuery.OrderBy(g => g.TotalValue).ThenBy(g => g.Name).ThenBy(g => g.OracleId),
             "added" => descending
-                ? grouped.OrderByDescending(g => g.LatestAddedAt).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
-                : grouped.OrderBy(g => g.LatestAddedAt).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase),
+                ? groupedQuery.OrderByDescending(g => g.LatestAddedAt).ThenBy(g => g.Name).ThenBy(g => g.OracleId)
+                : groupedQuery.OrderBy(g => g.LatestAddedAt).ThenBy(g => g.Name).ThenBy(g => g.OracleId),
             _ => descending
-                ? grouped.OrderByDescending(g => g.Name, StringComparer.OrdinalIgnoreCase)
-                : grouped.OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase),
+                ? groupedQuery.OrderByDescending(g => g.Name).ThenBy(g => g.OracleId)
+                : groupedQuery.OrderBy(g => g.Name).ThenBy(g => g.OracleId),
         };
 
-        var all = ordered.ToList();
-        var slice = all.Skip((pageNum - 1) * size).Take(size).ToList();
-        var hasMore = pageNum * size < all.Count;
-        return new CollectionCardsPage(totalCards, all.Count, hasMore, slice);
+        var pageGroups = await orderedQuery
+            .Skip((pageNum - 1) * size)
+            .Take(size)
+            .ToListAsync(ct);
+
+        if (pageGroups.Count == 0)
+        {
+            return new CollectionCardsPage(totals.TotalCards, totals.TotalUnique, false, []);
+        }
+
+        var pageOracleIds = pageGroups.Select(g => g.OracleId).ToList();
+
+        // Fetch physical copies and full Card details ONLY for the 60 Oracle cards on this page.
+        var pageCopyQuery = db.BinderCards.AsNoTracking()
+            .Where(bc => binderIds.Contains(bc.BinderId))
+            .Join(db.Cards.AsNoTracking(), bc => bc.ScryfallId, c => c.Id, (bc, c) => new { bc, c })
+            .Where(x => pageOracleIds.Contains(x.c.OracleId));
+
+        if (pattern is not null)
+        {
+            pageCopyQuery = pageCopyQuery.Where(x =>
+                EF.Functions.ILike(x.c.Name, pattern, "\\") ||
+                EF.Functions.ILike(x.c.SetName, pattern, "\\") ||
+                EF.Functions.ILike(x.c.SetCode, pattern, "\\"));
+        }
+
+        var pageRows = await pageCopyQuery
+            .Select(x => new { x.bc, x.c.OracleId })
+            .ToListAsync(ct);
+
+        var cards = await LoadCardsAsync(db, pageRows.Select(r => r.bc.ScryfallId), ct);
+        var deckCards = cards.ToDictionary(kv => kv.Key, kv => DeckCard.From(kv.Value));
+        var rowsByOracle = pageRows.GroupBy(r => r.OracleId).ToDictionary(g => g.Key, g => g.Select(x => x.bc).ToList());
+
+        var slice = pageGroups.Select(pg =>
+        {
+            var g = rowsByOracle[pg.OracleId];
+            var copies = g
+                .OrderByDescending(r => r.CreatedAt)
+                .ThenBy(r => binderNames[r.BinderId], StringComparer.OrdinalIgnoreCase)
+                .Select(r => new CollectionCardCopy(
+                    r.Id,
+                    r.BinderId,
+                    binderNames[r.BinderId],
+                    r.ScryfallId,
+                    Codes.Parse<Finish>(r.Finish),
+                    Codes.Parse<Condition>(r.Condition),
+                    r.Language,
+                    r.Notes,
+                    r.CreatedAt,
+                    r.PurchasePrice,
+                    r.PurchaseCurrency is null ? null : Codes.Parse<Currency>(r.PurchaseCurrency),
+                    deckCards[r.ScryfallId]))
+                .ToList();
+            var repId = copies[0].ScryfallId;
+            var rep = cards[repId];
+            var perBinder = g
+                .GroupBy(r => r.BinderId)
+                .Select(bg => new CollectionBinderCount(bg.Key, binderNames[bg.Key], bg.Count()))
+                .OrderByDescending(b => b.Count)
+                .ThenBy(b => b.BinderName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            return new CollectionCardGroup(
+                pg.OracleId,
+                rep.Name,
+                copies.Count,
+                pg.TotalValue,
+                copies[0].CreatedAt,
+                deckCards[repId],
+                perBinder,
+                copies);
+        }).ToList();
+
+        var hasMore = pageNum * size < totals.TotalUnique;
+        return new CollectionCardsPage(totals.TotalCards, totals.TotalUnique, hasMore, slice);
     }
 
     // Copies a deck's played cards into a new or existing binder as owned physical copies.
@@ -601,7 +650,7 @@ public static class BinderEndpoints
     {
         var found = await db.Binders.AsNoTracking()
             .Where(b => b.Id == id && b.IsPublic)
-            .Join(db.Users, b => b.OwnerId, u => u.Id, (b, u) => new { Binder = b, Owner = u.UserName! })
+            .Join(db.Users, b => b.OwnerId, u => u.Id, (b, u) => new { Binder = b, Owner = u.UserName!, u.AvatarCardId, u.AvatarX, u.AvatarY, u.AvatarZoom })
             .FirstOrDefaultAsync(ct);
         if (found is null) return TypedResults.NotFound();
 
@@ -615,7 +664,9 @@ public static class BinderEndpoints
                 DeckCard.From(cards[g.Key.ScryfallId])))
             .OrderBy(g => g.Card.Name).ThenBy(g => g.Card.SetName).ThenBy(g => g.Finish.Code()).ThenBy(g => g.Condition.Code())
             .ToList();
-        return TypedResults.Ok(new PublicBinder(found.Binder.Id, found.Binder.Name, found.Owner, found.Binder.IsSelling, groups));
+        var ownerAvatarUrl = await AccountEndpoints.LoadAvatarUrlAsync(found.AvatarCardId, db, ct);
+        var ownerAvatarCrop = AvatarCrop.From(ownerAvatarUrl, found.AvatarX, found.AvatarY, found.AvatarZoom);
+        return TypedResults.Ok(new PublicBinder(found.Binder.Id, found.Binder.Name, found.Owner, ownerAvatarUrl, ownerAvatarCrop, found.Binder.IsSelling, groups));
     }
 
     private static async Task<Dictionary<string, string[]>> ValidateCardAsync(BinderCardRequest? request, DeckinoDbContext db, CancellationToken ct)
@@ -720,6 +771,6 @@ public record BinderCardDetail(
     Guid Id, Guid ScryfallId, Finish Finish, Condition Condition, string Language, string? Notes, bool PrintingConfirmed,
     DateTimeOffset CreatedAt, decimal? PurchasePrice, Currency? PurchaseCurrency, DeckCard Card);
 
-public record PublicBinder(Guid Id, string Name, string Owner, bool IsSelling, List<PublicBinderCard> Cards);
+public record PublicBinder(Guid Id, string Name, string Owner, string? OwnerAvatarUrl, AvatarCrop? OwnerAvatarCrop, bool IsSelling, List<PublicBinderCard> Cards);
 
 public record PublicBinderCard(Guid ScryfallId, Finish Finish, Condition Condition, string Language, int Count, DeckCard Card);

@@ -26,6 +26,7 @@ const bolt: CardSummary = {
   smallImage: null,
   usd: 1.2,
   eur: 0.95,
+  artCrop: null,
 };
 
 // 90 days of a gently rising price.

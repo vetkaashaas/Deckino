@@ -10,6 +10,7 @@ import { getTokens, setTokens, useSignedIn } from './session';
 // The account endpoints the website uses (Deckino.Api/Accounts), plus the app's token sign-in.
 
 export type Account = Api.AccountResponse;
+export type AvatarCrop = Api.AvatarCrop;
 
 export function useAccount() {
   return useQuery({ queryKey: ['account'], queryFn: () => send('GET', '/api/account/me'), enabled: useSignedIn() });
@@ -83,6 +84,16 @@ export async function changeUsername(username: string): Promise<void> {
   if ('accessToken' in answer) setTokens(answer); // the website gets its account back instead
   queryClient.setQueryData<Account>(['account'], (prev) => (prev ? { ...prev, username, pickUsername: false } : prev));
   await queryClient.invalidateQueries({ queryKey: ['account'] });
+}
+
+export async function changeAvatar(scryfallId: string | null, crop?: AvatarCrop): Promise<Account> {
+  const body =
+    scryfallId === null
+      ? { scryfallId: null }
+      : { scryfallId, x: crop?.x ?? 0.5, y: crop?.y ?? 0.5, zoom: crop?.zoom ?? 1 };
+  const updated = await send('PUT', '/api/account/avatar', { body });
+  queryClient.setQueryData<Account>(['account'], updated);
+  return updated;
 }
 
 export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {

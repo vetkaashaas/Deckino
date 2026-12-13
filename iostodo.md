@@ -48,11 +48,11 @@ Step-by-step checklist to take `Deckino.App` from Android-only to TestFlight and
 
 ## Phase 3: First EAS iOS Build & TestFlight Verification
 
-- [ ] **Trigger the first EAS iOS build** from `Deckino.App` (after refreshing models via `ensure-*.ps1`):
-  - Let EAS create and store the iOS Distribution Certificate, Provisioning Profile, and App Store Connect API Key.
-- [ ] **Verify CocoaPods & `onnxruntime-react-native` during the build**:
-  - Watch `pod install` for any duplicate pod conflict between `onnxruntime-react-native/app.plugin.js` (which injects `pod 'onnxruntime-react-native'` into `Podfile`) and RN autolinking, or `static_framework = true` / `use_frameworks!` issues. Patch `react-native.config.js` or configure `expo-build-properties` (`ios.useFrameworks`) if needed.
-- [ ] **Upload to TestFlight and invite internal testers** (e.g. Nathan on iPhone SE 3).
+- [x] **Trigger the first EAS iOS build** from `Deckino.App` (`0.1.5 (6)` built & submitted via EAS; iOS Distribution Certificate reused, Provisioning Profile and ASC API Key stored).
+- [x] **Verify CocoaPods & `onnxruntime-react-native` during the build**:
+  - Resolved Microsoft ONNX Runtime issue #34408 (`download.onnxruntime.ai` TLS cert mismatch) via `scripts/setup-ort-ios-pod.mjs` (`eas-build-pre-install`) + `plugins/with-ort-local-pod.js` (official Microsoft NuGet `1.30.0`, SHA-512 verified).
+  - Updated SDK 57 patch versions (`expo install --fix`, `expo-doctor` 21/21 passing) so `@expo/ui` and `expo-modules-core` match cleanly.
+- [ ] **Invite TestFlight testers** (e.g. Nathan on iPhone SE 3) once Apple finishes processing the build (~5–15 min).
 - [ ] **Verify on a real iPhone**:
   - [ ] App launches cleanly, Lexend & Bricolage Grotesque fonts render properly, icons render cleanly.
   - [ ] `onnxruntime-react-native` initializes without crashing through RN 0.86's `RCTBridgeProxy` interop.
@@ -71,8 +71,8 @@ Step-by-step checklist to take `Deckino.App` from Android-only to TestFlight and
   - Added `GET /.well-known/apple-app-site-association` in `Deckino.Api/Hosting/AppConfig.cs` returning `application/json` (defaults to `3356BJM496.com.deckino.app`; overridable via Railway variable `App__AppleAppIds`) for `/deck/*`, `/binder/*`, `/cards/*`, `/verify-email`, `/reset-password`.
 - [x] **Deploy `Deckino.Api`** (committed & pushed to `main` so Railway deploys the new AASA endpoint).
 - [ ] **Verify on iPhone**:
-  - Confirm `https://deckino.com/.well-known/apple-app-site-association` returns valid JSON with `200 OK` and `Content-Type: application/json`.
-  - Tap verification email, password reset email, and shared deck/binder/card links on iPhone and confirm they open directly in Deckino.
+  - [x] Confirmed `https://deckino.com/.well-known/apple-app-site-association` returns valid JSON with `200 OK` and `Content-Type: application/json` (`3356BJM496.com.deckino.app`).
+  - [ ] Tap verification email, password reset email, and shared deck/binder/card links on iPhone and confirm they open directly in Deckino.
 
 ---
 

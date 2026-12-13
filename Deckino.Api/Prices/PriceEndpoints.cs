@@ -94,16 +94,49 @@ public static class PriceEndpoints
         ClaimsPrincipal user, DeckinoDbContext db, string? currency, CancellationToken ct)
     {
         var (money, value, change, costBasis, profit, trackedCount, movers) = await ValueAsync(user, db, currency, ct);
-        return new CollectionPrices(Codes.Parse<Currency>(money), value, change, movers.Take(MoverCount).ToList(), costBasis, profit, trackedCount);
+        var top = await HydrateMoversAsync(db, movers.Take(MoverCount).ToList(), ct);
+        return new CollectionPrices(Codes.Parse<Currency>(money), value, change, top, costBasis, profit, trackedCount);
     }
 
-    // Every card of the user's that moved this week, biggest change first, a page at a time.
-    // ponytail: values the whole collection for each page; keep the ranking per user if big collections make it slow.
+    // Every card of the user's that moved this week, filterable and sortable, a page at a time.
     private static async Task<MoverPage> CollectionMoversAsync(
-        ClaimsPrincipal user, DeckinoDbContext db, string? currency, int page = 1, CancellationToken ct = default)
+        ClaimsPrincipal user, DeckinoDbContext db, string? currency, int page = 1,
+        string? q = null, string? sort = null, string? dir = null, CancellationToken ct = default)
     {
         var (money, _, _, _, _, _, movers) = await ValueAsync(user, db, currency, ct);
-        return Page(Codes.Parse<Currency>(money), movers, page);
+        IEnumerable<MoverRank> filtered = movers;
+        var needle = q?.Trim();
+        if (!string.IsNullOrEmpty(needle))
+        {
+            filtered = filtered.Where(m =>
+                m.Name.Contains(needle, StringComparison.OrdinalIgnoreCase) ||
+                m.SetName.Contains(needle, StringComparison.OrdinalIgnoreCase) ||
+                m.SetCode.Contains(needle, StringComparison.OrdinalIgnoreCase));
+        }
+
+        var descending = dir == "desc" || (dir is null && sort != "name");
+        var ordered = (sort switch
+        {
+            "change" => descending
+                ? filtered.OrderByDescending(m => m.Change)
+                : filtered.OrderBy(m => m.Change),
+            "percent" => descending
+                ? filtered.OrderByDescending(m => m.Percent)
+                : filtered.OrderBy(m => m.Percent),
+            "price" => descending
+                ? filtered.OrderByDescending(m => m.Now)
+                : filtered.OrderBy(m => m.Now),
+            "name" => descending
+                ? filtered.OrderByDescending(m => m.Name, StringComparer.OrdinalIgnoreCase)
+                : filtered.OrderBy(m => m.Name, StringComparer.OrdinalIgnoreCase),
+            _ => descending
+                ? filtered.OrderByDescending(m => Math.Abs(m.Change))
+                : filtered.OrderBy(m => Math.Abs(m.Change)),
+        }).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ThenBy(m => m.ScryfallId).ThenBy(m => m.Finish).ToList();
+
+        var skip = (Math.Clamp(page, 1, ordered.Count / MoverPageSize + 1) - 1) * MoverPageSize;
+        var slice = await HydrateMoversAsync(db, ordered.Skip(skip).Take(MoverPageSize).ToList(), ct);
+        return new MoverPage(Codes.Parse<Currency>(money), slice, ordered.Count > skip + MoverPageSize);
     }
 
     private static MoverPage Page(Currency currency, List<PriceMover> movers, int page)
@@ -112,13 +145,27 @@ public static class PriceEndpoints
         return new MoverPage(currency, movers.Skip(skip).Take(MoverPageSize).ToList(), movers.Count > skip + MoverPageSize);
     }
 
+    private readonly record struct MoverRank(
+        Guid ScryfallId, string Name, string SetName, string SetCode, Finish Finish, int Count, decimal Before, decimal Now, decimal Change, decimal Percent);
+
+    private static async Task<List<PriceMover>> HydrateMoversAsync(
+        DeckinoDbContext db, List<MoverRank> slice, CancellationToken ct)
+    {
+        if (slice.Count == 0) return [];
+        var ids = slice.Select(m => m.ScryfallId).Distinct().ToList();
+        var cards = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToDictionaryAsync(c => c.Id, ct);
+        return slice.Select(m => new PriceMover(DeckCard.From(cards[m.ScryfallId]), m.Finish, m.Count, m.Before, m.Now, m.Change, m.Percent)).ToList();
+    }
+
     // A card counts in the change only when it has a price on both days.
-    private static async Task<(string Money, decimal Value, decimal Change, decimal CostBasis, decimal Profit, int TrackedCount, List<PriceMover> Movers)> ValueAsync(
+    // Projects only Id, Name and Prices across the whole collection (avoiding loading thousands of full Card JSONB
+    // rows), then hydrates only the top 5 or requested page of 20 movers.
+    private static async Task<(string Money, decimal Value, decimal Change, decimal CostBasis, decimal Profit, int TrackedCount, List<MoverRank> Movers)> ValueAsync(
         ClaimsPrincipal user, DeckinoDbContext db, string? currency, CancellationToken ct)
     {
         var ownerId = Guid.Parse(user.FindFirstValue(ClaimTypes.NameIdentifier)!);
         var money = currency == "eur" ? "eur" : "usd";
-        var owned = await db.BinderCards
+        var owned = await db.BinderCards.AsNoTracking()
             .Where(c => db.Binders.Any(b => b.Id == c.BinderId && b.OwnerId == ownerId))
             .GroupBy(c => new { c.ScryfallId, c.Finish })
             .Select(g => new
@@ -130,8 +177,24 @@ public static class PriceEndpoints
                 CostBasis = g.Where(c => c.PurchasePrice != null && c.PurchaseCurrency == money).Sum(c => c.PurchasePrice!.Value),
             })
             .ToListAsync(ct);
+        if (owned.Count == 0) return (money, 0, 0, 0, 0, 0, []);
+
         var ids = owned.Select(o => o.ScryfallId).Distinct().ToList();
-        var cards = await db.Cards.AsNoTracking().Where(c => ids.Contains(c.Id)).ToDictionaryAsync(c => c.Id, ct);
+        var cards = await db.Cards.AsNoTracking()
+            .Where(c => ids.Contains(c.Id))
+            .Select(c => new
+            {
+                c.Id,
+                c.Name,
+                c.SetName,
+                c.SetCode,
+                c.Price.Usd,
+                c.Price.UsdFoil,
+                c.Price.UsdEtched,
+                c.Price.Eur,
+                c.Price.EurFoil,
+            })
+            .ToDictionaryAsync(c => c.Id, ct);
 
         // Each printing's price a week ago: its latest change on or before then. One index lookup per printing, rather
         // than reading its whole history up to then (what LINQ's GroupBy + First becomes).
@@ -148,11 +211,11 @@ public static class PriceEndpoints
 
         decimal value = 0, change = 0, costBasis = 0, trackedValue = 0;
         var trackedCount = 0;
-        var movers = new List<PriceMover>();
+        var movers = new List<MoverRank>();
         foreach (var o in owned)
         {
             var c = cards[o.ScryfallId];
-            var now = Price(o.Finish, money, c.Price.Usd, c.Price.UsdFoil, c.Price.UsdEtched, c.Price.Eur, c.Price.EurFoil);
+            var now = Price(o.Finish, money, c.Usd, c.UsdFoil, c.UsdEtched, c.Eur, c.EurFoil);
             if (now is null) continue;
             value += now.Value * o.Count;
             if (o.TrackedCount > 0)
@@ -165,11 +228,11 @@ public static class PriceEndpoints
             var before = Price(o.Finish, money, s.Usd, s.UsdFoil, s.UsdEtched, s.Eur, s.EurFoil);
             if (before is null or 0 || before == now) continue;
             change += (now.Value - before.Value) * o.Count;
-            movers.Add(new PriceMover(DeckCard.From(c), Codes.Parse<Finish>(o.Finish), o.Count, before.Value, now.Value,
+            movers.Add(new MoverRank(o.ScryfallId, c.Name, c.SetName, c.SetCode, Codes.Parse<Finish>(o.Finish), o.Count, before.Value, now.Value,
                 (now.Value - before.Value) * o.Count, Math.Round((now.Value - before.Value) / before.Value * 100, 1)));
         }
         return (money, value, change, costBasis, trackedValue - costBasis, trackedCount, movers.OrderByDescending(m => Math.Abs(m.Change))
-            .ThenBy(m => m.Card.Name).ThenBy(m => m.Card.Id).ThenBy(m => m.Finish).ToList()); // the same order for every page
+            .ThenBy(m => m.Name).ThenBy(m => m.ScryfallId).ThenBy(m => m.Finish).ToList()); // the same order for every page
     }
 
     // The whole market's biggest moves this week, a page at a time, rising or falling. The same for everyone, so kept in

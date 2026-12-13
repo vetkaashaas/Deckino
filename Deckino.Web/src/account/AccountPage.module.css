@@ -6,19 +6,24 @@
   max-width: 920px;
 }
 
-/* App.module.css's .avatar at 72px. */
-.avatar {
-  display: grid;
+/* Clickable wrapper around the 72px UserAvatar in the header. */
+.avatarButton {
+  display: inline-flex;
   flex: none;
-  place-items: center;
-  width: 72px;
-  height: 72px;
-  border: var(--deckino-hairline);
+  padding: 0;
+  border: 0;
   border-radius: 50%;
-  background: var(--mantine-color-dark-6);
-  font-family: var(--mantine-font-family-headings);
-  font-size: 2rem;
-  font-weight: 800;
+  background: transparent;
+  cursor: pointer;
+}
+
+.avatar {
+  transition: border-color 150ms ease-out;
+}
+
+.avatarButton:hover .avatar,
+.avatarButton:focus-visible .avatar {
+  border-color: var(--mantine-color-purple-4);
 }
 
 .who {
@@ -118,12 +123,6 @@
 
   .name {
     font-size: var(--mantine-h2-font-size);
-  }
-
-  .avatar {
-    width: 56px;
-    height: 56px;
-    font-size: 1.5rem;
   }
 
   .row {

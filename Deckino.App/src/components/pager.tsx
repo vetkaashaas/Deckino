@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import { Pressable, StyleSheet, View, useWindowDimensions, type StyleProp, type ViewStyle } from 'react-native';
 import Animated, {
   Extrapolation,
@@ -43,10 +43,30 @@ export function Pager({
 }) {
   const { width } = useWindowDimensions();
   const pager = useAnimatedRef<Animated.ScrollView>();
+  // Only user drags should report back via onPage; programmatic scrollTo (and iOS layout passes) must not feed back
+  // into onPage, or async route-param tabs (Decks' Yours/Public) can ping-pong indefinitely.
+  const laidOut = useRef(false);
+  const dragging = useRef(false);
+  const settledPage = useRef(page);
+  const prevWidth = useRef(width);
+
   // A tab (or a link) changes the page: the pager goes there.
   useEffect(() => {
+    if (!laidOut.current || width <= 0) return;
+    if (prevWidth.current !== width) {
+      prevWidth.current = width;
+      settledPage.current = page;
+      dragging.current = false;
+      position.x.value = page * width;
+      pager.current?.scrollTo({ x: page * width, animated: false });
+      return;
+    }
+    if (page === settledPage.current) return;
+    settledPage.current = page;
+    dragging.current = false;
     pager.current?.scrollTo({ x: page * width, animated: true });
-  }, [page, width, pager]);
+  }, [page, width, pager, position.x]);
+
   return (
     <Animated.ScrollView
       ref={pager}
@@ -56,9 +76,26 @@ export function Pager({
       keyboardShouldPersistTaps="handled"
       onScroll={position.onScroll}
       scrollEventThrottle={16}
-      onLayout={() => pager.current?.scrollTo({ x: page * width, animated: false })} // opens on `page`
-      onScrollBeginDrag={onDragStart}
-      onMomentumScrollEnd={(event) => onPage(Math.round(event.nativeEvent.contentOffset.x / width))}
+      onLayout={() => {
+        if (laidOut.current || width <= 0) return;
+        laidOut.current = true;
+        prevWidth.current = width;
+        settledPage.current = page;
+        position.x.value = page * width;
+        pager.current?.scrollTo({ x: page * width, animated: false }); // opens on `page`
+      }}
+      onScrollBeginDrag={() => {
+        dragging.current = true;
+        onDragStart?.();
+      }}
+      onMomentumScrollEnd={(event) => {
+        if (!dragging.current || width <= 0) return;
+        dragging.current = false;
+        const maxPage = Math.max(0, children.length - 1);
+        const next = Math.min(maxPage, Math.max(0, Math.round(event.nativeEvent.contentOffset.x / width)));
+        settledPage.current = next;
+        if (next !== page) onPage(next);
+      }}
       style={style}
     >
       {children.map((child, i) => (

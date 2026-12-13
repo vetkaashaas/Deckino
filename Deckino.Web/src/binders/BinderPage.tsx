@@ -16,10 +16,11 @@ import {
   Stack,
   Switch,
   Text,
+  TextInput,
   UnstyledButton,
 } from '@mantine/core'
 import { useDisclosure } from '@mantine/hooks'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate, useParams } from 'react-router'
 import { ApiError, getJson, sendJson } from '../api'
 import { useAuth } from '../account/auth'
@@ -67,18 +68,30 @@ const toRequest = (v: PanelValues) => ({
 // What's being changed in the card panel: a row's copies, or a card about to go in.
 type Editing = { kind: 'edit'; group: CardGroup } | { kind: 'add'; values: PanelValues } | null
 
+const PAGE_SIZE = 60
+
 // A row: its copies (all alike), which opens the card panel.
-function CopyRow({ group, selected, onSelect, onOpen }: { group: CardGroup; selected: boolean; onSelect: (selected: boolean) => void; onOpen: () => void }) {
+const CopyRow = memo(function CopyRow({
+  group,
+  selected,
+  onSelect,
+  onOpen,
+}: {
+  group: CardGroup
+  selected: boolean
+  onSelect: (key: string, selected: boolean) => void
+  onOpen: (group: CardGroup) => void
+}) {
   const copy = group.copies[0]
   return (
     <li className={classes.row} aria-label={copy.card.name}>
-      <Checkbox aria-label={`Select ${copy.card.name}`} checked={selected} onChange={(e) => onSelect(e.currentTarget.checked)} />
-      <UnstyledButton className={classes.open} onClick={onOpen} aria-label={`Edit ${copy.card.name}`}>
+      <Checkbox aria-label={`Select ${copy.card.name}`} checked={selected} onChange={(e) => onSelect(group.key, e.currentTarget.checked)} />
+      <UnstyledButton className={classes.open} onClick={() => onOpen(group)} aria-label={`Edit ${copy.card.name}`}>
         <CopyCells count={group.copies.length} {...copy} open />
       </UnstyledButton>
     </li>
   )
-}
+})
 
 function BinderEditor({ initial }: { initial: BinderDetail }) {
   const navigate = useNavigate()
@@ -87,6 +100,9 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [editing, setEditing] = useState<Editing>(null)
   const [view, setView] = useState<'cards' | 'text'>('cards')
+  const [query, setQuery] = useState('')
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
   const [deleting, setDeleting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -100,7 +116,57 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
       .catch(() => setOthers([]))
   }, [initial.id])
 
-  const groups = sortGroups(groupCopies(binder.cards), binderSort.sort, binderSort.descending, currency)
+  const allGroups = useMemo(
+    () => sortGroups(groupCopies(binder.cards), binderSort.sort, binderSort.descending, currency),
+    [binder.cards, binderSort.sort, binderSort.descending, currency],
+  )
+  const trimmedQuery = query.trim().toLowerCase()
+  const groups = useMemo(() => {
+    if (!trimmedQuery) return allGroups
+    return allGroups.filter((g) => {
+      const c = g.copies[0]
+      return (
+        c.card.name.toLowerCase().includes(trimmedQuery) ||
+        c.card.setName.toLowerCase().includes(trimmedQuery) ||
+        c.card.setCode.toLowerCase().includes(trimmedQuery) ||
+        c.card.collectorNumber.toLowerCase().includes(trimmedQuery) ||
+        (c.notes?.toLowerCase().includes(trimmedQuery) ?? false)
+      )
+    })
+  }, [allGroups, trimmedQuery])
+  const visibleGroups = useMemo(() => groups.slice(0, visibleCount), [groups, visibleCount])
+  const hasMore = visibleCount < groups.length
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE)
+  }, [trimmedQuery, binderSort.sort, binderSort.descending])
+
+  useEffect(() => {
+    if (view !== 'cards' || !hasMore) return
+    const node = loadMoreRef.current
+    if (!node || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCount((n) => Math.min(n + PAGE_SIZE, groups.length))
+        }
+      },
+      { rootMargin: '400px 0px' },
+    )
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [view, hasMore, groups.length])
+
+  const handleSelect = useCallback((key: string, on: boolean) => {
+    setSelected((s) => {
+      const next = new Set(s)
+      if (on) next.add(key)
+      else next.delete(key)
+      return next
+    })
+  }, [])
+  const handleOpen = useCallback((group: CardGroup) => setEditing({ kind: 'edit', group }), [])
+
   const activeSort = binderSortings.find((s) => s.value === binderSort.sort)!
   const url = `/api/binders/${binder.id}` as const
 
@@ -225,16 +291,16 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
     }
   }
 
-  const selectedGroups = groups.filter((g) => selected.has(g.key))
-  const selectedIds = selectedGroups.flatMap((g) => g.copies.map((c) => c.id))
+  const selectedGroups = useMemo(() => allGroups.filter((g) => selected.has(g.key)), [allGroups, selected])
+  const selectedIds = useMemo(() => selectedGroups.flatMap((g) => g.copies.map((c) => c.id)), [selectedGroups])
   const cover = binder.cards[0]?.card
   const count = binder.cards.length
-  const value = binder.cards.reduce((sum, c) => sum + (entryPrice(c, currency) ?? 0), 0)
-  const pnl = binderProfitSummary(binder.cards, currency)
+  const value = useMemo(() => binder.cards.reduce((sum, c) => sum + (entryPrice(c, currency) ?? 0), 0), [binder.cards, currency])
+  const pnl = useMemo(() => binderProfitSummary(binder.cards, currency), [binder.cards, currency])
   const pnlPercent = pnl.costBasis > 0 ? (pnl.profit / pnl.costBasis) * 100 : null
   const publicPath = `/binder/${binder.id}`
   // The row being edited as it is now (a save or Undo may have changed the binder); gone once it's removed.
-  const editedGroup = editing?.kind === 'edit' ? groups.find((g) => g.key === editing.group.key) : undefined
+  const editedGroup = editing?.kind === 'edit' ? allGroups.find((g) => g.key === editing.group.key) : undefined
   const targets = others.map((o) => ({ value: o.id, label: o.name }))
 
   return (
@@ -369,86 +435,122 @@ function BinderEditor({ initial }: { initial: BinderDetail }) {
         </div>
 
         <Group mb="md" justify="space-between" wrap="wrap" gap="sm">
-          <SegmentedControl
-            aria-label="View"
-            size="xs"
-            value={view}
-            onChange={(v) => {
-              setView(v as typeof view)
-              setSelected(new Set())
-            }}
-            data={[
-              { label: 'Cards', value: 'cards' },
-              { label: 'Text', value: 'text' },
-            ]}
-          />
-          {view === 'cards' && groups.length > 1 && (
-            <Group gap={4} wrap="nowrap">
-              <Menu position="bottom-end" withinPortal>
-                <Menu.Target>
-                  <Button
+          <Group gap="sm" wrap="wrap">
+            <SegmentedControl
+              aria-label="View"
+              size="xs"
+              value={view}
+              onChange={(v) => {
+                setView(v as typeof view)
+                setSelected(new Set())
+              }}
+              data={[
+                { label: 'Cards', value: 'cards' },
+                { label: 'Text', value: 'text' },
+              ]}
+            />
+            {view === 'cards' && trimmedQuery && (
+              <Text size="xs" c="dimmed">
+                {groups.length} {groups.length === 1 ? 'match' : 'matches'}
+              </Text>
+            )}
+          </Group>
+          {view === 'cards' && allGroups.length > 0 && (
+            <Group gap="xs" wrap="wrap" className={classes.listControls}>
+              <TextInput
+                size="xs"
+                className={classes.filterInput}
+                aria-label="Search this binder"
+                placeholder="Filter cards by name, set or notes…"
+                leftSection={<Icon name="search" size={14} />}
+                rightSection={
+                  query ? <CloseButton size="xs" aria-label="Clear search" onClick={() => setQuery('')} /> : null
+                }
+                value={query}
+                onChange={(e) => setQuery(e.currentTarget.value)}
+              />
+              {groups.length > 1 && (
+                <Group gap={4} wrap="nowrap">
+                  <Menu position="bottom-end" withinPortal>
+                    <Menu.Target>
+                      <Button
+                        variant="subtle"
+                        color="gray"
+                        size="xs"
+                        aria-label={`Sort by ${activeSort.label.toLowerCase()}`}
+                        leftSection={<Icon name="sort" size={16} />}
+                        rightSection={<Icon name="keyboard_arrow_down" size={14} />}
+                      >
+                        {activeSort.label}
+                      </Button>
+                    </Menu.Target>
+                    <Menu.Dropdown>
+                      <Menu.Label>Sort by</Menu.Label>
+                      {binderSortings.map((s) => (
+                        <Menu.Item
+                          key={s.value}
+                          leftSection={s.value === binderSort.sort ? <Icon name="check" size={14} /> : <span style={{ width: 14, display: 'inline-block' }} />}
+                          onClick={() => binderSort.setSort(s.value)}
+                        >
+                          {s.label}
+                        </Menu.Item>
+                      ))}
+                    </Menu.Dropdown>
+                  </Menu>
+                  <ActionIcon
                     variant="subtle"
                     color="gray"
-                    size="xs"
-                    aria-label={`Sort by ${activeSort.label.toLowerCase()}`}
-                    leftSection={<Icon name="sort" size={16} />}
-                    rightSection={<Icon name="keyboard_arrow_down" size={14} />}
+                    size="sm"
+                    aria-label={`Order: ${binderSort.descending ? activeSort.descending : activeSort.ascending}. Reverse`}
+                    title={binderSort.descending ? activeSort.descending : activeSort.ascending}
+                    onClick={binderSort.reverse}
                   >
-                    {activeSort.label}
-                  </Button>
-                </Menu.Target>
-                <Menu.Dropdown>
-                  <Menu.Label>Sort by</Menu.Label>
-                  {binderSortings.map((s) => (
-                    <Menu.Item
-                      key={s.value}
-                      leftSection={s.value === binderSort.sort ? <Icon name="check" size={14} /> : <span style={{ width: 14, display: 'inline-block' }} />}
-                      onClick={() => binderSort.setSort(s.value)}
-                    >
-                      {s.label}
-                    </Menu.Item>
-                  ))}
-                </Menu.Dropdown>
-              </Menu>
-              <ActionIcon
-                variant="subtle"
-                color="gray"
-                size="sm"
-                aria-label={`Order: ${binderSort.descending ? activeSort.descending : activeSort.ascending}. Reverse`}
-                title={binderSort.descending ? activeSort.descending : activeSort.ascending}
-                onClick={binderSort.reverse}
-              >
-                <Icon name={binderSort.descending ? 'arrow_downward' : 'arrow_upward'} size={16} />
-              </ActionIcon>
+                    <Icon name={binderSort.descending ? 'arrow_downward' : 'arrow_upward'} size={16} />
+                  </ActionIcon>
+                </Group>
+              )}
             </Group>
           )}
         </Group>
 
         {view === 'text' ? (
           <BinderTextEditor binder={binder} condition={condition} language={language} run={run} />
-        ) : groups.length === 0 ? (
+        ) : allGroups.length === 0 ? (
           <EmptyState title="This binder is empty">
             Search for a card above to add it, with its printing, finish, condition and language.
           </EmptyState>
+        ) : groups.length === 0 ? (
+          <EmptyState
+            title="No matching cards"
+            action={
+              <Button variant="default" size="sm" onClick={() => setQuery('')}>
+                Clear search
+              </Button>
+            }
+          >
+            No cards in this binder match "{query.trim()}".
+          </EmptyState>
         ) : (
-          <ul className={classes.rows} aria-label="Cards" data-selecting={selectedIds.length > 0 || undefined}>
-            {groups.map((group) => (
-              <CopyRow
-                key={group.key}
-                group={group}
-                selected={selected.has(group.key)}
-                onSelect={(on) =>
-                  setSelected((s) => {
-                    const next = new Set(s)
-                    if (on) next.add(group.key)
-                    else next.delete(group.key)
-                    return next
-                  })
-                }
-                onOpen={() => setEditing({ kind: 'edit', group })}
-              />
-            ))}
-          </ul>
+          <>
+            <ul className={classes.rows} aria-label="Cards" data-selecting={selectedIds.length > 0 || undefined}>
+              {visibleGroups.map((group) => (
+                <CopyRow
+                  key={group.key}
+                  group={group}
+                  selected={selected.has(group.key)}
+                  onSelect={handleSelect}
+                  onOpen={handleOpen}
+                />
+              ))}
+            </ul>
+            {hasMore && (
+              <div ref={loadMoreRef} className={classes.loadMore}>
+                <Button variant="default" size="sm" onClick={() => setVisibleCount((n) => Math.min(n + PAGE_SIZE, groups.length))}>
+                  Show more ({groups.length - visibleGroups.length} remaining)
+                </Button>
+              </div>
+            )}
+          </>
         )}
       </Container>
 

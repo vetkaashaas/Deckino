@@ -662,6 +662,9 @@ export interface paths {
                 query?: {
                     currency?: string;
                     page?: number;
+                    q?: string;
+                    sort?: string;
+                    dir?: string;
                 };
                 header?: never;
                 path?: never;

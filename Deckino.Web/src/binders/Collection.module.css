@@ -39,6 +39,20 @@
   }
 }
 
+.moverControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mantine-spacing-sm);
+  margin-bottom: var(--mantine-spacing-md);
+}
+
+.moverSearch {
+  flex: 1 1 240px;
+  max-width: 420px;
+}
+
 .movers {
   margin: 0;
   padding: 0;

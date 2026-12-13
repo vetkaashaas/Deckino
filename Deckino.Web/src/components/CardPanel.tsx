@@ -5,6 +5,7 @@ import { Link } from 'react-router'
 import { ApiError, getJson } from '../api'
 import { conditions, languages, type Condition } from '../binders/binder'
 import { printingLabel } from '../cards/api'
+import { PriceHistory } from '../cards/PriceHistory'
 import { PrintingPicker } from '../cards/PrintingPicker'
 import { defaultFinish, entryPrice, finishLabels, toDeckCard, type DeckCard, type Finish } from '../decks/deck'
 import { CardFlags } from '../decks/DeckParts'
@@ -138,6 +139,10 @@ export function CardPanel({
             {error}
           </Alert>
         )}
+
+        <div className={classes.history} role="region" aria-label="Price history">
+          <PriceHistory card={card} currency={currency} finish={finish} compact />
+        </div>
 
         {sections && values.section && (
           <Choice title="Part of the deck" options={sections} value={values.section} onChange={(section) => change({ section })} />

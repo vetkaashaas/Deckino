@@ -1,6 +1,6 @@
-import { Alert, CloseButton, Skeleton, Text, TextInput, UnstyledButton } from '@mantine/core'
+import { Alert, Button, CloseButton, Skeleton, Text, TextInput, UnstyledButton } from '@mantine/core'
 import { useMediaQuery } from '@mantine/hooks'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, getJson, sendJson } from '../api'
 import { printingLabel } from '../cards/api'
 import { CardPicker } from '../cards/CardPicker'
@@ -19,6 +19,8 @@ import { Icon } from '../components/Icon'
 // Shape returned by Deckino.Api/Wishlist/WishlistEndpoints.cs.
 export type WantedCard = Api.WantedCardDetail
 
+const PAGE_SIZE = 60
+
 // The user's wishlist, Collection's third tab (/wishlist): the printings they want and how many. A row opens the
 // card panel; every change saves straight away. Above the cards, one bar that stays on screen: a filter for the
 // list, the add box, and how many cards and what they'd cost.
@@ -28,6 +30,8 @@ export function Wishlist() {
   const [editing, setEditing] = useState<string | null>(null) // the entry open in the card panel
   const [currency] = useCurrency()
   const [filter, setFilter] = useState('')
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  const loadMoreRef = useRef<HTMLDivElement | null>(null)
   const [bar, stuck] = useStuck<HTMLDivElement>()
   const phone = useMediaQuery('(max-width: 48em)')
 
@@ -72,14 +76,40 @@ export function Wishlist() {
     })
   }
 
-  const count = wanted?.reduce((sum, w) => sum + w.quantity, 0) ?? 0
-  const value = wantedValue(wanted, currency)
+  const count = useMemo(() => wanted?.reduce((sum, w) => sum + w.quantity, 0) ?? 0, [wanted])
+  const value = useMemo(() => wantedValue(wanted, currency), [wanted, currency])
   const open = wanted?.find((w) => w.id === editing)
   const some = !!wanted && wanted.length > 0
   const needle = filter.trim().toLowerCase()
-  const shown = needle
-    ? wanted?.filter((w) => [w.card.name, w.card.setName, w.card.setCode].some((t) => t.toLowerCase().includes(needle)))
-    : wanted
+  const shown = useMemo(
+    () =>
+      needle
+        ? wanted?.filter((w) => [w.card.name, w.card.setName, w.card.setCode].some((t) => t.toLowerCase().includes(needle)))
+        : wanted,
+    [wanted, needle],
+  )
+  const visible = useMemo(() => shown?.slice(0, visibleCount) ?? [], [shown, visibleCount])
+  const hasMore = !!shown && visibleCount < shown.length
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE)
+  }, [needle])
+
+  useEffect(() => {
+    if (!hasMore || !shown) return
+    const node = loadMoreRef.current
+    if (!node || typeof IntersectionObserver === 'undefined') return
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisibleCount((n) => Math.min(n + PAGE_SIZE, shown.length))
+        }
+      },
+      { rootMargin: '400px 0px' },
+    )
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [hasMore, shown])
   return (
     <>
       <div ref={bar} className={`${sticky} ${classes.bar}`} data-stuck={stuck || undefined}>
@@ -133,37 +163,46 @@ export function Wishlist() {
         )}
         {some && shown?.length === 0 && <Text c="dimmed">Nothing on your wishlist matches “{filter.trim()}”.</Text>}
         {some && shown && shown.length > 0 && (
-          <ul className={classes.rows} aria-label="Wishlist">
-            {shown.map((entry) => (
-              <li key={entry.id} aria-label={entry.card.name}>
-                <UnstyledButton className={classes.row} onClick={() => setEditing(entry.id)} aria-label={`Edit ${entry.card.name}`}>
-                  <span className={classes.quantity} data-testid="quantity">
-                    {entry.quantity}×
-                  </span>
-                  <img className={classes.thumb} src={entry.card.smallImage ?? entry.card.image ?? undefined} alt="" loading="lazy" data-preview />
-                  <CardPreview src={entry.card.image} name={entry.card.name} />
-                  <span className={classes.name}>
-                    <span className={classes.cardName} data-preview>
-                      {entry.card.name}
+          <>
+            <ul className={classes.rows} aria-label="Wishlist">
+              {visible.map((entry) => (
+                <li key={entry.id} aria-label={entry.card.name}>
+                  <UnstyledButton className={classes.row} onClick={() => setEditing(entry.id)} aria-label={`Edit ${entry.card.name}`}>
+                    <span className={classes.quantity} data-testid="quantity">
+                      {entry.quantity}×
                     </span>
-                  </span>
-                  <Text span size="xs" c="dimmed" className={classes.printing} data-testid="printing" data-preview>
-                    <span className={classes.long}>{printingLabel(entry.card)}</span>
-                    <span className={classes.short}>
-                      {entry.card.setCode.toUpperCase()} #{entry.card.collectorNumber}
+                    <img className={classes.thumb} src={entry.card.smallImage ?? entry.card.image ?? undefined} alt="" loading="lazy" data-preview />
+                    <CardPreview src={entry.card.image} name={entry.card.name} />
+                    <span className={classes.name}>
+                      <span className={classes.cardName} data-preview>
+                        {entry.card.name}
+                      </span>
                     </span>
-                  </Text>
-                  <span className={classes.mana} data-preview>
-                    <ManaSymbols text={entry.card.manaCost} />
-                  </span>
-                  <span className={classes.price} data-preview>
-                    {formatPrice(anyFinishPrice(entry.card, currency), currency)}
-                  </span>
-                  <Icon name="keyboard_arrow_down" size={18} className={classes.chevron} />
-                </UnstyledButton>
-              </li>
-            ))}
-          </ul>
+                    <Text span size="xs" c="dimmed" className={classes.printing} data-testid="printing" data-preview>
+                      <span className={classes.long}>{printingLabel(entry.card)}</span>
+                      <span className={classes.short}>
+                        {entry.card.setCode.toUpperCase()} #{entry.card.collectorNumber}
+                      </span>
+                    </Text>
+                    <span className={classes.mana} data-preview>
+                      <ManaSymbols text={entry.card.manaCost} />
+                    </span>
+                    <span className={classes.price} data-preview>
+                      {formatPrice(anyFinishPrice(entry.card, currency), currency)}
+                    </span>
+                    <Icon name="keyboard_arrow_down" size={18} className={classes.chevron} />
+                  </UnstyledButton>
+                </li>
+              ))}
+            </ul>
+            {hasMore && (
+              <div ref={loadMoreRef} style={{ display: 'flex', justifyContent: 'center', marginBottom: 16 }}>
+                <Button variant="default" size="sm" onClick={() => setVisibleCount((n) => Math.min(n + PAGE_SIZE, shown.length))}>
+                  Show more ({shown.length - visible.length} remaining)
+                </Button>
+              </div>
+            )}
+          </>
         )}
         {some && (
           <Text size="xs" c="dimmed">

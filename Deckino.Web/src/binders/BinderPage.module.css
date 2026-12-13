@@ -198,13 +198,52 @@
   }
 }
 
+.listControls {
+  margin-left: auto;
+}
+
+.filterInput {
+  width: 260px;
+}
+
+@media (max-width: 48em) {
+  .listControls {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .filterInput {
+    flex: 1 1 160px;
+    width: auto;
+    min-width: 0;
+  }
+}
+
+/* Search bar on the public binder page. */
+.searchBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--mantine-spacing-sm) var(--mantine-spacing-md);
+  margin-top: var(--mantine-spacing-lg);
+  margin-bottom: var(--mantine-spacing-md);
+}
+
 /* Add cards: the search, then how they go in. */
 .addBar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--mantine-spacing-sm) var(--mantine-spacing-md);
+  margin-top: var(--mantine-spacing-lg);
   margin-bottom: var(--mantine-spacing-lg);
+}
+
+.loadMore {
+  display: flex;
+  justify-content: center;
+  padding: var(--mantine-spacing-sm) 0 var(--mantine-spacing-xl);
 }
 
 .addAs {

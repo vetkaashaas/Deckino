@@ -549,7 +549,7 @@ export default function ScanScreen() {
     recordFallbackBreadcrumb(`recognition resizer: ${recognitionResizerState.state}${errMsg ? ` (${errMsg})` : ''}`);
     if (recognitionResizerState.state === 'error') {
       const target = NATIVE_RESOLUTIONS[nativeResolutionRef.current] ?? CommonResolutions.VGA_4_3;
-      reportCpuFallback(errMsg.split('.')[0] || 'recognition resizer init failed', {
+      reportCpuFallback(errMsg.split(/\.\s/)[0] || 'recognition resizer init failed', {
         stage: 'recognition_resizer_init',
         errorMessage: errMsg,
         errorStack: recognitionResizerState.error.stack,
@@ -653,7 +653,7 @@ export default function ScanScreen() {
     recordFallbackBreadcrumb(`gpu resizer: ${resizerState.state}${errMsg ? ` (${errMsg})` : ''}`);
     if (resizerState.state === 'error') {
       enableCpuResize(
-        errMsg.split('.')[0] || 'vulkan unavailable',
+        errMsg.split(/\.\s/)[0] || 'vulkan unavailable',
         {
           stage: 'resizer_init',
           errorMessage: errMsg,

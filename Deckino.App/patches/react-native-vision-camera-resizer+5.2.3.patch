@@ -36,11 +36,168 @@ index e12b9c6..4b1e32f 100644
  
    static inline constexpr VkFormatFeatureFlags kRequiredExternalFormatFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
    static inline constexpr VkFormatFeatureFlags kLinearFilterFeatureMask =
+diff --git a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.cpp b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.cpp
+index 9a90922..b09a756 100644
+--- a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.cpp
++++ b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <optional>
+ #include <stdexcept>
++#include <string>
+ #include <vector>
+ 
+ namespace margelo::nitro::camera::resizer::vulkan {
+@@ -19,16 +20,24 @@ namespace physical_device_selector {
+   namespace {
+ 
+     [[nodiscard]] std::optional<Selection> trySelect(VkPhysicalDevice physicalDevice, const VulkanInstanceDispatch& instanceDispatch,
+-                                                     std::span<const char* const> requiredExtensions) {
++                                                     std::span<const char* const> requiredExtensions, std::string& rejectionSummary) {
+       VkPhysicalDeviceProperties properties{};
+       vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+-      if (VK_VERSION_MAJOR(properties.apiVersion) < 1 || (VK_VERSION_MAJOR(properties.apiVersion) == 1 && VK_VERSION_MINOR(properties.apiVersion) < 1)) {
++      const uint32_t major = VK_VERSION_MAJOR(properties.apiVersion);
++      const uint32_t minor = VK_VERSION_MINOR(properties.apiVersion);
++      const uint32_t patch = VK_VERSION_PATCH(properties.apiVersion);
++      const std::string deviceTag = std::string(properties.deviceName) + " (Vulkan " + std::to_string(major) + "." + std::to_string(minor) + "." +
++                                    std::to_string(patch) + ")";
++
++      if (major < 1 || (major == 1 && minor < 1)) {
++        rejectionSummary += deviceTag + ": api<1.1; ";
+         return std::nullopt;
+       }
+ 
+       const std::vector<VkExtensionProperties> extensions = utils::enumerateDeviceExtensions(physicalDevice);
+       for (const char* extensionName : requiredExtensions) {
+         if (!utils::hasExtension(extensions, extensionName)) {
++          rejectionSummary += deviceTag + ": missing " + extensionName + "; ";
+           return std::nullopt;
+         }
+       }
+@@ -46,24 +55,29 @@ namespace physical_device_selector {
+         }
+       }
+       if (!queueFamilyIndex.has_value()) {
++        rejectionSummary += deviceTag + ": no compute queue; ";
+         return std::nullopt;
+       }
+ 
+-      VkPhysicalDeviceVulkan11Features vulkan11Features{};
+-      vulkan11Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
++      // Deckino patch: query VkPhysicalDeviceSamplerYcbcrConversionFeatures (core Vulkan 1.1) instead of
++      // VkPhysicalDeviceVulkan11Features (introduced in Vulkan 1.2, ignored by Vulkan 1.1 Android drivers).
++      VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeatures{};
++      ycbcrFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+ 
+       VkPhysicalDeviceFeatures2 features2{
+           .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+-          .pNext = &vulkan11Features,
++          .pNext = &ycbcrFeatures,
+           .features = {},
+       };
+       instanceDispatch.getPhysicalDeviceFeatures2(physicalDevice, &features2);
+ 
+-      if (vulkan11Features.samplerYcbcrConversion != VK_TRUE) {
++      if (ycbcrFeatures.samplerYcbcrConversion != VK_TRUE) {
++        rejectionSummary += deviceTag + ": samplerYcbcrConversion=false; ";
+         return std::nullopt;
+       }
+ 
+-      return Selection{physicalDevice, queueFamilyIndex.value()};
++      const bool supportsForeignQueue = utils::hasExtension(extensions, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
++      return Selection{physicalDevice, queueFamilyIndex.value(), supportsForeignQueue};
+     }
+ 
+   } // namespace
+@@ -78,14 +92,16 @@ namespace physical_device_selector {
+     std::vector<VkPhysicalDevice> physicalDevices(physicalDeviceCount);
+     utils::checkVk(vkEnumeratePhysicalDevices(instance, &physicalDeviceCount, physicalDevices.data()), "Failed to read Vulkan physical device list.");
+ 
++    std::string rejectionSummary;
+     for (const VkPhysicalDevice physicalDevice : physicalDevices) {
+-      const std::optional<Selection> selection = trySelect(physicalDevice, instanceDispatch, requiredExtensions);
++      const std::optional<Selection> selection = trySelect(physicalDevice, instanceDispatch, requiredExtensions, rejectionSummary);
+       if (selection.has_value()) {
+         return selection.value();
+       }
+     }
+ 
+-    throw std::runtime_error("Failed to find a Vulkan 1.1 device with sampler YCbCr conversion and Android HardwareBuffer import support.");
++    throw std::runtime_error("Failed to find a Vulkan 1.1 device with sampler YCbCr conversion and Android HardwareBuffer import support [" +
++                             rejectionSummary + "].");
+   }
+ 
+ } // namespace physical_device_selector
+diff --git a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.hpp b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.hpp
+index 9efb1a6..4e5b9b2 100644
+--- a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.hpp
++++ b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanPhysicalDeviceSelector.hpp
+@@ -24,6 +24,7 @@ namespace physical_device_selector {
+   struct Selection final {
+     VkPhysicalDevice physicalDevice{VK_NULL_HANDLE};
+     uint32_t queueFamilyIndex{std::numeric_limits<uint32_t>::max()};
++    bool supportsForeignQueue{false};
+   };
+ 
+   /**
 diff --git a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.cpp b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.cpp
-index 74041ba..d516be8 100644
+index 74041ba..da6ae6a 100644
 --- a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.cpp
 +++ b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.cpp
-@@ -276,7 +276,8 @@ void VulkanResizerPipeline::createComputeResourcesLocked(const VulkanHardwareBuf
+@@ -13,6 +13,7 @@
+ #include <cmath>
+ #include <limits>
+ #include <stdexcept>
++#include <vector>
+ 
+ namespace margelo::nitro::camera::resizer::vulkan {
+ 
+@@ -163,6 +164,12 @@ void VulkanResizerPipeline::createDevice() {
+   const physical_device_selector::Selection selection = physical_device_selector::select(_instance, _instanceDispatch, kRequiredDeviceExtensions);
+   _physicalDevice = selection.physicalDevice;
+   _queueFamilyIndex = selection.queueFamilyIndex;
++  _externalQueueFamilyIndex = selection.supportsForeignQueue ? VK_QUEUE_FAMILY_FOREIGN_EXT : VK_QUEUE_FAMILY_EXTERNAL;
++
++  std::vector<const char*> enabledExtensions(kRequiredDeviceExtensions.begin(), kRequiredDeviceExtensions.end());
++  if (selection.supportsForeignQueue) {
++    enabledExtensions.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
++  }
+ 
+   float queuePriority = 1.0f;
+   VkDeviceQueueCreateInfo queueCreateInfo{
+@@ -174,13 +181,15 @@ void VulkanResizerPipeline::createDevice() {
+       .pQueuePriorities = &queuePriority,
+   };
+ 
+-  VkPhysicalDeviceVulkan11Features vulkan11Features{};
+-  vulkan11Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+-  vulkan11Features.samplerYcbcrConversion = VK_TRUE;
++  // Deckino patch: enable VkPhysicalDeviceSamplerYcbcrConversionFeatures (core Vulkan 1.1) instead of
++  // VkPhysicalDeviceVulkan11Features (Vulkan 1.2+), so Vulkan 1.1 Android devices enable YCbCr conversion.
++  VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcrFeatures{};
++  ycbcrFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
++  ycbcrFeatures.samplerYcbcrConversion = VK_TRUE;
+ 
+   VkPhysicalDeviceFeatures2 features2{
+       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+-      .pNext = &vulkan11Features,
++      .pNext = &ycbcrFeatures,
+       .features = {},
+   };
+ 
+@@ -192,8 +201,8 @@ void VulkanResizerPipeline::createDevice() {
+       .pQueueCreateInfos = &queueCreateInfo,
+       .enabledLayerCount = 0,
+       .ppEnabledLayerNames = nullptr,
+-      .enabledExtensionCount = static_cast<uint32_t>(kRequiredDeviceExtensions.size()),
+-      .ppEnabledExtensionNames = kRequiredDeviceExtensions.data(),
++      .enabledExtensionCount = static_cast<uint32_t>(enabledExtensions.size()),
++      .ppEnabledExtensionNames = enabledExtensions.data(),
+       .pEnabledFeatures = nullptr,
+   };
+ 
+@@ -276,7 +285,8 @@ void VulkanResizerPipeline::createComputeResourcesLocked(const VulkanHardwareBuf
      conversionCreateInfo.components = properties.formatProperties.samplerYcbcrConversionComponents;
      conversionCreateInfo.xChromaOffset = properties.formatProperties.suggestedXChromaOffset;
      conversionCreateInfo.yChromaOffset = properties.formatProperties.suggestedYChromaOffset;
@@ -50,7 +207,7 @@ index 74041ba..d516be8 100644
      conversionCreateInfo.forceExplicitReconstruction = VK_FALSE;
  
      utils::checkVk(_deviceDispatch.createSamplerYcbcrConversion(_device, &conversionCreateInfo, nullptr, &_computeResources.conversion),
-@@ -289,8 +290,8 @@ void VulkanResizerPipeline::createComputeResourcesLocked(const VulkanHardwareBuf
+@@ -289,8 +299,8 @@ void VulkanResizerPipeline::createComputeResourcesLocked(const VulkanHardwareBuf
      VkSamplerCreateInfo samplerCreateInfo{};
      samplerCreateInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
      samplerCreateInfo.pNext = &samplerConversionInfo;
@@ -61,7 +218,16 @@ index 74041ba..d516be8 100644
      samplerCreateInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
      samplerCreateInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
      samplerCreateInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-@@ -476,9 +477,16 @@ void VulkanResizerPipeline::recordCommandBufferLocked(const VulkanHardwareBuffer
+@@ -455,7 +465,7 @@ void VulkanResizerPipeline::recordCommandBufferLocked(const VulkanHardwareBuffer
+   acquireBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+   acquireBarrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+   acquireBarrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-  acquireBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
++  acquireBarrier.srcQueueFamilyIndex = _externalQueueFamilyIndex;
+   acquireBarrier.dstQueueFamilyIndex = _queueFamilyIndex;
+   acquireBarrier.image = inputImage.image;
+   acquireBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+@@ -476,9 +486,16 @@ void VulkanResizerPipeline::recordCommandBufferLocked(const VulkanHardwareBuffer
    vkCmdPushConstants(_commandBuffer, _computeResources.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(shader_config::ShaderPushConstants),
                       &shaderPushConstants);
  
@@ -80,7 +246,7 @@ index 74041ba..d516be8 100644
      vkCmdFillBuffer(_commandBuffer, _outputBuffer->getBuffer(), 0, getStorageBufferByteCount(), 0);
  
      VkBufferMemoryBarrier fillBarrier{};
-@@ -494,7 +502,8 @@ void VulkanResizerPipeline::recordCommandBufferLocked(const VulkanHardwareBuffer
+@@ -494,7 +511,8 @@ void VulkanResizerPipeline::recordCommandBufferLocked(const VulkanHardwareBuffer
      vkCmdPipelineBarrier(_commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &fillBarrier, 0, nullptr);
    }
  
@@ -90,6 +256,39 @@ index 74041ba..d516be8 100644
  
    // Make the shader writes visible before JS reads the mapped output buffer.
    VkBufferMemoryBarrier outputBarrier{};
+@@ -517,7 +535,7 @@ void VulkanResizerPipeline::recordCommandBufferLocked(const VulkanHardwareBuffer
+   releaseBarrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   releaseBarrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+   releaseBarrier.srcQueueFamilyIndex = _queueFamilyIndex;
+-  releaseBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
++  releaseBarrier.dstQueueFamilyIndex = _externalQueueFamilyIndex;
+   releaseBarrier.image = inputImage.image;
+   releaseBarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+   releaseBarrier.subresourceRange.baseMipLevel = 0;
+diff --git a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.hpp b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.hpp
+index 4232fab..0c5da1f 100644
+--- a/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.hpp
++++ b/node_modules/react-native-vision-camera-resizer/android/src/main/cpp/vulkan/VulkanResizerPipeline.hpp
+@@ -69,9 +69,9 @@ private:
+   static inline constexpr uint32_t kWorkgroupSizeX = 8;
+   static inline constexpr uint32_t kWorkgroupSizeY = 8;
+   static inline constexpr size_t kStorageBufferAlignment = sizeof(uint32_t);
+-  static inline constexpr std::array<const char*, 2> kRequiredDeviceExtensions = {
++  // Deckino patch: VK_EXT_queue_family_foreign is optional (fall back to core Vulkan 1.1 VK_QUEUE_FAMILY_EXTERNAL).
++  static inline constexpr std::array<const char*, 1> kRequiredDeviceExtensions = {
+       VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME,
+-      VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+   };
+ 
+   /**
+@@ -118,6 +118,7 @@ private:
+   VulkanInstanceDispatch _instanceDispatch{};
+   VulkanDeviceDispatch _deviceDispatch{};
+   uint32_t _queueFamilyIndex{std::numeric_limits<uint32_t>::max()};
++  uint32_t _externalQueueFamilyIndex{VK_QUEUE_FAMILY_EXTERNAL};
+   VkQueue _queue{VK_NULL_HANDLE};
+   VkCommandPool _commandPool{VK_NULL_HANDLE};
+   VkCommandBuffer _commandBuffer{VK_NULL_HANDLE};
 diff --git a/node_modules/react-native-vision-camera-resizer/android/src/main/shaders/Resizer.comp b/node_modules/react-native-vision-camera-resizer/android/src/main/shaders/Resizer.comp
 index 33cb5da..719435c 100644
 --- a/node_modules/react-native-vision-camera-resizer/android/src/main/shaders/Resizer.comp

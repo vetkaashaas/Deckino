@@ -112,5 +112,19 @@
   - Deferred `480×640` YUV→RGB conversion dropped from ~240 ms → **~53 ms** (`~4.5×` faster in Hermes dev; will be even faster in release Hermes bytecode).
   - Artwork recognition confidence stayed identical (`0.93` on every frame for *Xyris, the Writhing Storm*).
 
+---
+
+### Change 4 — iOS Metal `420f` Default, Decoupled Android YUV/GPU Fallback, and Consecutive-Error Threshold
+**Files:** `Deckino.App/src/app/(tabs)/scan.tsx`  
+**What changed:**
+- **iOS Metal fix:** Split `useYuvStream` (`useState(IS_IOS)`) from `useCpuResize` (`useState(false)`). On iOS, `pixelFormat` now defaults to `'yuv'` (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` / `420f`), which is the *only* format `MetalResizerInputTextures.swift` accepts — preventing iOS from receiving `420v`/10-bit HDR via `'native'` and immediately tripping CPU fallback on frame 1.
+- **Android decoupled stream vs backend:** When an Android HAL refuses `PRIVATE` (`pixelFormat='native'`) at all 4:3 resolutions, `scan.tsx` now switches `useYuvStream` to `true` (`pixelFormat='yuv'`) while keeping Vulkan GPU active. Devices whose YUV `ImageReader` exposes GPU-sampleable `AHardwareBuffer`s (e.g., Pixel/Qualcomm) stay on Vulkan GPU; devices that reject YUV Vulkan import (e.g., Exynos `VkResult -13`) transition cleanly to CPU resize on frame 1.
+- **Resilient error handling:** Require 3 consecutive transient GPU resize errors before permanently latching CPU fallback (deterministic HAL errors like `VkResult -13` / `not sampleable` / `unsupported` still fall back immediately, deduplicated by `cpuFallbackRef`). Track `recognitionResizer` failures too (falling back to a CPU snapshot on YUV frames, or CPU mode after 3 consecutive failures on PRIVATE frames) instead of silently swallowing them forever.
+
+**Verification on `SM-A566B`:**
+- **GPU Burst (`06-c4-gpu-burst`, 8s):** `effective_extract_fps = 4.00` (32 frames), `ext.resize = 17.5 ms` (p50 `16`, p95 `27`), `ext.infer = 72.8 ms` (p95 `100`), `ext.queued p95 = 39 ms`, **`art.afterCap = 239.4 ms` (p50 `230`, p95 `281 ms`)**.
+- **Simulated YUV-stream probe on Exynos (`useYuvStream=true`, `useCpuResize=false`):** Confirmed clean automatic transition on frame 1 from `VkResult -13` into the optimized CPU pipeline (`23–35 ms` resize, `0.93` card lock, zero crash or repeated errors).
+
+
 
 

@@ -140,7 +140,8 @@ interface FrameRuntimeState {
   analyzed: number;
   latencySumMs: number;
   batchStartedAt: number;
-  gpuProbed?: boolean;
+  consecutiveGpuErrors: number;
+  consecutiveRecErrors: number;
 }
 
 interface CameraAxes {
@@ -338,6 +339,11 @@ export default function ScanScreen() {
     null,
   );
   const [modelStatus, setModelStatus] = useState('loading extractor');
+  // iOS MetalResizerInputTextures requires 420f full-range bi-planar YUV, which VisionCamera only sets for
+  // pixelFormat='yuv' (pixelFormat='native' leaves videoSettings empty and lets AVFoundation deliver 420v/HDR).
+  // Android tries 'native' (PRIVATE AHardwareBuffer) first, then falls back to 'yuv' while keeping Vulkan active
+  // so devices whose YUV ImageReader exposes GPU-sampleable AHardwareBuffers stay on GPU.
+  const [useYuvStream, setUseYuvStream] = useState(IS_IOS);
   const [useCpuResize, setUseCpuResize] = useState(false);
   const [nativeResolution, setNativeResolution] = useState(0);
   // The default handler only console.errors, which a release build hides behind a black preview.
@@ -533,7 +539,9 @@ export default function ScanScreen() {
     }
     if (showHudRef.current) setHud(stats);
   }, []);
-  const logGpuProbe = useCallback((lines: string) => console.log(lines), []);
+  const logGpuRetry = useCallback((message: string) => {
+    console.warn(`Deckino: transient GPU resize error (${message})`);
+  }, []);
   const applyExtraction = useCallback(
     (result: ExtractionResult) => {
       if (showHudRef.current) setExtraction(result);
@@ -556,8 +564,12 @@ export default function ScanScreen() {
     },
     [syncWorkletGates, visit],
   );
+  const cpuFallbackRef = useRef(false);
   const enableCpuResize = useCallback((reason: string) => {
+    if (cpuFallbackRef.current) return;
+    cpuFallbackRef.current = true;
     console.warn(`Deckino: falling back to CPU resize (${reason})`);
+    setUseYuvStream(true);
     setUseCpuResize(true);
     setResizeNote(`cpu resize: ${reason}`);
   }, []);
@@ -963,6 +975,8 @@ export default function ScanScreen() {
           analyzed: 0,
           latencySumMs: 0,
           batchStartedAt: 0,
+          consecutiveGpuErrors: 0,
+          consecutiveRecErrors: 0,
         };
       }
       const pipeline = runtime.__deckinoPipeline;
@@ -978,34 +992,6 @@ export default function ScanScreen() {
       if (!cpuResize && resizer == null) {
         frame.dispose();
         return;
-      }
-
-      // The CPU path means this phone refused 'native' frames. Test once whether the GPU
-      // resizers take its YUV frames instead, which would bring the GPU path back.
-      if (cpuResize && !pipeline.gpuProbed) {
-        pipeline.gpuProbed = true;
-        const lines = [
-          `gpu probe: frame ${frame.pixelFormat} ${frame.width}x${frame.height} ${frame.orientation} planar=${frame.isPlanar} pixelBuffer=${frame.hasPixelBuffer} nativeBuffer=${frame.hasNativeBuffer}`,
-        ];
-        const probes = [
-          { name: 'extractor', candidate: resizer },
-          { name: 'recognition', candidate: recognitionResizer },
-        ];
-        for (const { name, candidate } of probes) {
-          if (candidate == null) {
-            lines.push(`gpu probe: ${name} resizer not ready`);
-            continue;
-          }
-          const started = Date.now();
-          try {
-            const resized = candidate.resize(frame);
-            lines.push(`gpu probe: ${name} resize ok ${resized.width}x${resized.height} in ${Date.now() - started} ms`);
-            resized.dispose();
-          } catch (error) {
-            lines.push(`gpu probe: ${name} resize failed: ${error instanceof Error ? error.message : String(error)}`);
-          }
-        }
-        runOnJS(logGpuProbe)(lines.join(' | '));
       }
 
       pipeline.lastAnalyzedAt = now;
@@ -1070,13 +1056,31 @@ export default function ScanScreen() {
             } finally {
               resized.dispose();
             }
+            pipeline.consecutiveRecErrors = 0;
           } else if (cpuResize && (frame.hasPixelBuffer || frame.isPlanar)) {
             recognitionSnapshot = captureFrameSnapshot(frame);
           }
-        } catch {
-          // Extraction still runs; this frame just cannot be identified.
+        } catch (error) {
           recognitionImage = null;
           recognitionSnapshot = null;
+          if (!cpuResize) {
+            pipeline.consecutiveRecErrors += 1;
+            const message = error instanceof Error ? error.message : String(error);
+            if (frame.hasPixelBuffer || frame.isPlanar) {
+              try {
+                recognitionSnapshot = captureFrameSnapshot(frame);
+              } catch {
+                // Keep null if snapshot fails too.
+              }
+            } else if (pipeline.consecutiveRecErrors >= 3 || message.includes('VkResult -13')) {
+              const reason = message.includes('VkResult -13')
+                ? 'recognition vulkan oom'
+                : `recognition ${message.slice(0, 36)}`;
+              runOnJS(enableCpuResize)(reason);
+              frame.dispose();
+              return;
+            }
+          }
         }
       }
       try {
@@ -1087,6 +1091,7 @@ export default function ScanScreen() {
           } finally {
             resized.dispose();
           }
+          pipeline.consecutiveGpuErrors = 0;
         } else if (frame.hasPixelBuffer || frame.isPlanar) {
           const letterboxed = letterboxFrameToPlanarRgb(frame, INPUT_SIZE);
           pixels = letterboxed.pixels;
@@ -1099,7 +1104,18 @@ export default function ScanScreen() {
         const reason = message.includes('VkResult -13')
           ? 'vulkan oom'
           : message.slice(0, 48);
-        runOnJS(enableCpuResize)(reason);
+        pipeline.consecutiveGpuErrors += 1;
+        // Deterministic HAL/format errors fall back immediately; transient errors require 3 consecutive failures.
+        const fatal =
+          message.includes('VkResult -13') ||
+          message.includes('not sampleable') ||
+          message.includes('unsupported') ||
+          pipeline.consecutiveGpuErrors >= 3;
+        if (fatal) {
+          runOnJS(enableCpuResize)(reason);
+        } else {
+          runOnJS(logGpuRetry)(`${pipeline.consecutiveGpuErrors}/3: ${reason}`);
+        }
         frame.dispose();
         return;
       }
@@ -1150,7 +1166,7 @@ export default function ScanScreen() {
       applyHud,
       enableCpuResize,
       enqueueJob,
-      logGpuProbe,
+      logGpuRetry,
       recognitionResizer,
       resizer,
       useCpuResize,
@@ -1158,10 +1174,10 @@ export default function ScanScreen() {
   );
 
   const frameOutput = useFrameOutput({
-    targetResolution: useCpuResize ? CommonResolutions.VGA_4_3 : NATIVE_RESOLUTIONS[nativeResolution],
-    pixelFormat: useCpuResize ? 'yuv' : 'native',
+    targetResolution: useYuvStream ? CommonResolutions.VGA_4_3 : NATIVE_RESOLUTIONS[nativeResolution],
+    pixelFormat: useYuvStream ? 'yuv' : 'native',
     dropFramesWhileBusy: true,
-    enablePhysicalBufferRotation: Platform.OS !== 'android' || useCpuResize,
+    enablePhysicalBufferRotation: IS_IOS || useYuvStream,
     onFrame,
   });
 
@@ -1293,15 +1309,17 @@ export default function ScanScreen() {
         onInterruptionEnded={() => console.log('camera: interruption ended')}
         onError={(error) => {
           // Refused native frames are expected on some devices (the emulator) and fall back below, with a warning.
-          if (!useCpuResize && error.message.includes('not supported for ImageAnalysis')) {
+          if (!useYuvStream && error.message.includes('not supported for ImageAnalysis')) {
             const next = nativeResolution + 1;
             if (next < NATIVE_RESOLUTIONS.length) {
               const { width, height } = NATIVE_RESOLUTIONS[next];
               console.warn(`camera: native frames refused, trying ${width}x${height}`);
               setNativeResolution(next);
             } else {
-              // YUV analysis works on every phone.
-              enableCpuResize('native frames unsupported');
+              // Switch stream to YUV while keeping GPU resize active; on HALs where YUV AHardwareBuffers
+              // support GPU sampling (Pixel/Qualcomm), Vulkan keeps running, else onFrame falls back to CPU.
+              console.warn('camera: native frames refused at all 4:3 sizes, switching to YUV stream (probing GPU)');
+              setUseYuvStream(true);
             }
             return;
           }

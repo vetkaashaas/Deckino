@@ -85,4 +85,32 @@
 - **Empty-table & corner-detection latency improved dramatically:** `ext.resize` dropped **4×** (`250.8 → 63.5 ms` steady, `264.0 → 71.9 ms` burst), and `ext.queued` dropped **-69%** in burst (`270.4 → 82.5 ms`), so purple corners appear ~190 ms sooner and empty-table frames skip 100% of `480×640` YUV→RGB work.
 - **Crucial finding:** When a card *is* continuously in view, running the still-unoptimized 307k-pixel JS loop inside `drainRecognition` runs on the **main JS thread** (instead of the background camera worklet thread), blocking JS for ~200+ ms and pushing `art.afterCap` from `432 → 615 ms` (plus `32.8°C` thermal throttling). Optimizing the YUV→RGB hot loops in Change 3 is therefore essential to shrink that conversion to a fraction of its current cost!
 
+---
+
+### Change 3 — Optimize `cpu-letterbox.ts` Hot Loops (LUTs, `Uint8ClampedArray`, Upright 2×2 Fast Paths)
+**Files:** `Deckino.App/src/extraction/cpu-letterbox.ts`  
+**What changed:**
+- Added lazy per-runtime (`globalThis.__deckinoYuvLuts`, worklet-safe) integer BT.601 YUV lookup tables (full-range + video-range) and a 1,024-entry clamped `Float32Array` `[0, 1]` LUT (`CLAMP_F32_OFFSET = 384`), eliminating all per-pixel floating-point math, divisions (`/ 255`), and clamp branches.
+- Switched `stretchSnapshotToPlanarRgbU8` output writes to a `Uint8ClampedArray` backed by the returned `Uint8Array`'s `ArrayBuffer` (zero-copy, native C++ `[0, 255]` clamping).
+- Added a **1:1 upright 2×2-block fast path** for `stretchSnapshotToPlanarRgbU8` (e.g. `480×640` VGA → `480×640` recognition frame): processes 4 pixels per chroma fetch (4× fewer loop iterations, 4× fewer chroma lookups, zero coordinate math, zero branches).
+- Added **precomputed X-map upright fast paths** for `letterboxYuvToPlanarRgb` and scaled `stretchSnapshotToPlanarRgbU8`, hoisting 2-plane vs 3-plane layout and NV12/NV21 byte order outside the inner loops.
+
+**Benchmarks on `SM-A566B` (Forced-CPU Pipeline — battery temp `34.1°C` vs `30.0°C` baseline):**
+
+| Mode | Frames (n) | Eff. FPS | `ext.resize` (mean / p50 / p95) | `ext.infer` (mean / p50 / p95) | `ext.queued` (mean / p50 / p95) | `ext.sum` (mean / p50) | `art.refine` (mean / p50) | `art.infer` (mean / p50) | **`art.afterCap` (mean / p50 / p95)** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **CPU Steady Baseline** (`30.0°C`) | 77 | 3.08 | 250.8 / 248 / 315 ms | 62.6 / 59 / 89 ms | 256.6 / 254 / 320 ms | 317.8 / 309 ms | 69.4 / 68 ms | 36.7 / 35 ms | 432.0 / 427 / 506 ms |
+| **CPU Steady After C3** (`34.1°C`) | 79 | **3.16** | **26.9 / 25 / 38 ms (-89%)** | 65.1 / 61 / 95 ms | **34.0 / 32 / 48 ms (-87%)** | **97.1 / 93 ms (-69%)** | 80.6 / 77 ms | 43.4 / 40 ms | **281.2 / 273 / 317 ms (-35%)** |
+| **CPU Burst Baseline** (`30.0°C`) | 23 | 2.88 | 264.0 / 262 / 335 ms | 61.3 / 54 / 81 ms | 270.4 / 269 / 342 ms | 329.2 / 336 ms | 72.3 / 68 ms | 33.9 / 33 ms | 445.2 / 443 / 535 ms |
+| **CPU Burst After C3** (`34.1°C`) | 28 | **3.50 (+22%)** | **25.7 / 22 / 38 ms (-90%)** | 83.1 / 78 / 108 ms | **39.9 / 37 / 60 ms (-85%)** | **113.6 / 107 ms (-65%)** | 85.4 / 80 ms | 53.5 / 53 ms | **339.0 / 342 / 410 ms (-24%)** |
+
+**Takeaways:**
+- Even at **`+4.1°C` warmer thermal throttling** in **unoptimized Hermes dev mode**:
+  - `ext.resize` dropped **9.3×–10.3×** (`250.8 → 26.9 ms` steady, `264.0 → 25.7 ms` burst, min `19 ms`).
+  - `ext.queued` dropped **7.5×** (`256.6 → 34.0 ms` steady; `270.4 → 39.9 ms` burst).
+  - Total capture-to-ID latency (`art.afterCap`) dropped **`-151 ms` (`-35%`)** steady (`432 → 281 ms`, p95 `506 → 317 ms`, min `226 ms`) and **`-106 ms` (`-24%`)** burst (`445 → 339 ms`), with burst throughput up **`+22%`** (`2.88 → 3.50 FPS`).
+  - Deferred `480×640` YUV→RGB conversion dropped from ~240 ms → **~53 ms** (`~4.5×` faster in Hermes dev; will be even faster in release Hermes bytecode).
+  - Artwork recognition confidence stayed identical (`0.93` on every frame for *Xyris, the Writhing Storm*).
+
+
 

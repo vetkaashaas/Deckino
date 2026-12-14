@@ -6,6 +6,74 @@ import { letterboxGeometry, UNIFORM_CONTAIN_SCALE } from './letterbox';
 // VisionCamera's 2-plane YUV is NV12 (Cb/U first, Cr/V second) on iOS and NV21 (V first, U second) on Android.
 const TWO_PLANE_NV12 = Platform.OS === 'ios';
 
+// Offset into the clamped float32 LUT: y + chromaDelta stays inside [-277, +534], so +384 stays inside [107, 918].
+const CLAMP_F32_OFFSET = 384;
+
+interface YuvLuts {
+  yFull: Int32Array;
+  rvFull: Int32Array;
+  guFull: Int32Array;
+  gvFull: Int32Array;
+  buFull: Int32Array;
+  yVid: Int32Array;
+  rvVid: Int32Array;
+  guVid: Int32Array;
+  gvVid: Int32Array;
+  buVid: Int32Array;
+  clampF32: Float32Array;
+}
+
+function getYuvLuts(): YuvLuts {
+  'worklet';
+  const g = globalThis as typeof globalThis & { __deckinoYuvLuts?: YuvLuts };
+  if (g.__deckinoYuvLuts !== undefined) {
+    return g.__deckinoYuvLuts;
+  }
+  const yFull = new Int32Array(256);
+  const rvFull = new Int32Array(256);
+  const guFull = new Int32Array(256);
+  const gvFull = new Int32Array(256);
+  const buFull = new Int32Array(256);
+  const yVid = new Int32Array(256);
+  const rvVid = new Int32Array(256);
+  const guVid = new Int32Array(256);
+  const gvVid = new Int32Array(256);
+  const buVid = new Int32Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    const d = i - 128;
+    yFull[i] = i;
+    rvFull[i] = Math.round(1.402 * d);
+    guFull[i] = Math.round(-0.344 * d);
+    gvFull[i] = Math.round(-0.714 * d);
+    buFull[i] = Math.round(1.772 * d);
+    yVid[i] = Math.round(1.164 * (i - 16));
+    rvVid[i] = Math.round(1.596 * d);
+    guVid[i] = Math.round(-0.392 * d);
+    gvVid[i] = Math.round(-0.813 * d);
+    buVid[i] = Math.round(2.017 * d);
+  }
+  const clampF32 = new Float32Array(1024);
+  for (let i = 0; i < 1024; i += 1) {
+    const v = i - CLAMP_F32_OFFSET;
+    clampF32[i] = v <= 0 ? 0 : v >= 255 ? 1 : v / 255;
+  }
+  const luts: YuvLuts = {
+    yFull,
+    rvFull,
+    guFull,
+    gvFull,
+    buFull,
+    yVid,
+    rvVid,
+    guVid,
+    gvVid,
+    buVid,
+    clampF32,
+  };
+  g.__deckinoYuvLuts = luts;
+  return luts;
+}
+
 function orientationDegrees(orientation: CameraOrientation): number {
   'worklet';
   switch (orientation) {
@@ -81,14 +149,85 @@ function letterboxYuvToPlanarRgb(
   const inverseRotation =
     (360 - orientationDegrees(frame.orientation)) % 360;
   const plane = inputSize * inputSize;
+  const plane2 = plane * 2;
   const pixels = new Float32Array(plane * 3);
-  const twoPlaneVu = planes.length === 2;
+  const twoPlane = planes.length === 2;
   const left = geometry.left;
   const top = geometry.top;
   const resizedWidth = geometry.resizedWidth;
   const resizedHeight = geometry.resizedHeight;
   const mirrored = frame.isMirrored;
 
+  const luts = getYuvLuts();
+  const yTab = isFullRange ? luts.yFull : luts.yVid;
+  const rvTab = isFullRange ? luts.rvFull : luts.rvVid;
+  const guTab = isFullRange ? luts.guFull : luts.guVid;
+  const gvTab = isFullRange ? luts.gvFull : luts.gvVid;
+  const buTab = isFullRange ? luts.buFull : luts.buVid;
+  const clampF32 = luts.clampF32;
+
+  if (inverseRotation === 0 && !mirrored) {
+    // Fast upright path: precompute X pixel & chroma offsets once per frame, hoist plane layout.
+    const pxMap = new Int32Array(resizedWidth);
+    const cxOffMap = new Int32Array(resizedWidth);
+    const xScale = width / resizedWidth;
+    const yScale = height / resizedHeight;
+    const maxX = width - 1;
+    const maxY = height - 1;
+    const cStride = twoPlane ? 2 : chromaPixelStride;
+    for (let dx = 0; dx < resizedWidth; dx += 1) {
+      let px = ((dx + 0.5) * xScale) | 0;
+      if (px > maxX) px = maxX;
+      pxMap[dx] = px;
+      cxOffMap[dx] = (px >> 1) * cStride;
+    }
+
+    if (twoPlane) {
+      const uOff = TWO_PLANE_NV12 ? 0 : 1;
+      const vOff = TWO_PLANE_NV12 ? 1 : 0;
+      for (let dy = 0; dy < resizedHeight; dy += 1) {
+        let py = ((dy + 0.5) * yScale) | 0;
+        if (py > maxY) py = maxY;
+        const yRow = py * yStride;
+        const uvRow = (py >> 1) * uStride;
+        let outIdx = (top + dy) * inputSize + left;
+        for (let dx = 0; dx < resizedWidth; dx += 1) {
+          const yv = yTab[yData[yRow + pxMap[dx]]] + CLAMP_F32_OFFSET;
+          const uvIdx = uvRow + cxOffMap[dx];
+          const uVal = uData[uvIdx + uOff];
+          const vVal = uData[uvIdx + vOff];
+          pixels[outIdx] = clampF32[yv + rvTab[vVal]];
+          pixels[outIdx + plane] = clampF32[yv + guTab[uVal] + gvTab[vVal]];
+          pixels[outIdx + plane2] = clampF32[yv + buTab[uVal]];
+          outIdx += 1;
+        }
+      }
+    } else {
+      for (let dy = 0; dy < resizedHeight; dy += 1) {
+        let py = ((dy + 0.5) * yScale) | 0;
+        if (py > maxY) py = maxY;
+        const yRow = py * yStride;
+        const cy = py >> 1;
+        const uRow = cy * uStride;
+        const vRow = cy * vStride;
+        let outIdx = (top + dy) * inputSize + left;
+        for (let dx = 0; dx < resizedWidth; dx += 1) {
+          const yv = yTab[yData[yRow + pxMap[dx]]] + CLAMP_F32_OFFSET;
+          const cOff = cxOffMap[dx];
+          const uVal = uData[uRow + cOff];
+          const vVal = vData[vRow + cOff];
+          pixels[outIdx] = clampF32[yv + rvTab[vVal]];
+          pixels[outIdx + plane] = clampF32[yv + guTab[uVal] + gvTab[vVal]];
+          pixels[outIdx + plane2] = clampF32[yv + buTab[uVal]];
+          outIdx += 1;
+        }
+      }
+    }
+    return pixels;
+  }
+
+  const uOff = TWO_PLANE_NV12 ? 0 : 1;
+  const vOff = TWO_PLANE_NV12 ? 1 : 0;
   for (let y = top; y < top + resizedHeight; y += 1) {
     for (let x = left; x < left + resizedWidth; x += 1) {
       let u = (x + 0.5 - left) / resizedWidth;
@@ -110,58 +249,23 @@ function letterboxYuvToPlanarRgb(
       }
       const px = Math.min(width - 1, Math.max(0, (u * width) | 0));
       const py = Math.min(height - 1, Math.max(0, (v * height) | 0));
-      const yValue = yData[py * yStride + px];
+      const yv = yTab[yData[py * yStride + px]] + CLAMP_F32_OFFSET;
       const cx = px >> 1;
       const cy = py >> 1;
       let uValue: number;
       let vValue: number;
-      if (twoPlaneVu) {
+      if (twoPlane) {
         const uvIndex = cy * uStride + cx * 2;
-        if (TWO_PLANE_NV12) {
-          uValue = uData[uvIndex];
-          vValue = uData[uvIndex + 1];
-        } else {
-          vValue = uData[uvIndex];
-          uValue = uData[uvIndex + 1];
-        }
+        uValue = uData[uvIndex + uOff];
+        vValue = uData[uvIndex + vOff];
       } else {
         uValue = uData[cy * uStride + cx * chromaPixelStride];
         vValue = vData[cy * vStride + cx * chromaPixelStride];
       }
-      const d = uValue - 128;
-      const e = vValue - 128;
-      let r: number;
-      let g: number;
-      let b: number;
-      if (isFullRange) {
-        r = yValue + 1.402 * e;
-        g = yValue - 0.344 * d - 0.714 * e;
-        b = yValue + 1.772 * d;
-      } else {
-        const c = 1.164 * (yValue - 16);
-        r = c + 1.596 * e;
-        g = c - 0.392 * d - 0.813 * e;
-        b = c + 2.017 * d;
-      }
-      if (r < 0) {
-        r = 0;
-      } else if (r > 255) {
-        r = 255;
-      }
-      if (g < 0) {
-        g = 0;
-      } else if (g > 255) {
-        g = 255;
-      }
-      if (b < 0) {
-        b = 0;
-      } else if (b > 255) {
-        b = 255;
-      }
       const index = y * inputSize + x;
-      pixels[index] = r / 255;
-      pixels[plane + index] = g / 255;
-      pixels[plane * 2 + index] = b / 255;
+      pixels[index] = clampF32[yv + rvTab[vValue]];
+      pixels[plane + index] = clampF32[yv + guTab[uValue] + gvTab[vValue]];
+      pixels[plane2 + index] = clampF32[yv + buTab[uValue]];
     }
   }
   return pixels;
@@ -346,29 +450,236 @@ export function stretchSnapshotToPlanarRgbU8(
   const inverseRotation = (360 - orientationDegrees(snapshot.orientation)) % 360;
   const mirrored = snapshot.isMirrored;
   const plane = outputWidth * outputHeight;
-  const pixels = new Uint8Array(plane * 3);
+  const plane2 = plane * 2;
+  // Uint8ClampedArray clamps [0, 255] in native code without JS branches; return a zero-copy Uint8Array view.
+  const out = new Uint8ClampedArray(plane * 3);
+  const pixels = new Uint8Array(out.buffer);
   const yuv = snapshot.isPlanar && snapshot.planes.length >= 2;
   const planes = snapshot.planes;
-  const yData = yuv ? planes[0].data : null;
-  const yStride = yuv && planes[0].bytesPerRow > 0 ? planes[0].bytesPerRow : width;
-  const uvData = yuv ? planes[1].data : null;
-  const vData = yuv && planes.length >= 3 ? planes[2].data : uvData;
-  const uvStride = yuv && planes[1].bytesPerRow > 0 ? planes[1].bytesPerRow : width;
-  const vStride =
-    yuv && planes.length >= 3 && planes[2].bytesPerRow > 0
-      ? planes[2].bytesPerRow
-      : uvStride;
-  const chromaPixelStride =
-    yuv && planes.length >= 3
-      ? Math.max(1, (uvStride / Math.max(1, planes[1].width)) | 0)
-      : 2;
-  const isFullRange = snapshot.pixelFormat.indexOf('full') >= 0;
-  const packed = yuv ? null : planes[0].data;
+
+  if (yuv) {
+    const yData = planes[0].data;
+    const yStride = planes[0].bytesPerRow > 0 ? planes[0].bytesPerRow : width;
+    const uvData = planes[1].data;
+    const twoPlane = planes.length === 2;
+    const vData = twoPlane ? uvData : planes[2].data;
+    const uvStride = planes[1].bytesPerRow > 0 ? planes[1].bytesPerRow : width;
+    const vStride =
+      !twoPlane && planes[2].bytesPerRow > 0 ? planes[2].bytesPerRow : uvStride;
+    const chromaPixelStride = twoPlane
+      ? 2
+      : Math.max(1, (uvStride / Math.max(1, planes[1].width)) | 0);
+    const isFullRange = snapshot.pixelFormat.indexOf('full') >= 0;
+    const luts = getYuvLuts();
+    const yTab = isFullRange ? luts.yFull : luts.yVid;
+    const rvTab = isFullRange ? luts.rvFull : luts.rvVid;
+    const guTab = isFullRange ? luts.guFull : luts.guVid;
+    const gvTab = isFullRange ? luts.gvFull : luts.gvVid;
+    const buTab = isFullRange ? luts.buFull : luts.buVid;
+    const uOff = TWO_PLANE_NV12 ? 0 : 1;
+    const vOff = TWO_PLANE_NV12 ? 1 : 0;
+
+    // 1:1 upright fast path (e.g. 480x640 VGA -> 480x640 recognition frame): process 2x2 blocks sharing 1 chroma sample.
+    if (
+      inverseRotation === 0 &&
+      !mirrored &&
+      width === outputWidth &&
+      height === outputHeight &&
+      (width & 1) === 0 &&
+      (height & 1) === 0
+    ) {
+      const halfW = width >> 1;
+      const halfH = height >> 1;
+      if (twoPlane) {
+        for (let cy = 0; cy < halfH; cy += 1) {
+          const yRow0 = (cy << 1) * yStride;
+          const yRow1 = yRow0 + yStride;
+          const uvRow = cy * uvStride;
+          let o0 = (cy << 1) * outputWidth;
+          let o1 = o0 + outputWidth;
+          for (let cx = 0; cx < halfW; cx += 1) {
+            const uvIdx = uvRow + (cx << 1);
+            const uVal = uvData[uvIdx + uOff];
+            const vVal = uvData[uvIdx + vOff];
+            const rd = rvTab[vVal];
+            const gd = guTab[uVal] + gvTab[vVal];
+            const bd = buTab[uVal];
+            const x2 = cx << 1;
+
+            const y00 = yTab[yData[yRow0 + x2]];
+            out[o0] = y00 + rd;
+            out[o0 + plane] = y00 + gd;
+            out[o0 + plane2] = y00 + bd;
+
+            const y01 = yTab[yData[yRow0 + x2 + 1]];
+            out[o0 + 1] = y01 + rd;
+            out[o0 + 1 + plane] = y01 + gd;
+            out[o0 + 1 + plane2] = y01 + bd;
+
+            const y10 = yTab[yData[yRow1 + x2]];
+            out[o1] = y10 + rd;
+            out[o1 + plane] = y10 + gd;
+            out[o1 + plane2] = y10 + bd;
+
+            const y11 = yTab[yData[yRow1 + x2 + 1]];
+            out[o1 + 1] = y11 + rd;
+            out[o1 + 1 + plane] = y11 + gd;
+            out[o1 + 1 + plane2] = y11 + bd;
+
+            o0 += 2;
+            o1 += 2;
+          }
+        }
+      } else {
+        for (let cy = 0; cy < halfH; cy += 1) {
+          const yRow0 = (cy << 1) * yStride;
+          const yRow1 = yRow0 + yStride;
+          let uIdx = cy * uvStride;
+          let vIdx = cy * vStride;
+          let o0 = (cy << 1) * outputWidth;
+          let o1 = o0 + outputWidth;
+          let x2 = 0;
+          for (let cx = 0; cx < halfW; cx += 1) {
+            const uVal = uvData[uIdx];
+            const vVal = vData[vIdx];
+            const rd = rvTab[vVal];
+            const gd = guTab[uVal] + gvTab[vVal];
+            const bd = buTab[uVal];
+
+            const y00 = yTab[yData[yRow0 + x2]];
+            out[o0] = y00 + rd;
+            out[o0 + plane] = y00 + gd;
+            out[o0 + plane2] = y00 + bd;
+
+            const y01 = yTab[yData[yRow0 + x2 + 1]];
+            out[o0 + 1] = y01 + rd;
+            out[o0 + 1 + plane] = y01 + gd;
+            out[o0 + 1 + plane2] = y01 + bd;
+
+            const y10 = yTab[yData[yRow1 + x2]];
+            out[o1] = y10 + rd;
+            out[o1 + plane] = y10 + gd;
+            out[o1 + plane2] = y10 + bd;
+
+            const y11 = yTab[yData[yRow1 + x2 + 1]];
+            out[o1 + 1] = y11 + rd;
+            out[o1 + 1 + plane] = y11 + gd;
+            out[o1 + 1 + plane2] = y11 + bd;
+
+            uIdx += chromaPixelStride;
+            vIdx += chromaPixelStride;
+            x2 += 2;
+            o0 += 2;
+            o1 += 2;
+          }
+        }
+      }
+      return pixels;
+    }
+
+    // Scaled upright fast path: precompute X maps once per frame.
+    if (inverseRotation === 0 && !mirrored) {
+      const pxMap = new Int32Array(outputWidth);
+      const cxOffMap = new Int32Array(outputWidth);
+      const xScale = width / outputWidth;
+      const yScale = height / outputHeight;
+      const maxX = width - 1;
+      const maxY = height - 1;
+      for (let x = 0; x < outputWidth; x += 1) {
+        let px = ((x + 0.5) * xScale) | 0;
+        if (px > maxX) px = maxX;
+        pxMap[x] = px;
+        cxOffMap[x] = (px >> 1) * chromaPixelStride;
+      }
+      let outIdx = 0;
+      for (let y = 0; y < outputHeight; y += 1) {
+        let py = ((y + 0.5) * yScale) | 0;
+        if (py > maxY) py = maxY;
+        const yRow = py * yStride;
+        const cy = py >> 1;
+        const uRow = cy * uvStride;
+        const vRow = cy * vStride;
+        if (twoPlane) {
+          for (let x = 0; x < outputWidth; x += 1) {
+            const yv = yTab[yData[yRow + pxMap[x]]];
+            const uvIdx = uRow + cxOffMap[x];
+            const uVal = uvData[uvIdx + uOff];
+            const vVal = uvData[uvIdx + vOff];
+            out[outIdx] = yv + rvTab[vVal];
+            out[outIdx + plane] = yv + guTab[uVal] + gvTab[vVal];
+            out[outIdx + plane2] = yv + buTab[uVal];
+            outIdx += 1;
+          }
+        } else {
+          for (let x = 0; x < outputWidth; x += 1) {
+            const yv = yTab[yData[yRow + pxMap[x]]];
+            const cOff = cxOffMap[x];
+            const uVal = uvData[uRow + cOff];
+            const vVal = vData[vRow + cOff];
+            out[outIdx] = yv + rvTab[vVal];
+            out[outIdx + plane] = yv + guTab[uVal] + gvTab[vVal];
+            out[outIdx + plane2] = yv + buTab[uVal];
+            outIdx += 1;
+          }
+        }
+      }
+      return pixels;
+    }
+
+    // Generic rotated / mirrored YUV path.
+    for (let y = 0; y < outputHeight; y += 1) {
+      for (let x = 0; x < outputWidth; x += 1) {
+        let u = (x + 0.5) / outputWidth;
+        let v = (y + 0.5) / outputHeight;
+        if (inverseRotation === 90) {
+          const nextU = 1 - v;
+          v = u;
+          u = nextU;
+        } else if (inverseRotation === 180) {
+          u = 1 - u;
+          v = 1 - v;
+        } else if (inverseRotation === 270) {
+          const nextU = v;
+          v = 1 - u;
+          u = nextU;
+        }
+        if (mirrored) {
+          u = 1 - u;
+        }
+        const px = Math.min(width - 1, Math.max(0, (u * width) | 0));
+        const py = Math.min(height - 1, Math.max(0, (v * height) | 0));
+        const yv = yTab[yData[py * yStride + px]];
+        const cx = px >> 1;
+        const cy = py >> 1;
+        let uValue: number;
+        let vValue: number;
+        if (twoPlane) {
+          const uvIndex = cy * uvStride + cx * 2;
+          uValue = uvData[uvIndex + uOff];
+          vValue = uvData[uvIndex + vOff];
+        } else {
+          uValue = uvData[cy * uvStride + cx * chromaPixelStride];
+          vValue = vData[cy * vStride + cx * chromaPixelStride];
+        }
+        const index = y * outputWidth + x;
+        out[index] = yv + rvTab[vValue];
+        out[plane + index] = yv + guTab[uValue] + gvTab[vValue];
+        out[plane2 + index] = yv + buTab[uValue];
+      }
+    }
+    return pixels;
+  }
+
+  const packed = planes[0]?.data;
+  if (packed === undefined) {
+    throw new Error('Frame has no CPU-accessible pixel buffer.');
+  }
   const bgra = snapshot.pixelFormat === 'rgb-bgra-8-bit';
   const bytesPerPixel = snapshot.pixelFormat === 'rgb-rgb-8-bit' ? 3 : 4;
   const packedStride =
     snapshot.bytesPerRow > 0 ? snapshot.bytesPerRow : width * bytesPerPixel;
-
+  const rOff = bgra ? 2 : 0;
+  const bOff = bgra ? 0 : 2;
   for (let y = 0; y < outputHeight; y += 1) {
     for (let x = 0; x < outputWidth; x += 1) {
       let u = (x + 0.5) / outputWidth;
@@ -390,52 +701,11 @@ export function stretchSnapshotToPlanarRgbU8(
       }
       const px = Math.min(width - 1, Math.max(0, (u * width) | 0));
       const py = Math.min(height - 1, Math.max(0, (v * height) | 0));
-      let r: number;
-      let g: number;
-      let b: number;
-      if (yData !== null && uvData !== null && vData !== null) {
-        const yValue = yData[py * yStride + px];
-        const cx = px >> 1;
-        const cy = py >> 1;
-        let uValue: number;
-        let vValue: number;
-        if (planes.length === 2) {
-          const uvIndex = cy * uvStride + cx * 2;
-          if (TWO_PLANE_NV12) {
-            uValue = uvData[uvIndex];
-            vValue = uvData[uvIndex + 1];
-          } else {
-            vValue = uvData[uvIndex];
-            uValue = uvData[uvIndex + 1];
-          }
-        } else {
-          uValue = uvData[cy * uvStride + cx * chromaPixelStride];
-          vValue = vData[cy * vStride + cx * chromaPixelStride];
-        }
-        const d = uValue - 128;
-        const e = vValue - 128;
-        if (isFullRange) {
-          r = yValue + 1.402 * e;
-          g = yValue - 0.344 * d - 0.714 * e;
-          b = yValue + 1.772 * d;
-        } else {
-          const c = 1.164 * (yValue - 16);
-          r = c + 1.596 * e;
-          g = c - 0.392 * d - 0.813 * e;
-          b = c + 2.017 * d;
-        }
-      } else if (packed !== null) {
-        const offset = py * packedStride + px * bytesPerPixel;
-        r = packed[offset + (bgra ? 2 : 0)];
-        g = packed[offset + 1];
-        b = packed[offset + (bgra ? 0 : 2)];
-      } else {
-        throw new Error('Frame has no CPU-accessible pixel buffer.');
-      }
+      const offset = py * packedStride + px * bytesPerPixel;
       const index = y * outputWidth + x;
-      pixels[index] = r < 0 ? 0 : r > 255 ? 255 : r + 0.5;
-      pixels[plane + index] = g < 0 ? 0 : g > 255 ? 255 : g + 0.5;
-      pixels[plane * 2 + index] = b < 0 ? 0 : b > 255 ? 255 : b + 0.5;
+      pixels[index] = packed[offset + rOff];
+      pixels[plane + index] = packed[offset + 1];
+      pixels[plane2 + index] = packed[offset + bOff];
     }
   }
   return pixels;

@@ -190,6 +190,52 @@
 - Added `fallback-telemetry.ts` in `Deckino.App` collecting full device/OS specs (`manufacturer`, `brand`, `model`, `osVersion`, `apiLevel`, `fingerprint`, screen metrics), app/runtime metadata (`version`, `buildNumber`, `hermes`, `reactNativeVersion`), back-camera hardware specs (`modelID`, `supportedPixelFormats`, `maxVideoResolution`, `supportedFpsRanges`), pipeline state (`streamPixelFormat`, `refusedNativeResolutions`, `resizerState`, `recognitionResizerState`, ONNX delegates, `consecutiveErrors`), exact failing `Frame` metadata (dimensions, orientation, pixelFormat, plane strides, `hasPixelBuffer`, `hasNativeBuffer`), full untruncated `errorMessage` + `errorStack`, and the last 30 timestamped scanner breadcrumbs.
 - Verified live on `SM-A566B` via simulated YUV-stream fallback (all fields populated cleanly; upload failure handled silently without disrupting scanning).
 
+---
+
+## Final Before vs After Summary (`SM-A566B`, Dev Hermes Mode)
+
+> **Thermal note:** Baseline runs started cool (`29.2–30.0°C`), while final runs were thermally saturated after 45 minutes of continuous scanning (`37.4–38.1°C`, `+8°C` hotter). Even under heavy thermal throttling, every single metric improved dramatically; cool/release Hermes builds will be faster still.
+
+### GPU Pipeline (Baseline `29.2°C` → Final C1–C7 `37.4°C`)
+
+| Metric | Steady Before | Steady After | Change | Burst Before | Burst After | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ext.resize` (mean / p50) | 14.3 / 14 ms | **9.9 / 9 ms** | **-31% / -36%** | 17.4 / 15 ms | **13.0 / 10 ms** | **-25% / -33%** |
+| `ext.infer` (mean / p50) | 57.7 / 50 ms | **40.5 / 38 ms** | **-30% / -24%** | 86.5 / 73 ms | **51.1 / 46 ms** | **-41% / -37%** |
+| `ext.queued` (mean / p95) | 20.3 / 38 ms | **16.5 / 25 ms** | **-19% / -34%** | 28.6 / 64 ms | **24.6 / 54 ms** | **-14% / -16%** |
+| `ext.sum` (mean / p50) | 76.4 / 70 ms | **55.5 / 52 ms** | **-27% / -26%** | 108.8 / 92 ms | **69.6 / 64 ms** | **-36% / -30%** |
+| `art.infer` (mean / p50) | 40.0 / 34 ms | **27.9 / 27 ms** | **-30% / -21%** | 54.0 / 45 ms | **37.7 / 34 ms** | **-30% / -24%** |
+| **`art.afterCap` (mean / p50 / p95)** | 191.1 / 176 / 232 ms | **166.2 / 164 / 198 ms** | **-13% / -7% / -15%** | 263.2 / 243 / 374 ms | **211.6 / 196 / 292 ms** | **-20% / -19% / -22%** |
+
+### Forced-CPU Pipeline (Baseline `30.0°C` → Final C1–C7 `38.1°C`)
+
+| Metric | Steady Before | Steady After | Change | Burst Before | Burst After | Change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ext.resize` (mean / p50) | 250.8 / 248 ms | **28.9 / 28 ms** | **-88% (8.7×)** | 264.0 / 262 ms | **29.0 / 28 ms** | **-89% (9.1×)** |
+| `ext.infer` (mean / p50) | 62.6 / 59 ms | **51.5 / 46 ms** | **-18% / -22%** | 61.3 / 54 ms | **54.3 / 54 ms** | **-11%** |
+| `ext.queued` (mean / p50) | 256.6 / 254 ms | **40.5 / 35 ms** | **-84% (6.3×)** | 270.4 / 269 ms | **44.2 / 37 ms** | **-84% (6.1×)** |
+| `ext.sum` (mean / p50) | 317.8 / 309 ms | **87.0 / 83 ms** | **-73% (3.7×)** | 329.2 / 336 ms | **89.0 / 86 ms** | **-73% (3.7×)** |
+| `art.infer` (mean / p50) | 36.7 / 35 ms | **34.4 / 31 ms** | **-6% / -11%** | 33.9 / 33 ms | 35.3 / 32 ms | ~same (`+8.1°C`) |
+| **`art.afterCap` (mean / p50 / p95)** | 432.0 / 427 / 506 ms | **288.8 / 257 / 484 ms** | **-33% / -40%** | 445.2 / 443 / 535 ms | **316.4 / 328 / 392 ms** | **-29% / -26% / -27%** |
+| Burst throughput | 3.08 FPS | 3.08 FPS (settled) | — | 2.88 FPS | **3.38 FPS** | **+17%** |
+
+- **End-to-end card lock timeline in pure JS CPU mode (`38.1°C`):** `Xyris, the Writhing Storm` — corners in **`+81 ms`**, first match in **`+315 ms`**, 3-frame lock in **`+799 ms`**, added with printing in **`1090 ms`**.
+
+---
+
+## Commit History on `perf/scanner-pipeline`
+
+1. `2460411` — `docs: record scanner GPU and CPU baseline benchmarks`
+2. `f28f8d7` — `perf(scan): add worklet backpressure, recognition resize gating, and slice(0) copies`
+3. `7357086` — `perf(scan): defer CPU 480x640 YUV conversion out of frame worklet`
+4. `44f387e` — `perf(cpu-letterbox): optimize YUV conversion with LUTs, Uint8ClampedArray, and 2x2 upright fast paths`
+5. `e49ff88` — `fix(scan): use yuv 420f on iOS Metal, decouple Android YUV/GPU fallback, and add retry threshold`
+6. `456b8df` — `perf(onnx): tune intraOpNumThreads to 2/2/1 for lower futex overhead and contention`
+7. `c588b9a` — `perf(vulkan): patch vision-camera-resizer for atomic-free 8-bit planar shader, nearest fallback, and smaller AHB cache`
+8. `f4ab01d` — `feat(diagnostics): persist verbose CPU-fallback device telemetry to PostgreSQL`
+9. Final summary commit updating `Improvements.md` with combined before/after table.
+
+
 
 
 

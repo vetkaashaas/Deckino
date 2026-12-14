@@ -149,6 +149,34 @@
 **Takeaways:**
 - Even **`+7.0°C` hotter** (`36.2°C` vs `29.2°C` cold baseline), `2 / 2 / 1` slashed **`ext.infer` by `-40%` in burst** (`86.5 → 51.6 ms`, `p95` **`151 → 69 ms` (`-54%`)**) and **`art.infer` by `-25%`** (`54.0 → 40.3 ms` burst, `40.0 → 31.2 ms` steady), dropping steady `art.afterCap` p95 to **`216 ms`** (max `233 ms` vs `556 ms` baseline!) and burst p50 to **`205 ms`** (vs `243 ms` cold baseline).
 
+---
+
+### Change 6 — Native Vulkan Resizer Patch (`patch-package`: Atomic-Free 4-Pixel Planar Shader, Nearest-Filter Fallback, `kMaxCachedImages` 12→6)
+**Files:** `Deckino.App/patches/react-native-vision-camera-resizer+5.2.3.patch`  
+**What changed:**
+- **Atomic-free 4-pixel word-packed `Resizer.comp` fast path (`UINT8`/`INT8` PLANAR with `outputWidth % 4 == 0`):** Each GPU thread packs 4 horizontally adjacent pixels into one aligned 32-bit word per channel (`outputWords[wordIdx] = word`), eliminating **921,600 `atomicOr` operations**, eliminating `vkCmdFillBuffer` + its pre-compute transfer barrier, and cutting GPU thread dispatches **4×** (`307,200 → 76,800`) on every `480×640` recognition frame.
+- **Nearest-filter Vulkan fallback (`VulkanHardwareBufferInterop.cpp` + `VulkanResizerPipeline.cpp`):** Instead of throwing if a GPU doesn't advertise `VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT` / `YCBCR_CONVERSION_LINEAR_FILTER_BIT` on external `AHardwareBuffer`s (some budget Mali/PowerVR GPUs), gracefully use `VK_FILTER_NEAREST` so those phones stay on Vulkan GPU instead of falling back to CPU.
+- **Halved pinned DMA-BUF cache (`VulkanHardwareBufferInterop.hpp`):** Lowered `kMaxCachedImages` from `12` → `6` so mounting 2 resizers (`extractor` + `recognition`) pins at most 12 camera `AHardwareBuffer`s instead of 24, reducing `VkResult -13` OOM risk on 4–6 GB devices.
+
+**Benchmarks on `SM-A566B` (GPU Pipeline — battery temp `37.4°C`, `+8.2°C` hotter than cold baseline!):**
+
+| Mode | Temp | Frames (n) | Eff. FPS | `ext.resize` (mean / p50 / p95) | `ext.infer` (mean / p50 / p95) | `ext.queued` (mean / p50 / p95) | `ext.sum` (mean / p50) | `art.refine` (mean / p50) | `art.infer` (mean / p50) | **`art.afterCap` (mean / p50 / p95)** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GPU Steady Baseline** | 29.2°C | 78 | 3.12 | 14.3 / 14 / 21 ms | 57.7 / 50 / 78 ms | 20.3 / 19 / 38 ms | 76.4 / 70 ms | 64.7 / 61 ms | 40.0 / 34 ms | 191.1 / 176 / 232 ms |
+| **GPU Steady Before C6** | 36.2°C | 47 | 3.13 | 18.9 / 18 / 26 ms | 44.0 / 44 / 56 ms | 27.9 / 27 / 35 ms | 69.4 / 69 ms | 81.3 / 79 ms | 31.2 / 31 ms | 194.7 / 194 / 216 ms |
+| **GPU Steady After C6** | 37.4°C | 78 | 3.12 | **9.9 / 9 / 16 ms (-48%)** | **40.5 / 38 / 54 ms** | **16.5 / 15 / 25 ms** | **55.5 / 52 ms (-27%)** | 73.1 / 72 ms | **27.9 / 27 ms (-30%)** | **166.2 / 164 / 198 ms (-13% vs cold base)** |
+| **GPU Burst Baseline** | 29.2°C | 29 | 3.62 | 17.4 / 15 / 27 ms | 86.5 / 73 / 151 ms | 28.6 / 24 / 64 ms | 108.8 / 92 ms | 77.8 / 69 ms | 54.0 / 45 ms | 263.2 / 243 / 374 ms |
+| **GPU Burst Before C6** | 36.2°C | 30 | 3.75 | 24.4 / 19 / 60 ms | 51.6 / 51 / 69 ms | 34.6 / 28 / 72 ms | 82.2 / 75 ms | 88.7 / 84 ms | 40.3 / 39 ms | 232.5 / 205 / 323 ms |
+| **GPU Burst After C6** | 37.4°C | 30 | **3.75** | **13.0 / 10 / 27 ms (-47%)** | **51.1 / 46 / 78 ms (-41%)** | **24.6 / 19 / 54 ms** | **69.6 / 64 ms (-36%)** | 84.3 / 79 ms | **37.7 / 34 ms (-30%)** | **211.6 / 196 / 292 ms (-20% vs cold base)** |
+
+**Takeaways:**
+- The atomic-free 4-pixel shader cut Vulkan `ext.resize` nearly in **half** (`18.9 → 9.9 ms` steady, `24.4 → 13.0 ms` burst; `p50` down to `9–10 ms`, `min` `5 ms`), and dropped `art.afterCap` by `-28.5 ms` steady / `-20.9 ms` burst at `37.4°C`!
+- Cumulative GPU improvements (C1–C6, even `+8.2°C` hotter):
+  - **Steady `art.afterCap`:** `191.1 → 166.2 ms` (`p95`: `232 → 198 ms`, `min`: `142 → 125 ms`, `max`: `556 → 236 ms`).
+  - **Burst `art.afterCap`:** `263.2 → 211.6 ms (-20%)` (`p50`: `243 → 196 ms`, `p95`: `374 → 292 ms (-22%)`, `max`: `494 → 309 ms (-37%)`).
+  - Recognition confidence stayed identical (`0.93` on every frame for *Xyris, the Writhing Storm*).
+
+
 
 
 

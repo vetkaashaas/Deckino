@@ -66,6 +66,7 @@ export default function ProfileScreen() {
         <SwitchRow title="Vibrate on scan" value={preferences.haptics} onChange={(haptics) => setPreferences({ haptics })} />
         <SwitchRow title="Scan sound" value={preferences.scanSound} onChange={(scanSound) => setPreferences({ scanSound })} />
         {choice('valuableAt', 'Valuable card alert')}
+        <SetIdentificationRow enabled={preferences.setIdentification} />
       </Section>
 
       <Section title="Privacy">
@@ -95,6 +96,9 @@ export default function ProfileScreen() {
         <View style={styles.divider} />
         <ModelRow kind="extractor" title="Card finder" icon="document_scanner" />
         <ModelRow kind="artwork" title="Card recognizer" icon="image_search" />
+        {preferences.setIdentification ? (
+          <ModelRow kind="set" title="Set identifier (Beta)" icon="layers" />
+        ) : null}
         <View style={styles.divider} />
         {showStyleGuide ? (
           <ListRow title="Server" trailing={<Value text={API_URL.replace(/^https?:\/\//, '')} />} />
@@ -246,13 +250,66 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 
 // A scanning model: the day it was trained (its version, in plain words), a note once an update came, and an Update
 // button with its size when a check found a newer one.
+function SetIdentificationRow({ enabled }: { enabled: boolean }) {
+  'use no memo';
+  const update = useAvailableUpdate('set');
+  const model = modelInfo('set');
+  const installed = model.version !== '';
+  const detail = !enabled
+    ? 'Detect exact printing on scan · downloads ~5 MB'
+    : update?.progress !== null && update !== null
+      ? `Downloading model (${Math.round(update.progress * 100)}%)…`
+      : installed
+        ? 'Ready · detects exact printing on scan'
+        : update !== null
+          ? `Model ready to download (${megabytes(update.bytes)})`
+          : 'Waiting for set model…';
+  return (
+    <>
+      <SwitchRow
+        title="Identify set (Beta)"
+        detail={detail}
+        value={enabled}
+        onChange={(setIdentification) => {
+          setPreferences({ setIdentification });
+          if (setIdentification && modelInfo('set').version === '') {
+            void checkModelUpdates(undefined, true);
+          }
+        }}
+      />
+      {enabled && !installed && update ? (
+        <Button
+          variant="secondary"
+          icon="download"
+          label={
+            update.progress === null
+              ? `Download model · ${megabytes(update.bytes)}`
+              : `Downloading ${Math.round(update.progress * 100)}%`
+          }
+          disabled={update.progress !== null}
+          onPress={() => void startUpdate('set', update.bytes, false)}
+        />
+      ) : null}
+    </>
+  );
+}
+
 function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon: IconName }) {
   // The compiler would keep modelInfo's first answer for this kind; it must be read again on every change.
   'use no memo';
   const update = useAvailableUpdate(kind); // renders again whenever a check or download moves on
   const model = modelInfo(kind);
+  const installed = model.version !== '';
   // A download takes over at the next start: show it already, so a check after the download doesn't look like nothing.
-  const note = model.next ? 'Downloaded · restart Deckino to use it' : model.updated ? 'Updated' : null;
+  const note = model.next
+    ? 'Downloaded · restart Deckino to use it'
+    : model.updated
+      ? kind === 'set'
+        ? 'Downloaded'
+        : 'Updated'
+      : !installed
+        ? 'Not downloaded'
+        : null;
   return (
     <>
       <View style={styles.model}>
@@ -261,7 +318,9 @@ function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon:
           <Text style={type.body}>{title}</Text>
           {note ? <Text style={type.caption}>{note}</Text> : null}
         </View>
-        <Text style={type.label}>{trainedOn(model.next ?? model.version)}</Text>
+        {installed || model.next ? (
+          <Text style={type.label}>{trainedOn(model.next ?? model.version)}</Text>
+        ) : null}
       </View>
       {update ? (
         <Button
@@ -269,11 +328,11 @@ function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon:
           icon="download"
           label={
             update.progress === null
-              ? `Update · ${megabytes(update.bytes)}`
+              ? `${installed ? 'Update' : 'Download'} · ${megabytes(update.bytes)}`
               : `Downloading ${Math.round(update.progress * 100)}%`
           }
           disabled={update.progress !== null}
-          onPress={() => void startUpdate(kind, update.bytes)}
+          onPress={() => void startUpdate(kind, update.bytes, installed)}
         />
       ) : null}
     </>
@@ -283,10 +342,16 @@ function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon:
 const megabytes = (bytes: number) => `${Math.max(1, Math.round(bytes / 1_000_000))} MB`;
 
 // On mobile data the download could cost money, so it asks first, with the size.
-async function startUpdate(kind: ModelKind, bytes: number) {
+async function startUpdate(kind: ModelKind, bytes: number, installed: boolean) {
   const download = () =>
     void downloadUpdate(kind).then(
-      () => showToast({ message: 'Update downloaded. Restart Deckino to use it.' }),
+      () =>
+        showToast({
+          message:
+            !installed && kind === 'set'
+              ? 'Set identifier downloaded and ready to use.'
+              : 'Update downloaded. Restart Deckino to use it.',
+        }),
       () => showToast({ message: "Couldn't download the update. Check for updates again, then tap Update." }),
     );
   if (await onWifi()) {

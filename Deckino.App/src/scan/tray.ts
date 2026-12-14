@@ -12,7 +12,10 @@ import { queryClient } from '@/api/query-client';
 import { changeDeck, putEntry, takeEntry } from '@/api/decks';
 import { changeWishlist, undoWishlist, type WishlistChange } from '@/api/wishlist';
 import { attempt, showToast } from '@/components/toast';
+import type { NormalizedPoint } from '@/extraction/types';
 import { getPreferences, type Preferences } from '@/preferences';
+import type { RgbImage } from '@/recognition/artwork/recognition-crop';
+import { getSetIdentifier } from './models';
 
 // The scan tray (AppPlan, Phases A5-A7): cards scanned and not yet saved to a binder, deck or the wishlist. Kept on the phone, so a session
 // survives the app closing or losing signal, and signing in. Each change rewrites a plain file (documents/<key>.json):
@@ -151,15 +154,46 @@ export function addToTray(printing: BinderPrinting, late = false) {
   set([...tray, { key: String(nextKey++), printing, copies: 1, ...(late && { late }) }]);
 }
 
+/** Frame and corners of a locked scan, used once by the optional beta set identifier (never persisted). */
+export interface SetScanFrame {
+  image: RgbImage;
+  corners: readonly NormalizedPoint[];
+}
+
 /** Looks a recognized card's printing up (the price, picture and set) and adds it; 'waiting' when there is no signal. */
-async function lookUp(card: WaitingCard, late = false): Promise<'added' | 'waiting' | 'dropped'> {
+async function lookUp(card: WaitingCard, late = false, frame?: SetScanFrame): Promise<'added' | 'waiting' | 'dropped'> {
   try {
     // No retries here: without signal the card should be saved as waiting at once, not after a minute of backoff.
-    const [printing] = await queryClient.fetchQuery({
+    const printings = await queryClient.fetchQuery({
       ...printingsByArtworkQuery(card.oracleId, card.illustrationId),
       retry: false,
     });
+    let printing = printings[0];
     if (printing === undefined) throw new Error('no printing');
+    if (frame !== undefined && printings.length > 1 && getPreferences().setIdentification) {
+      try {
+        const identifier = await getSetIdentifier();
+        if (identifier !== null) {
+          const match = await identifier.identify(
+            frame.image,
+            frame.corners,
+            printings.map((candidate) => candidate.id),
+          );
+          if (match !== null) {
+            const matched = printings.find((candidate) => candidate.id === match.printingId);
+            if (matched !== undefined) {
+              printing = matched;
+              console.debug(
+                `set: ${card.name} → ${matched.setCode.toUpperCase()} #${matched.collectorNumber} (${(match.confidence * 100).toFixed(0)}%, ${match.inferMs} ms)`,
+              );
+            }
+          }
+        }
+      } catch (error) {
+        // Optional beta step: any failure keeps the API's default printing.
+        console.warn('set identification failed, using default printing', error);
+      }
+    }
     addToTray(
       { ...printing, ...card, smallImage: printing.smallImage ?? printing.image },
       late,
@@ -196,8 +230,8 @@ export function preloadScan(card: Omit<WaitingCard, 'name'>) {
 }
 
 /** A recognized card goes in the tray; without signal it waits (also across restarts). True once it is in. */
-export async function scanToTray(card: WaitingCard): Promise<boolean> {
-  const result = await lookUp(card);
+export async function scanToTray(card: WaitingCard, frame?: SetScanFrame): Promise<boolean> {
+  const result = await lookUp(card, false, frame);
   if (result === 'waiting') setWaiting([...waiting, card]);
   return result === 'added';
 }

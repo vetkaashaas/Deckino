@@ -938,6 +938,35 @@
         }
       }
     },
+    "/api/models/set/embeddings": {
+      "post": {
+        "tags": [
+          "Deckino.Api"
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetEmbeddingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetEmbeddingsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/app-logs": {
       "post": {
         "tags": [
@@ -5442,6 +5471,27 @@
           }
         }
       },
+      "PrintingEmbedding": {
+        "required": [
+          "printingId",
+          "faceIndex",
+          "vector"
+        ],
+        "type": "object",
+        "properties": {
+          "printingId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "faceIndex": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "vector": {
+            "type": "string"
+          }
+        }
+      },
       "PrintingSummary": {
         "required": [
           "id",
@@ -5984,6 +6034,44 @@
           },
           "detailsJson": {
             "type": "string"
+          }
+        }
+      },
+      "SetEmbeddingsRequest": {
+        "required": [
+          "version",
+          "printingIds"
+        ],
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          },
+          "printingIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        }
+      },
+      "SetEmbeddingsResponse": {
+        "required": [
+          "dimension",
+          "embeddings"
+        ],
+        "type": "object",
+        "properties": {
+          "dimension": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "embeddings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PrintingEmbedding"
+            }
           }
         }
       },

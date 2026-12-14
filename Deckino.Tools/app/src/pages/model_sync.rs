@@ -472,7 +472,11 @@ impl ModelSyncPage {
 
     // One model the app downloads, named as the app's Profile names it, with the version Publish would send.
     fn publish_row(&self, icon: IconName, name: &'static str, kind: &'static str, cx: &mut Context<Self>) -> Div {
-        let version = if kind == "artwork" { &self.current_artwork } else { &self.current_extractor };
+        let version = match kind {
+            "artwork" => &self.current_artwork,
+            "set" => &self.current_set,
+            _ => &self.current_extractor,
+        };
         // None while it isn't publishing; else the uploaded percent, or -1 while its phone files are made.
         let progress = (self.publishing_kind == Some(kind)).then(|| self.publish_percent.unwrap_or(-1));
         let published = self.published_kinds.contains(&kind);
@@ -539,7 +543,7 @@ impl Render for ModelSyncPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let publishing = ui::section(
             Some("App model updates"),
-            Some("The app's extractor and artwork recognizer, published to the same bucket for apps to download."),
+            Some("The app's extractor, artwork recognizer and set identifier, published to the same bucket for apps to download."),
             vec![],
         )
         .child(ui::muted(self.publish_status.clone()))
@@ -548,7 +552,8 @@ impl Render for ModelSyncPage {
                 .mt(px(16.))
                 .gap(px(12.))
                 .child(self.publish_row(IconName::Focus, "Card finder", "extractor", cx))
-                .child(self.publish_row(IconName::Sparkles, "Card recognizer", "artwork", cx)),
+                .child(self.publish_row(IconName::Sparkles, "Card recognizer", "artwork", cx))
+                .child(self.publish_row(IconName::Layers, "Set identifier (Beta)", "set", cx)),
         );
 
         let runs: AnyElement = if self.runs.is_empty() {

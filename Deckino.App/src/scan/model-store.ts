@@ -4,7 +4,7 @@ import * as Network from 'expo-network';
 
 import { ApiError, getJson } from '@/api/client';
 import type * as Api from '@/api/generated';
-import { debugTools, usePreferences } from '@/preferences';
+import { debugTools, getPreferences, usePreferences } from '@/preferences';
 import artworkManifest from '../../assets/models/artwork/mobile-manifest.json';
 import extractorManifest from '../../assets/models/extractor/mobile-manifest.json';
 import { runnableVersion, updateAction } from './model-version';
@@ -16,7 +16,7 @@ import { runnableVersion, updateAction } from './model-version';
 // offers each one with its size. A download is used from the next start (models load once per session); one that
 // won't load falls back to the bundled model and is never used again.
 
-export type ModelKind = 'artwork' | 'extractor';
+export type ModelKind = 'artwork' | 'extractor' | 'set';
 
 const BUILT: Record<ModelKind, { version: string; schema: number; files: string[] }> = {
   artwork: {
@@ -28,6 +28,12 @@ const BUILT: Record<ModelKind, { version: string; schema: number; files: string[
     version: extractorManifest.model_version,
     schema: extractorManifest.mobile_export_schema_version,
     files: ['extractor.onnx', 'refiner.onnx', 'mobile-manifest.json', 'thresholds.json'],
+  },
+  // On-demand only (never bundled): empty version means any published release is newer and downloads when enabled.
+  set: {
+    version: '',
+    schema: 1,
+    files: ['printing.onnx'],
   },
 };
 
@@ -63,15 +69,23 @@ function writeState(kind: ModelKind, state: State) {
 // The downloaded model each kind runs this session, decided at its first load.
 const session = new Map<ModelKind, { version: string; files: Directory } | null>();
 
-/** The downloaded model's folder to load, or null for the bundled model. */
-export function downloadedModel(kind: ModelKind): Directory | null {
-  if (!session.has(kind)) {
+/** The downloaded model's folder and version to load, or null for the bundled model (or none for on-demand kinds). */
+export function downloadedModelEntry(kind: ModelKind): { version: string; files: Directory } | null {
+  const cached = session.get(kind);
+  // On-demand models (no bundled version) may download mid-session when turned on: pick them up right away without
+  // requiring a restart, while still keeping an already-loaded version stable for the rest of the session.
+  if (!session.has(kind) || (cached === null && BUILT[kind].version === '')) {
     const { active, bad } = readState(kind);
     const version = runnableVersion(BUILT[kind].version, active, bad);
     const files = version === null ? null : new Directory(root(kind), version);
     session.set(kind, files !== null && files.exists ? { version: version!, files } : null);
   }
-  return session.get(kind)?.files ?? null;
+  return session.get(kind) ?? null;
+}
+
+/** The downloaded model's folder to load, or null for the bundled model. */
+export function downloadedModel(kind: ModelKind): Directory | null {
+  return downloadedModelEntry(kind)?.files ?? null;
 }
 
 /**
@@ -193,9 +207,9 @@ export function downloadUpdate(kind: ModelKind, signal?: AbortSignal, found?: Mo
   return result;
 }
 
-/** Checks once per start, and again when turned back on in the scanner sheet; turning it off cancels a download. */
+/** Checks once per start, and again when turned back on in the scanner sheet or when beta set identification is enabled. */
 export function useModelUpdates() {
-  const { modelUpdates } = usePreferences();
+  const { modelUpdates, setIdentification } = usePreferences();
   const enabled = !debugTools || modelUpdates;
   useEffect(() => {
     if (!enabled) {
@@ -205,7 +219,7 @@ export function useModelUpdates() {
     const controller = new AbortController();
     void checkModelUpdates(controller.signal, true);
     return () => controller.abort();
-  }, [enabled]);
+  }, [enabled, setIdentification]);
 }
 
 /** What a check found: `updated` when a different model is used from the next start, `available` to download. */
@@ -248,7 +262,10 @@ async function checkForUpdates(
   const downloadNow = downloadOnWifi && (await onWifi());
   const notes: string[] = [];
   let check: ModelCheck = 'up-to-date';
-  for (const kind of ['extractor', 'artwork'] as const) {
+  const kinds: readonly ModelKind[] = getPreferences().setIdentification
+    ? ['extractor', 'artwork', 'set']
+    : ['extractor', 'artwork'];
+  for (const kind of kinds) {
     const release = await releaseOf(kind, signal);
     let state = readState(kind);
     const decide = () => updateAction(release?.modelVersion ?? null, BUILT[kind].version, state.active, state.bad);

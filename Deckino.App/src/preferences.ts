@@ -15,6 +15,8 @@ export interface Preferences {
   scanSound: boolean;
   /** A card worth at least this much (in `currency`) gets its own sound and a gold flash when scanned; null is off. */
   valuableAt: number | null;
+  /** Beta: identify the exact printing (set) on-device after the artwork model locks. Off by default; downloads on demand. */
+  setIdentification: boolean;
   /** Help improve recognition: upload scans while signed in. On until the store release (A11) makes it opt-in. */
   trainingPhotos: boolean;
   /** Whether the signed-in user has answered the question about it (/help-improve); nothing uploads before. */
@@ -114,6 +116,7 @@ const DEFAULTS: Preferences = {
   haptics: true,
   scanSound: true,
   valuableAt: 5,
+  setIdentification: false,
   trainingPhotos: true,
   trainingPhotosAsked: false,
   welcomeSeen: false,

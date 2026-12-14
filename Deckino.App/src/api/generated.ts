@@ -1048,6 +1048,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/models/set/embeddings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SetEmbeddingsRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["SetEmbeddingsResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/app-logs": {
         parameters: {
             query?: never;
@@ -4027,6 +4066,13 @@ export interface components {
             gameChanger: boolean;
             artCrop: null | string;
         };
+        PrintingEmbedding: {
+            /** Format: uuid */
+            printingId: string;
+            /** Format: int32 */
+            faceIndex: number;
+            vector: string;
+        };
         PrintingSummary: {
             /** Format: uuid */
             id: string;
@@ -4150,6 +4196,15 @@ export interface components {
             reason: string;
             errorMessage: null | string;
             detailsJson: string;
+        };
+        SetEmbeddingsRequest: {
+            version: string;
+            printingIds: string[];
+        };
+        SetEmbeddingsResponse: {
+            /** Format: int32 */
+            dimension: number;
+            embeddings: components["schemas"]["PrintingEmbedding"][];
         };
         SetSummary: {
             code: string;
@@ -4301,6 +4356,7 @@ export type OwnershipRequest = components['schemas']['OwnershipRequest'];
 export type PriceMover = components['schemas']['PriceMover'];
 export type PricePoint = components['schemas']['PricePoint'];
 export type PrintingDetail = components['schemas']['PrintingDetail'];
+export type PrintingEmbedding = components['schemas']['PrintingEmbedding'];
 export type PrintingSummary = components['schemas']['PrintingSummary'];
 export type PublicBinder = components['schemas']['PublicBinder'];
 export type PublicBinderCard = components['schemas']['PublicBinderCard'];
@@ -4317,6 +4373,8 @@ export type SaveDeckRequest = components['schemas']['SaveDeckRequest'];
 export type SaveTrainingUploadSettingsRequest = components['schemas']['SaveTrainingUploadSettingsRequest'];
 export type ScannerFallbackReport = components['schemas']['ScannerFallbackReport'];
 export type ScannerFallbackSummary = components['schemas']['ScannerFallbackSummary'];
+export type SetEmbeddingsRequest = components['schemas']['SetEmbeddingsRequest'];
+export type SetEmbeddingsResponse = components['schemas']['SetEmbeddingsResponse'];
 export type SetSummary = components['schemas']['SetSummary'];
 export type StoredCapture = components['schemas']['StoredCapture'];
 export type TokensRequest = components['schemas']['TokensRequest'];

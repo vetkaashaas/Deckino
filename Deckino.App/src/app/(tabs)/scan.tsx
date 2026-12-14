@@ -111,9 +111,14 @@ const VOTER_CONFIG: TemporalVoterConfig = {
 const FAST_INTERVAL_MS = 100;
 const SLOW_INTERVAL_MS = 300;
 const SETTLE_MS = 2000;
+const IS_IOS = Platform.OS === 'ios';
 const analysisInterval = createSynchronizable(FAST_INTERVAL_MS);
+// Shared with the camera worklet so it avoids resizing/copying frames while JS extraction
+// is busy or recognition is saturated, and skips the 480x640 recognition copy on empty tables.
+const skipFrameResize = createSynchronizable(false);
+const needRecognitionFrame = createSynchronizable(true);
 /** One scanner screen at a time, like `timeline`. */
-const pace = { activeAt: 0, empty: true, settled: false };
+const pace = { activeAt: 0, empty: false, settled: false };
 function keepPace(active: boolean) {
   const now = Date.now();
   if (active) pace.activeAt = now;
@@ -295,7 +300,12 @@ export default function ScanScreen() {
   const cameraOn = isFocused && appActive && !restarting;
   // Back on the tab (or in the app), the first card is looked for at full speed.
   useEffect(() => {
-    if (cameraOn) keepPace(true);
+    if (cameraOn) {
+      pace.empty = false;
+      keepPace(true);
+      if (!busyRef.current && skipFrameResize.getDirty()) skipFrameResize.setBlocking(false);
+      if (!needRecognitionFrame.getDirty()) needRecognitionFrame.setBlocking(true);
+    }
   }, [cameraOn]);
   const cameraRef = useRef<ComponentRef<typeof Camera>>(null);
   const [viewSize, setViewSize] = useState({ width: 0, height: 0 });
@@ -473,6 +483,13 @@ export default function ScanScreen() {
   // Recognition has its own queue so it runs natively alongside the next extraction.
   const recognitionBusyRef = useRef(false);
   const latestRecognition = useRef<RecognitionJob | null>(null);
+  const syncWorkletGates = useCallback(() => {
+    const recSaturated = recognitionBusyRef.current && latestRecognition.current !== null;
+    const skip = busyRef.current || recSaturated;
+    if (skipFrameResize.getDirty() !== skip) skipFrameResize.setBlocking(skip);
+    const needRec = !pace.empty && !recSaturated;
+    if (needRecognitionFrame.getDirty() !== needRec) needRecognitionFrame.setBlocking(needRec);
+  }, []);
 
   const resizerState = useResizer({
     width: INPUT_SIZE,
@@ -530,8 +547,9 @@ export default function ScanScreen() {
       pace.empty = empty;
       if (empty) pace.settled = false;
       keepPace(changed || (result.accepted && !pace.settled));
+      syncWorkletGates();
     },
-    [visit],
+    [syncWorkletGates, visit],
   );
   const enableCpuResize = useCallback((reason: string) => {
     console.warn(`Deckino: falling back to CPU resize (${reason})`);
@@ -690,10 +708,12 @@ export default function ScanScreen() {
       return;
     }
     recognitionBusyRef.current = true;
+    syncWorkletGates();
     try {
       while (latestRecognition.current !== null) {
         const job = latestRecognition.current;
         latestRecognition.current = null;
+        syncWorkletGates();
         const recognizer = recognizerRef.current;
         if (recognizer === null) {
           continue;
@@ -798,17 +818,19 @@ export default function ScanScreen() {
       );
     } finally {
       recognitionBusyRef.current = false;
+      syncWorkletGates();
       if (latestRecognition.current !== null) {
         void drainRecognition();
       }
     }
-  }, [visit]);
+  }, [syncWorkletGates, visit]);
 
   const drainJobs = useCallback(async () => {
     if (busyRef.current) {
       return;
     }
     busyRef.current = true;
+    syncWorkletGates();
     try {
       while (latestJob.current !== null) {
         const job = latestJob.current;
@@ -858,21 +880,25 @@ export default function ScanScreen() {
         // Identify the card only on a safe quad, without waiting for it: the next
         // extraction starts at once and a slower recognition keeps only the newest
         // quad. Every frame without a safe quad is a miss for the voter.
-        if (result.accepted && result.corners !== null && job.recognitionImage !== null) {
-          latestRecognition.current = {
-            image: job.recognitionImage,
-            corners: result.corners,
-            capturedAt: job.capturedAt,
-            // The GPU resizer turns a sideways sensor frame the opposite way to the
-            // phone's real up, so its "upright" frame is upside down (seen on Android,
-            // 2026-10). The models don't mind; training photos should be upright.
-            upsideDown:
-              job.resizeBackend === 'native' &&
-              (job.orientation === 'left' || job.orientation === 'right'),
-          };
-          void drainRecognition();
+        if (result.accepted && result.corners !== null) {
+          if (job.recognitionImage !== null) {
+            latestRecognition.current = {
+              image: job.recognitionImage,
+              corners: result.corners,
+              capturedAt: job.capturedAt,
+              // The GPU resizer turns a sideways sensor frame the opposite way to the
+              // phone's real up, so its "upright" frame is upside down (seen on Android,
+              // 2026-10). The models don't mind; training photos should be upright.
+              upsideDown:
+                job.resizeBackend === 'native' &&
+                (job.orientation === 'left' || job.orientation === 'right'),
+            };
+            syncWorkletGates();
+            void drainRecognition();
+          }
         } else {
           latestRecognition.current = null;
+          syncWorkletGates();
           setRecognition(null);
           const lockState = voterRef.current(null, Date.now());
           setLock((current) => (sameLock(current, lockState) ? current : lockState));
@@ -884,11 +910,12 @@ export default function ScanScreen() {
       );
     } finally {
       busyRef.current = false;
+      syncWorkletGates();
       if (latestJob.current !== null) {
         void drainJobs();
       }
     }
-  }, [applyExtraction, drainRecognition, mapCornersToView]);
+  }, [applyExtraction, drainRecognition, mapCornersToView, syncWorkletGates]);
 
   const enqueueJob = useCallback(
     (job: ExtractorJob) => {
@@ -918,7 +945,7 @@ export default function ScanScreen() {
       const pipeline = runtime.__deckinoPipeline;
       const now = Date.now();
       pipeline.received += 1;
-      if (now - pipeline.lastAnalyzedAt < analysisIntervalMs) {
+      if (now - pipeline.lastAnalyzedAt < analysisIntervalMs || skipFrameResize.getDirty()) {
         frame.dispose();
         return;
       }
@@ -976,64 +1003,68 @@ export default function ScanScreen() {
         yAxisX: 0,
         yAxisY: 1,
       };
-      try {
-        const origin = frame.convertFramePointToCameraPoint({ x: 0, y: 0 });
-        const xAxis = frame.convertFramePointToCameraPoint({
-          x: frame.width,
-          y: 0,
-        });
-        const yAxis = frame.convertFramePointToCameraPoint({
-          x: 0,
-          y: frame.height,
-        });
-        cameraAxes = {
-          originX: origin.x,
-          originY: origin.y,
-          xAxisX: xAxis.x,
-          xAxisY: xAxis.y,
-          yAxisX: yAxis.x,
-          yAxisY: yAxis.y,
-        };
-      } catch {
-        // Keep a 0-1 identity mapping if the Frame cannot convert points.
+      if (!IS_IOS) {
+        try {
+          const origin = frame.convertFramePointToCameraPoint({ x: 0, y: 0 });
+          const xAxis = frame.convertFramePointToCameraPoint({
+            x: frame.width,
+            y: 0,
+          });
+          const yAxis = frame.convertFramePointToCameraPoint({
+            x: 0,
+            y: frame.height,
+          });
+          cameraAxes = {
+            originX: origin.x,
+            originY: origin.y,
+            xAxisX: xAxis.x,
+            xAxisY: xAxis.y,
+            yAxisX: yAxis.x,
+            yAxisY: yAxis.y,
+          };
+        } catch {
+          // Keep a 0-1 identity mapping if the Frame cannot convert points.
+        }
       }
       const bufferWidth = frame.width;
       const bufferHeight = frame.height;
       const orientation = frame.orientation;
       const isMirrored = frame.isMirrored;
+      const captureRecognition = needRecognitionFrame.getDirty();
       let recognitionImage: RgbImage | null = null;
-      try {
-        if (!cpuResize && recognitionResizer != null) {
-          const resized = recognitionResizer.resize(frame);
-          try {
+      if (captureRecognition) {
+        try {
+          if (!cpuResize && recognitionResizer != null) {
+            const resized = recognitionResizer.resize(frame);
+            try {
+              recognitionImage = {
+                data: new Uint8Array(resized.getPixelBuffer().slice(0)),
+                width: resized.width,
+                height: resized.height,
+                layout: 'planar',
+              };
+            } finally {
+              resized.dispose();
+            }
+          } else if (cpuResize && (frame.hasPixelBuffer || frame.isPlanar)) {
+            const size = RECOGNITION_FRAME;
             recognitionImage = {
-              data: new Uint8Array(new Uint8Array(resized.getPixelBuffer())),
-              width: resized.width,
-              height: resized.height,
+              data: stretchFrameToPlanarRgbU8(frame, size.width, size.height),
+              width: size.width,
+              height: size.height,
               layout: 'planar',
             };
-          } finally {
-            resized.dispose();
           }
-        } else if (cpuResize && (frame.hasPixelBuffer || frame.isPlanar)) {
-          const size = RECOGNITION_FRAME;
-          recognitionImage = {
-            data: stretchFrameToPlanarRgbU8(frame, size.width, size.height),
-            width: size.width,
-            height: size.height,
-            layout: 'planar',
-          };
+        } catch {
+          // Extraction still runs; this frame just cannot be identified.
+          recognitionImage = null;
         }
-      } catch {
-        // Extraction still runs; this frame just cannot be identified.
-        recognitionImage = null;
       }
       try {
         if (!cpuResize && resizer != null) {
           const resized = resizer.resize(frame);
           try {
-            const view = new Float32Array(resized.getPixelBuffer());
-            pixels = new Float32Array(view);
+            pixels = new Float32Array(resized.getPixelBuffer().slice(0));
           } finally {
             resized.dispose();
           }

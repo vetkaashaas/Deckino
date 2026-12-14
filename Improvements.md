@@ -42,4 +42,24 @@
 
 ## Improvement Log
 
-*(Each change below is implemented, reviewed, benchmarked on `RZCY326LL3P`, and committed individually on `perf/scanner-pipeline`.)*
+### Change 1 — Worklet Backpressure Gates, Recognition Resize Gating, Native Buffer `slice(0)`, and Skip Redundant iOS Point Conversion
+**Files:** `Deckino.App/src/app/(tabs)/scan.tsx`  
+**What changed:**
+- Added `skipFrameResize` and `needRecognitionFrame` `Synchronizable` flags shared with the `onFrame` worklet so camera frames are immediately disposed (0 ms work) when JS extraction is busy or recognition is saturated (`recognitionBusyRef && latestRecognition`), instead of running both GPU resizers + copying 2.1 MB only to drop the job on JS.
+- Skipped `recognitionResizer` / CPU `stretchFrameToPlanarRgbU8` on empty tables (`pace.empty`) and avoided penalizing the temporal voter on the single empty→card transition frame where `recognitionImage` was skipped.
+- Replaced `new Uint8Array(new Uint8Array(buf))` / `new Float32Array(new Float32Array(buf))` with native `ArrayBuffer.prototype.slice(0)`.
+- Skipped 3×/frame `convertFramePointToCameraPoint` calls on iOS (`IS_IOS`), where `mapCornersToView` always uses `coverMap`.
+
+**Benchmarks on `SM-A566B` (GPU Pipeline — battery temp `31.6°C` vs `29.2°C` baseline):**
+
+| Mode | Frames (n) | Eff. FPS | `ext.resize` (mean / p50 / p95) | `ext.infer` (mean / p50 / p95) | `ext.queued` (mean / p50 / p95) | `art.refine` (mean / p50 / p95) | `art.infer` (mean / p50 / p95) | **`art.afterCap` (mean / p50 / p95)** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GPU Burst Baseline** (`29.2°C`) | 29 | 3.62 | 17.4 / 15 / 27 ms | 86.5 / 73 / 151 ms | 28.6 / 24 / 64 ms | 77.8 / 69 / 109 ms | 54.0 / 45 / 97 ms | **263.2 / 243 / 374 ms** |
+| **GPU Burst After C1** (`31.6°C`) | 30 | **3.75** | 19.3 / 15 / 45 ms | **71.8 / 67 / 103 ms** | 28.9 / 23 / **52 ms** | 77.4 / 71 / 110 ms | 55.3 / 48 / 95 ms | **250.6 / 245 / 298 ms** |
+| **GPU Steady After C1** (`31.6°C`) | 78 | 3.12 | 18.0 / 16 / 32 ms | 66.1 / 60 / 103 ms | 24.7 / 21 / 42 ms | 82.3 / 80 / 103 ms | 45.1 / 40 / 73 ms | 227.1 / 222 / 278 ms |
+
+**Takeaways:**
+- Even at warmer clocks (`31.6°C` vs `29.2°C`), active-scan **GPU burst p95 latency dropped `-76 ms` (`374 → 298 ms`, `-20%`)**, max dropped `494 → 406 ms`, `ext.infer` mean dropped `86.5 → 71.8 ms` (`p95 151 → 103 ms`, `-32%`), and `ext.queued` p95 dropped `64 → 52 ms`.
+- Steady-state ran slightly slower purely due to Samsung DVFS stepping down clocks above `31°C` after the continuous CPU baseline burn (`art.refine` rose `64.7 → 82.3 ms` despite untouched refiner code). Going forward we log battery temp alongside every run.
+- Confirmed `ext.resize` is still `~15–19 ms` on GPU because `recognitionResizer` (`480×640 uint8` Vulkan shader with 921k `atomicOr`s) still runs on every card frame — strong motivation to test a native atomic-free shader patch later!
+

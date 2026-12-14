@@ -26,6 +26,7 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
     public DbSet<CardPriceSnapshot> CardPriceSnapshots => Set<CardPriceSnapshot>();
     public DbSet<AppSession> AppSessions => Set<AppSession>();
     public DbSet<TrainingUploadConfig> TrainingUploadConfigs => Set<TrainingUploadConfig>();
+    public DbSet<ScannerFallbackLog> ScannerFallbackLogs => Set<ScannerFallbackLog>();
 
     // Encrypt login cookies and email tokens; stored here so they survive redeploys.
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
@@ -52,6 +53,22 @@ public class DeckinoDbContext(DbContextOptions<DeckinoDbContext> options)
         modelBuilder.Entity<TrainingUploadConfig>(config =>
         {
             config.Property(c => c.Id).ValueGeneratedNever();
+        });
+        modelBuilder.Entity<ScannerFallbackLog>(log =>
+        {
+            log.Property(l => l.Platform).HasMaxLength(16);
+            log.Property(l => l.Manufacturer).HasMaxLength(100);
+            log.Property(l => l.Brand).HasMaxLength(100);
+            log.Property(l => l.Model).HasMaxLength(120);
+            log.Property(l => l.OsVersion).HasMaxLength(64);
+            log.Property(l => l.AppVersion).HasMaxLength(32);
+            log.Property(l => l.Stage).HasMaxLength(64);
+            log.Property(l => l.Reason).HasMaxLength(200);
+            log.Property(l => l.ErrorMessage).HasMaxLength(4000);
+            log.Property(l => l.DetailsJson).HasColumnType("jsonb");
+            log.HasIndex(l => l.CreatedAt);
+            log.HasIndex(l => new { l.Platform, l.Model });
+            log.HasIndex(l => l.Reason);
         });
 
         modelBuilder.Entity<Card>(card =>

@@ -76,6 +76,13 @@ import { useTrainingUploadSettings } from '@/api/app-config';
 import { useSignedIn } from '@/api/session';
 import { debugTools, setPreferences, usePreferences } from '@/preferences';
 import { downloadedModel, useModelUpdateStatus } from '@/scan/model-store';
+import {
+  captureFailingFrameInfo,
+  recordFallbackBreadcrumb,
+  reportCpuFallback,
+  type FailingFrameInfo,
+  type FallbackStage,
+} from '@/diagnostics/fallback-telemetry';
 import { createTrainingUploader, useTrainingUploads } from '@/training/training-upload';
 import {
   EXTRACTOR_INPUT_SIZE as INPUT_SIZE,
@@ -346,6 +353,11 @@ export default function ScanScreen() {
   const [useYuvStream, setUseYuvStream] = useState(IS_IOS);
   const [useCpuResize, setUseCpuResize] = useState(false);
   const [nativeResolution, setNativeResolution] = useState(0);
+  const useYuvStreamRef = useRef(useYuvStream);
+  useYuvStreamRef.current = useYuvStream;
+  const nativeResolutionRef = useRef(nativeResolution);
+  nativeResolutionRef.current = nativeResolution;
+  const refusedNativeResolutionsRef = useRef<string[]>([]);
   // The default handler only console.errors, which a release build hides behind a black preview.
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [resizeNote, setResizeNote] = useState<string | null>(null);
@@ -524,11 +536,33 @@ export default function ScanScreen() {
     recognitionResizerState.state === 'ready'
       ? recognitionResizerState.resizer
       : null;
+  const resizerStateRef = useRef(resizerState);
+  resizerStateRef.current = resizerState;
+  const recognitionResizerStateRef = useRef(recognitionResizerState);
+  recognitionResizerStateRef.current = recognitionResizerState;
   useEffect(() => {
-    console.log(
-      `recognition resizer: ${recognitionResizerState.state}`,
-      recognitionResizerState.state === 'error' ? recognitionResizerState.error : '',
-    );
+    const errMsg = recognitionResizerState.state === 'error' ? recognitionResizerState.error.message : '';
+    console.log(`recognition resizer: ${recognitionResizerState.state}`, errMsg);
+    recordFallbackBreadcrumb(`recognition resizer: ${recognitionResizerState.state}${errMsg ? ` (${errMsg})` : ''}`);
+    if (recognitionResizerState.state === 'error') {
+      const target = NATIVE_RESOLUTIONS[nativeResolutionRef.current] ?? CommonResolutions.VGA_4_3;
+      reportCpuFallback(errMsg.split('.')[0] || 'recognition resizer init failed', {
+        stage: 'recognition_resizer_init',
+        errorMessage: errMsg,
+        errorStack: recognitionResizerState.error.stack,
+        streamPixelFormat: useYuvStreamRef.current ? 'yuv' : 'native',
+        nativeResolutionIndex: nativeResolutionRef.current,
+        nativeResolutionAttempted: `${target.width}x${target.height}`,
+        refusedNativeResolutions: [...refusedNativeResolutionsRef.current],
+        resizerState: resizerStateRef.current.state,
+        resizerError:
+          resizerStateRef.current.state === 'error' ? resizerStateRef.current.error.message : undefined,
+        recognitionResizerState: recognitionResizerState.state,
+        recognitionResizerError: errMsg,
+        extractorDelegate: extractorRef.current?.delegate,
+        recognizerDelegate: recognizerRef.current?.delegate,
+      });
+    }
   }, [recognitionResizerState]);
 
   const firstFrameLogged = useRef(false);
@@ -541,6 +575,7 @@ export default function ScanScreen() {
   }, []);
   const logGpuRetry = useCallback((message: string) => {
     console.warn(`Deckino: transient GPU resize error (${message})`);
+    recordFallbackBreadcrumb(`transient GPU error: ${message}`);
   }, []);
   const applyExtraction = useCallback(
     (result: ExtractionResult) => {
@@ -565,20 +600,62 @@ export default function ScanScreen() {
     [syncWorkletGates, visit],
   );
   const cpuFallbackRef = useRef(false);
-  const enableCpuResize = useCallback((reason: string) => {
-    if (cpuFallbackRef.current) return;
-    cpuFallbackRef.current = true;
-    console.warn(`Deckino: falling back to CPU resize (${reason})`);
-    setUseYuvStream(true);
-    setUseCpuResize(true);
-    setResizeNote(`cpu resize: ${reason}`);
-  }, []);
+  const enableCpuResize = useCallback(
+    (
+      reason: string,
+      diagnostic?: {
+        stage: FallbackStage;
+        errorMessage?: string;
+        errorStack?: string;
+        consecutiveErrors?: number;
+        frame?: FailingFrameInfo | null;
+      },
+    ) => {
+      if (cpuFallbackRef.current) return;
+      cpuFallbackRef.current = true;
+      console.warn(`Deckino: falling back to CPU resize (${reason})`);
+      recordFallbackBreadcrumb(`fallback to CPU: ${reason}`);
+      const target = NATIVE_RESOLUTIONS[nativeResolutionRef.current] ?? CommonResolutions.VGA_4_3;
+      reportCpuFallback(reason, {
+        stage: diagnostic?.stage ?? 'extractor_resize',
+        errorMessage: diagnostic?.errorMessage ?? reason,
+        errorStack: diagnostic?.errorStack,
+        streamPixelFormat: useYuvStreamRef.current ? 'yuv' : 'native',
+        nativeResolutionIndex: nativeResolutionRef.current,
+        nativeResolutionAttempted: `${target.width}x${target.height}`,
+        refusedNativeResolutions: [...refusedNativeResolutionsRef.current],
+        resizerState: resizerStateRef.current.state,
+        resizerError:
+          resizerStateRef.current.state === 'error' ? resizerStateRef.current.error.message : undefined,
+        recognitionResizerState: recognitionResizerStateRef.current.state,
+        recognitionResizerError:
+          recognitionResizerStateRef.current.state === 'error'
+            ? recognitionResizerStateRef.current.error.message
+            : undefined,
+        extractorDelegate: extractorRef.current?.delegate,
+        recognizerDelegate: recognizerRef.current?.delegate,
+        consecutiveErrors: diagnostic?.consecutiveErrors,
+        frame: diagnostic?.frame ?? null,
+      });
+      setUseYuvStream(true);
+      setUseCpuResize(true);
+      setResizeNote(`cpu resize: ${reason}`);
+    },
+    [],
+  );
 
   useEffect(() => {
-    console.log(`gpu resizer: ${resizerState.state}`, resizerState.state === 'error' ? resizerState.error : '');
+    const errMsg = resizerState.state === 'error' ? resizerState.error.message : '';
+    console.log(`gpu resizer: ${resizerState.state}`, errMsg);
+    recordFallbackBreadcrumb(`gpu resizer: ${resizerState.state}${errMsg ? ` (${errMsg})` : ''}`);
     if (resizerState.state === 'error') {
       enableCpuResize(
-        resizerState.error.message.split('.')[0] || 'vulkan unavailable',
+        errMsg.split('.')[0] || 'vulkan unavailable',
+        {
+          stage: 'resizer_init',
+          errorMessage: errMsg,
+          errorStack: resizerState.error.stack,
+        },
       );
     }
   }, [enableCpuResize, resizerState]);
@@ -1076,7 +1153,14 @@ export default function ScanScreen() {
               const reason = message.includes('VkResult -13')
                 ? 'recognition vulkan oom'
                 : `recognition ${message.slice(0, 36)}`;
-              runOnJS(enableCpuResize)(reason);
+              const frameInfo = captureFailingFrameInfo(frame);
+              runOnJS(enableCpuResize)(reason, {
+                stage: 'recognition_resize',
+                errorMessage: message,
+                errorStack: error instanceof Error ? error.stack : undefined,
+                consecutiveErrors: pipeline.consecutiveRecErrors,
+                frame: frameInfo,
+              });
               frame.dispose();
               return;
             }
@@ -1112,7 +1196,14 @@ export default function ScanScreen() {
           message.includes('unsupported') ||
           pipeline.consecutiveGpuErrors >= 3;
         if (fatal) {
-          runOnJS(enableCpuResize)(reason);
+          const frameInfo = captureFailingFrameInfo(frame);
+          runOnJS(enableCpuResize)(reason, {
+            stage: 'extractor_resize',
+            errorMessage: message,
+            errorStack: error instanceof Error ? error.stack : undefined,
+            consecutiveErrors: pipeline.consecutiveGpuErrors,
+            frame: frameInfo,
+          });
         } else {
           runOnJS(logGpuRetry)(`${pipeline.consecutiveGpuErrors}/3: ${reason}`);
         }
@@ -1296,8 +1387,15 @@ export default function ScanScreen() {
         resizeMode="cover"
         implementationMode="compatible"
         enableNativeTapToFocusGesture
-        onSessionConfigSelected={(config) => console.log(`camera: session config ${config.selectedFPS ?? '?'} fps`)}
-        onConfigured={() => console.log('camera: configured')}
+        onSessionConfigSelected={(config) => {
+          const line = `camera: session config ${config.selectedFPS ?? '?'} fps`;
+          console.log(line);
+          recordFallbackBreadcrumb(line);
+        }}
+        onConfigured={() => {
+          console.log('camera: configured');
+          recordFallbackBreadcrumb('camera: configured');
+        }}
         onStarted={() => {
           console.log('camera: started');
           setCameraError(null);
@@ -1310,19 +1408,31 @@ export default function ScanScreen() {
         onError={(error) => {
           // Refused native frames are expected on some devices (the emulator) and fall back below, with a warning.
           if (!useYuvStream && error.message.includes('not supported for ImageAnalysis')) {
+            const refused = NATIVE_RESOLUTIONS[nativeResolution];
+            if (refused) {
+              const label = `${refused.width}x${refused.height}`;
+              if (!refusedNativeResolutionsRef.current.includes(label)) {
+                refusedNativeResolutionsRef.current.push(label);
+              }
+            }
             const next = nativeResolution + 1;
             if (next < NATIVE_RESOLUTIONS.length) {
               const { width, height } = NATIVE_RESOLUTIONS[next];
-              console.warn(`camera: native frames refused, trying ${width}x${height}`);
+              const msg = `camera: native frames refused, trying ${width}x${height}`;
+              console.warn(msg);
+              recordFallbackBreadcrumb(msg);
               setNativeResolution(next);
             } else {
               // Switch stream to YUV while keeping GPU resize active; on HALs where YUV AHardwareBuffers
               // support GPU sampling (Pixel/Qualcomm), Vulkan keeps running, else onFrame falls back to CPU.
-              console.warn('camera: native frames refused at all 4:3 sizes, switching to YUV stream (probing GPU)');
+              const msg = 'camera: native frames refused at all 4:3 sizes, switching to YUV stream (probing GPU)';
+              console.warn(msg);
+              recordFallbackBreadcrumb(msg);
               setUseYuvStream(true);
             }
             return;
           }
+          recordFallbackBreadcrumb(`camera error: ${error.message}`);
           console.error('camera error', error);
           if (restartingNow.current) return; // already restarting: one burst of errors is one retry
           if (retries.current < CAMERA_RETRIES) {

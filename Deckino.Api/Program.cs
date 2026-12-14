@@ -186,6 +186,7 @@ var trainingBucket = TrainingBucket.From(app.Configuration);
 app.MapTrainingCaptureEndpoints(trainingBucket);
 app.MapModelEndpoints(trainingBucket);
 app.MapAppLogEndpoints();
+app.MapScannerFallbackEndpoints();
 app.MapAdminEndpoints();
 if (app.Environment.IsDevelopment())
 {

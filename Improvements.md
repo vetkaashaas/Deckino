@@ -176,6 +176,21 @@
   - **Burst `art.afterCap`:** `263.2 → 211.6 ms (-20%)` (`p50`: `243 → 196 ms`, `p95`: `374 → 292 ms (-22%)`, `max`: `494 → 309 ms (-37%)`).
   - Recognition confidence stayed identical (`0.93` on every frame for *Xyris, the Writhing Storm*).
 
+---
+
+### Change 7 — Verbose CPU-Fallback Device Telemetry Persisted to PostgreSQL (`scanner_fallback_logs`)
+**Files:**
+- `Deckino.Api/Training/ScannerFallbackLog.cs`, `Deckino.Api/Data/DeckinoDbContext.cs`, `Deckino.Api/Migrations/*_AddScannerFallbackLogs.cs`, `Deckino.Api/Program.cs`, `Deckino.Api/Admin/AdminEndpoints.cs`
+- `openapi/deckino.json`, `Deckino.App/src/api/generated.ts`, `Deckino.Web/src/generated.ts`
+- `Deckino.App/src/diagnostics/fallback-telemetry.ts`, `Deckino.App/src/app/(tabs)/scan.tsx`
+
+**What changed:**
+- Added `scanner_fallback_logs` PostgreSQL table (indexed on `created_at`, `(platform, model)`, `reason`, with a `jsonb` `details_json` column) + EF Core migration `AddScannerFallbackLogs`.
+- Added rate-limited `POST /api/scanner-fallbacks` (`AllowAnonymous`, captures optional `user_id` if signed in so signed-out users also report) and admin-only `GET /api/admin/scanner-fallbacks?limit=100`.
+- Added `fallback-telemetry.ts` in `Deckino.App` collecting full device/OS specs (`manufacturer`, `brand`, `model`, `osVersion`, `apiLevel`, `fingerprint`, screen metrics), app/runtime metadata (`version`, `buildNumber`, `hermes`, `reactNativeVersion`), back-camera hardware specs (`modelID`, `supportedPixelFormats`, `maxVideoResolution`, `supportedFpsRanges`), pipeline state (`streamPixelFormat`, `refusedNativeResolutions`, `resizerState`, `recognitionResizerState`, ONNX delegates, `consecutiveErrors`), exact failing `Frame` metadata (dimensions, orientation, pixelFormat, plane strides, `hasPixelBuffer`, `hasNativeBuffer`), full untruncated `errorMessage` + `errorStack`, and the last 30 timestamped scanner breadcrumbs.
+- Verified live on `SM-A566B` via simulated YUV-stream fallback (all fields populated cleanly; upload failure handled silently without disrupting scanning).
+
+
 
 
 

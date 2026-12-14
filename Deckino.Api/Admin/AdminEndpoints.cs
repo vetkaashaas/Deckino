@@ -27,6 +27,7 @@ public static class AdminEndpoints
         admin.MapPost("/catalogue/sync", StartSync);
         admin.MapGet("/training-uploads", GetTrainingUploadsAsync);
         admin.MapPut("/training-uploads", SaveTrainingUploadsAsync);
+        admin.MapGet("/scanner-fallbacks", GetScannerFallbacksAsync);
     }
 
     private static async Task<CatalogueStatus> GetCatalogueAsync(DeckinoDbContext db, CatalogueSync sync, CancellationToken ct)
@@ -58,6 +59,30 @@ public static class AdminEndpoints
             }
         });
         return TypedResults.NoContent();
+    }
+
+    private static async Task<List<ScannerFallbackSummary>> GetScannerFallbacksAsync(
+        DeckinoDbContext db, CancellationToken ct, int limit = 100)
+    {
+        var take = Math.Clamp(limit, 1, 500);
+        return await db.ScannerFallbackLogs.AsNoTracking()
+            .OrderByDescending(l => l.CreatedAt)
+            .Take(take)
+            .Select(l => new ScannerFallbackSummary(
+                l.Id,
+                l.CreatedAt,
+                l.UserId,
+                l.Platform,
+                l.Manufacturer,
+                l.Brand,
+                l.Model,
+                l.OsVersion,
+                l.AppVersion,
+                l.Stage,
+                l.Reason,
+                l.ErrorMessage,
+                l.DetailsJson))
+            .ToListAsync(ct);
     }
 
     private static async Task<TrainingUploadSettings> GetTrainingUploadsAsync(DeckinoDbContext db, CancellationToken ct)
@@ -107,4 +132,9 @@ public record CatalogueStatus(bool Running, DateTimeOffset? LastCheckedAt, List<
 public record CatalogueRun(
     DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, DateTimeOffset BulkUpdatedAt, int CardsRead, int Inserted, int Updated,
     string? Error);
+
+public record ScannerFallbackSummary(
+    Guid Id, DateTimeOffset CreatedAt, Guid? UserId, string Platform, string? Manufacturer, string? Brand,
+    string? Model, string? OsVersion, string? AppVersion, string Stage, string Reason, string? ErrorMessage,
+    string DetailsJson);
 

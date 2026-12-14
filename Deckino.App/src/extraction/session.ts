@@ -7,6 +7,8 @@ interface SessionAttempt {
 
 // ORT's worker threads busy-wait between runs by default, burning CPU (and battery) for nothing at 10 frames a
 // second. `extra` reaches ORT through our onnxruntime-react-native patch (patches/); upstream ignores it.
+// Because `allow_spinning: '0'` sleeps worker threads between operators, 2 intra-op threads outperforms 4 on mobile
+// big.LITTLE SoCs (less futex wakeup overhead and zero core contention when extractor and recognizer overlap).
 const NO_SPINNING = { 'session.intra_op.allow_spinning': '0' };
 
 const ATTEMPTS: SessionAttempt[] = [
@@ -15,7 +17,7 @@ const ATTEMPTS: SessionAttempt[] = [
     options: {
       executionProviders: [{ name: 'xnnpack' }],
       graphOptimizationLevel: 'all',
-      intraOpNumThreads: 4,
+      intraOpNumThreads: 2,
       enableCpuMemArena: true,
       enableMemPattern: true,
       extra: NO_SPINNING,

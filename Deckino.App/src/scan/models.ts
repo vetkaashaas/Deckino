@@ -122,8 +122,9 @@ function getRefiner(files: Directory | null): Promise<{ session: InferenceSessio
     const uri = files
       ? new File(files, 'refiner.onnx').uri
       : await bundledUri(require('../../assets/models/extractor/refiner.onnx'), 'Refiner ONNX');
-    // A small model that runs while the next extraction does: keep it to two threads.
-    return createExtractorSession(uri, 2);
+    // A small 1 MB model that runs two passes while the next extraction does: 1 thread avoids futex
+    // wakeup overhead with allow_spinning=0 and beat 2 and 4 threads in device benchmarks.
+    return createExtractorSession(uri, 1);
   })();
   // Unlike the extractor, a failed load is kept: the refiner is optional, and retrying a
   // model the device's runtime rejects would cost every recognized frame a reload.

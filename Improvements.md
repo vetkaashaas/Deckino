@@ -125,6 +125,31 @@
 - **GPU Burst (`06-c4-gpu-burst`, 8s):** `effective_extract_fps = 4.00` (32 frames), `ext.resize = 17.5 ms` (p50 `16`, p95 `27`), `ext.infer = 72.8 ms` (p95 `100`), `ext.queued p95 = 39 ms`, **`art.afterCap = 239.4 ms` (p50 `230`, p95 `281 ms`)**.
 - **Simulated YUV-stream probe on Exynos (`useYuvStream=true`, `useCpuResize=false`):** Confirmed clean automatic transition on frame 1 from `VkResult -13` into the optimized CPU pipeline (`23–35 ms` resize, `0.93` card lock, zero crash or repeated errors).
 
+---
+
+### Change 5 — ONNX Runtime Intra-Op Thread Tuning (`2 / 2 / 1` vs `4 / 4 / 2`)
+**Files:** `Deckino.App/src/extraction/session.ts`, `Deckino.App/src/scan/models.ts`  
+**What changed:**
+- Reduced default `xnnpack` `intraOpNumThreads` from `4` → `2` (used by `extractor.onnx` and `recognizer.onnx`), and `refiner.onnx` from `2` → `1`.
+- **Why this works:** Deckino sets `'session.intra_op.allow_spinning': '0'` so ONNX threads don't burn battery between frames, which causes worker threads to sleep via OS `futex` between operators. At 4 threads, waking 3 sleeping workers across big.LITTLE cores on every operator (and running 8+ concurrent threads when extraction overlaps recognition) added severe futex/migration latency and jitter.
+
+**Controlled Thread-Sweep Benchmarks on `SM-A566B` (GPU Pipeline, thermally saturated at `35.7–36.5°C`):**
+
+| Config (`ext / rec / ref`) | Temp | Mode | `ext.infer` (mean / p50 / p95) | `art.refine` (mean / p50 / p95) | `art.infer` (mean / p50 / p95) | **`art.afterCap` (mean / p50 / p95)** |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `4 / 4 / 4` | 35.7°C | Steady | 75.2 / 65 / 96 ms | 109.6 / 105 / 145 ms | 44.1 / 42 / 67 ms | 264.4 / 258 / 333 ms |
+| `4 / 4 / 1` | 35.9°C | Steady | 69.9 / 65 / 90 ms | **76.4 / 76 / 86 ms** | 44.4 / 45 / 60 ms | 226.6 / 222 / 263 ms |
+| **`2 / 2 / 1` (chosen)** | **36.2°C** | **Steady** | **44.0 / 44 / 56 ms (-37%)** | 81.3 / 79 / 99 ms | **31.2 / 31 / 38 ms (-30%)** | **194.7 / 194 / 216 ms** |
+| `1 / 1 / 1` | 36.5°C | Steady | 41.9 / 40 / 49 ms | 84.1 / 79 / 113 ms | 29.4 / 27 / 36 ms | 196.2 / 188 / 238 ms |
+| `4 / 4 / 4` | 35.7°C | Burst | 87.0 / 83 / 114 ms | 112.0 / 109 / 137 ms | 53.2 / 52 / 72 ms | 299.0 / 298 / 371 ms |
+| `4 / 4 / 1` | 35.9°C | Burst | 76.7 / 74 / 103 ms | 82.1 / 82 / 95 ms | 51.8 / 50 / 70 ms | 256.4 / 256 / 310 ms |
+| **`2 / 2 / 1` (chosen)** | **36.2°C** | **Burst** | **51.6 / 51 / 69 ms (-40% vs base)** | 88.7 / 84 / 111 ms | **40.3 / 39 / 61 ms (-25% vs base)** | **232.5 / 205 / 323 ms** |
+| `1 / 1 / 1` | 36.5°C | Burst | 52.5 / 49 / 80 ms | 98.9 / 89 / 149 ms | 42.3 / 37 / 68 ms | 261.3 / 240 / 393 ms |
+
+**Takeaways:**
+- Even **`+7.0°C` hotter** (`36.2°C` vs `29.2°C` cold baseline), `2 / 2 / 1` slashed **`ext.infer` by `-40%` in burst** (`86.5 → 51.6 ms`, `p95` **`151 → 69 ms` (`-54%`)**) and **`art.infer` by `-25%`** (`54.0 → 40.3 ms` burst, `40.0 → 31.2 ms` steady), dropping steady `art.afterCap` p95 to **`216 ms`** (max `233 ms` vs `556 ms` baseline!) and burst p50 to **`205 ms`** (vs `243 ms` cold baseline).
+
+
 
 
 

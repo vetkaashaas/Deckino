@@ -63,3 +63,26 @@
 - Steady-state ran slightly slower purely due to Samsung DVFS stepping down clocks above `31°C` after the continuous CPU baseline burn (`art.refine` rose `64.7 → 82.3 ms` despite untouched refiner code). Going forward we log battery temp alongside every run.
 - Confirmed `ext.resize` is still `~15–19 ms` on GPU because `recognitionResizer` (`480×640 uint8` Vulkan shader with 921k `atomicOr`s) still runs on every card frame — strong motivation to test a native atomic-free shader patch later!
 
+---
+
+### Change 2 — Defer CPU `480×640` YUV→RGB Conversion Out of `onFrame`
+**Files:** `Deckino.App/src/extraction/cpu-letterbox.ts`, `Deckino.App/src/app/(tabs)/scan.tsx`  
+**What changed:**
+- Added `captureFrameSnapshot(frame)` (`'worklet'`) to copy compact raw YUV planes via native `ArrayBuffer.slice(0)` (~460–614 KB, `< 1 ms`) inside `onFrame` instead of running the 307,200-pixel JS `stretchFrameToPlanarRgbU8` loop unconditionally before extraction.
+- Added `stretchSnapshotToPlanarRgbU8(snapshot, 480, 640)` called lazily inside `drainRecognition` only when `result.accepted && result.corners !== null` (and skipped if overwritten by a newer frame).
+- Deduplicated `stretchFrameToPlanarRgbU8` to delegate to `stretchSnapshotToPlanarRgbU8(captureFrameSnapshot(frame), ...)`.
+
+**Benchmarks on `SM-A566B` (Forced-CPU Pipeline — battery temp `32.8°C` vs `30.0°C` baseline):**
+
+| Mode | Frames (n) | Eff. FPS | `ext.resize` (mean / p50 / p95) | `ext.infer` (mean / p50 / p95) | `ext.queued` (mean / p50 / p95) | `ext.sum` (mean / p50) | `art.refine` (mean / p50) | `art.infer` (mean / p50) | **`art.afterCap` (mean / p50 / p95)** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **CPU Steady Baseline** (`30.0°C`) | 77 | 3.08 | 250.8 / 248 / 315 ms | 62.6 / 59 / 89 ms | 256.6 / 254 / 320 ms | 317.8 / 309 ms | 69.4 / 68 ms | 36.7 / 35 ms | 432.0 / 427 / 506 ms |
+| **CPU Steady After C2** (`32.8°C`) | 62 | 2.48 | **63.5 / 62 / 83 ms (-75%)** | 94.4 / 91 / 134 ms | **127.8 / 90 / 219 ms (-50%)** | **163.0 / 160 ms (-49%)** | 88.4 / 85 ms | 60.6 / 57 ms | 615.6 / 582 / 768 ms |
+| **CPU Burst Baseline** (`30.0°C`) | 23 | 2.88 | 264.0 / 262 / 335 ms | 61.3 / 54 / 81 ms | 270.4 / 269 / 342 ms | 329.2 / 336 ms | 72.3 / 68 ms | 33.9 / 33 ms | 445.2 / 443 / 535 ms |
+| **CPU Burst After C2** (`32.8°C`) | 18 | 2.25 | **71.9 / 70 / 87 ms (-73%)** | 85.9 / 88 / 133 ms | **82.5 / 81 / 94 ms (-69%)** | **162.9 / 155 ms (-51%)** | 97.9 / 88 ms | 61.5 / 55 ms | 552.6 / 538 / 634 ms |
+
+**Takeaways & Important Diagnostic Finding:**
+- **Empty-table & corner-detection latency improved dramatically:** `ext.resize` dropped **4×** (`250.8 → 63.5 ms` steady, `264.0 → 71.9 ms` burst), and `ext.queued` dropped **-69%** in burst (`270.4 → 82.5 ms`), so purple corners appear ~190 ms sooner and empty-table frames skip 100% of `480×640` YUV→RGB work.
+- **Crucial finding:** When a card *is* continuously in view, running the still-unoptimized 307k-pixel JS loop inside `drainRecognition` runs on the **main JS thread** (instead of the background camera worklet thread), blocking JS for ~200+ ms and pushing `art.afterCap` from `432 → 615 ms` (plus `32.8°C` thermal throttling). Optimizing the YUV→RGB hot loops in Change 3 is therefore essential to shrink that conversion to a fraction of its current cost!
+
+

@@ -48,10 +48,12 @@ import { preloadScan, scanToTray, trayPrice, useTray, type TrayCard } from '@/sc
 import { createVisitTracker } from '@/scan/visit-tracker';
 import { colors, gradients, radius } from '@/theme';
 import {
+  captureFrameSnapshot,
   letterboxFrameToPlanarRgb,
   orientedFrameSize,
-  stretchFrameToPlanarRgbU8,
+  stretchSnapshotToPlanarRgbU8,
   uprightToBufferUv,
+  type RawFrameSnapshot,
 } from '@/extraction/cpu-letterbox';
 import { coverMap } from '@/extraction/letterbox';
 import type {
@@ -165,12 +167,15 @@ interface ExtractorJob {
   resizeBackend: ResizeBackend;
   /** Upright frame copy for the artwork crop; null when it could not be captured. */
   recognitionImage: RgbImage | null;
+  /** Compact raw plane snapshot for CPU fallback, converted only when extraction accepts a card. */
+  recognitionSnapshot: RawFrameSnapshot | null;
   /** Date.now() when the camera frame arrived. */
   capturedAt: number;
 }
 
 interface RecognitionJob {
-  image: RgbImage;
+  image: RgbImage | null;
+  snapshot: RawFrameSnapshot | null;
   corners: NormalizedPoint[];
   /** The frame is upside down (see TrainingCapture.upsideDown). */
   upsideDown: boolean;
@@ -719,12 +724,29 @@ export default function ScanScreen() {
           continue;
         }
         const started = Date.now();
+        const image: RgbImage | null =
+          job.image ??
+          (job.snapshot !== null
+            ? {
+                data: stretchSnapshotToPlanarRgbU8(
+                  job.snapshot,
+                  RECOGNITION_FRAME.width,
+                  RECOGNITION_FRAME.height,
+                ),
+                width: RECOGNITION_FRAME.width,
+                height: RECOGNITION_FRAME.height,
+                layout: 'planar',
+              }
+            : null);
+        if (image === null) {
+          continue;
+        }
         let corners = job.corners;
         let refinedIn: number | null = null;
         if (highAccuracyRef.current) {
           const refineStarted = Date.now();
           try {
-            corners = (await refineFrameCorners(job.image, job.corners)).corners;
+            corners = (await refineFrameCorners(image, job.corners)).corners;
             refinedIn = Date.now() - refineStarted;
             setRefinerError(null);
           } catch (error) {
@@ -732,7 +754,7 @@ export default function ScanScreen() {
             setRefinerError(`refiner failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        const identified = await identify(recognizer, titleRef.current, job.image, corners);
+        const identified = await identify(recognizer, titleRef.current, image, corners);
         const recognized = identified.recognition;
         const decision = recognized.decision;
         if (showHudRef.current) {
@@ -796,7 +818,7 @@ export default function ScanScreen() {
             // a flickering title match must not reset the uploader's still-frame streak.
             locked !== null || decision.rejected
               ? {
-                  image: job.image,
+                  image,
                   corners,
                   kind: locked !== null ? 'locked' : 'unidentified',
                   subject: locked ?? 'unidentified',
@@ -881,9 +903,10 @@ export default function ScanScreen() {
         // extraction starts at once and a slower recognition keeps only the newest
         // quad. Every frame without a safe quad is a miss for the voter.
         if (result.accepted && result.corners !== null) {
-          if (job.recognitionImage !== null) {
+          if (job.recognitionImage !== null || job.recognitionSnapshot !== null) {
             latestRecognition.current = {
               image: job.recognitionImage,
+              snapshot: job.recognitionSnapshot,
               corners: result.corners,
               capturedAt: job.capturedAt,
               // The GPU resizer turns a sideways sensor frame the opposite way to the
@@ -1032,6 +1055,7 @@ export default function ScanScreen() {
       const isMirrored = frame.isMirrored;
       const captureRecognition = needRecognitionFrame.getDirty();
       let recognitionImage: RgbImage | null = null;
+      let recognitionSnapshot: RawFrameSnapshot | null = null;
       if (captureRecognition) {
         try {
           if (!cpuResize && recognitionResizer != null) {
@@ -1047,17 +1071,12 @@ export default function ScanScreen() {
               resized.dispose();
             }
           } else if (cpuResize && (frame.hasPixelBuffer || frame.isPlanar)) {
-            const size = RECOGNITION_FRAME;
-            recognitionImage = {
-              data: stretchFrameToPlanarRgbU8(frame, size.width, size.height),
-              width: size.width,
-              height: size.height,
-              layout: 'planar',
-            };
+            recognitionSnapshot = captureFrameSnapshot(frame);
           }
         } catch {
           // Extraction still runs; this frame just cannot be identified.
           recognitionImage = null;
+          recognitionSnapshot = null;
         }
       }
       try {
@@ -1101,6 +1120,7 @@ export default function ScanScreen() {
         resizeMs,
         resizeBackend,
         recognitionImage,
+        recognitionSnapshot,
         capturedAt: now,
       });
 

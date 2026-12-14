@@ -269,29 +269,90 @@ export function letterboxFrameToPlanarRgb(
 }
 
 /**
- * Stretch the frame, rotated upright, into a planar uint8 RGB image of the given
- * size. The CPU fallback for the recognition frame the GPU resizer normally makes;
- * nearest-neighbour, like the letterbox above.
+ * Raw frame planes copied out of a VisionCamera Frame inside the worklet so the
+ * heavy 480x640 YUV->RGB conversion can be deferred to JS and skipped whenever
+ * no card is accepted or recognition is saturated.
  */
-export function stretchFrameToPlanarRgbU8(
-  frame: Frame,
+export interface RawFrameSnapshot {
+  width: number;
+  height: number;
+  orientation: CameraOrientation;
+  isMirrored: boolean;
+  pixelFormat: string;
+  isPlanar: boolean;
+  bytesPerRow: number;
+  planes: {
+    data: Uint8Array;
+    bytesPerRow: number;
+    width: number;
+  }[];
+}
+
+export function captureFrameSnapshot(frame: Frame): RawFrameSnapshot {
+  'worklet';
+  if (frame.isPlanar) {
+    const framePlanes = frame.getPlanes();
+    if (framePlanes.length >= 2) {
+      const planes = framePlanes.map((plane) => ({
+        data: new Uint8Array(plane.getPixelBuffer().slice(0)),
+        bytesPerRow: plane.bytesPerRow,
+        width: plane.width,
+      }));
+      return {
+        width: frame.width,
+        height: frame.height,
+        orientation: frame.orientation,
+        isMirrored: frame.isMirrored,
+        pixelFormat: frame.pixelFormat,
+        isPlanar: true,
+        bytesPerRow: frame.bytesPerRow,
+        planes,
+      };
+    }
+  }
+  if (!frame.hasPixelBuffer) {
+    throw new Error('Frame has no CPU-accessible pixel buffer.');
+  }
+  return {
+    width: frame.width,
+    height: frame.height,
+    orientation: frame.orientation,
+    isMirrored: frame.isMirrored,
+    pixelFormat: frame.pixelFormat,
+    isPlanar: false,
+    bytesPerRow: frame.bytesPerRow,
+    planes: [
+      {
+        data: new Uint8Array(frame.getPixelBuffer().slice(0)),
+        bytesPerRow: frame.bytesPerRow,
+        width: frame.width,
+      },
+    ],
+  };
+}
+
+/**
+ * Stretch a captured frame snapshot, rotated upright, into a planar uint8 RGB
+ * image of the given size. Runs on JS only after extraction accepts a card.
+ */
+export function stretchSnapshotToPlanarRgbU8(
+  snapshot: RawFrameSnapshot,
   outputWidth: number,
   outputHeight: number,
 ): Uint8Array {
   'worklet';
-  const width = frame.width;
-  const height = frame.height;
-  const inverseRotation = (360 - orientationDegrees(frame.orientation)) % 360;
-  const mirrored = frame.isMirrored;
+  const width = snapshot.width;
+  const height = snapshot.height;
+  const inverseRotation = (360 - orientationDegrees(snapshot.orientation)) % 360;
+  const mirrored = snapshot.isMirrored;
   const plane = outputWidth * outputHeight;
   const pixels = new Uint8Array(plane * 3);
-  const yuv = frame.isPlanar && frame.getPlanes().length >= 2;
-  const planes = yuv ? frame.getPlanes() : [];
-  const yData = yuv ? new Uint8Array(planes[0].getPixelBuffer()) : null;
+  const yuv = snapshot.isPlanar && snapshot.planes.length >= 2;
+  const planes = snapshot.planes;
+  const yData = yuv ? planes[0].data : null;
   const yStride = yuv && planes[0].bytesPerRow > 0 ? planes[0].bytesPerRow : width;
-  const uvData = yuv ? new Uint8Array(planes[1].getPixelBuffer()) : null;
-  const vData =
-    yuv && planes.length >= 3 ? new Uint8Array(planes[2].getPixelBuffer()) : uvData;
+  const uvData = yuv ? planes[1].data : null;
+  const vData = yuv && planes.length >= 3 ? planes[2].data : uvData;
   const uvStride = yuv && planes[1].bytesPerRow > 0 ? planes[1].bytesPerRow : width;
   const vStride =
     yuv && planes.length >= 3 && planes[2].bytesPerRow > 0
@@ -301,12 +362,12 @@ export function stretchFrameToPlanarRgbU8(
     yuv && planes.length >= 3
       ? Math.max(1, (uvStride / Math.max(1, planes[1].width)) | 0)
       : 2;
-  const isFullRange = frame.pixelFormat.indexOf('full') >= 0;
-  const packed = yuv ? null : new Uint8Array(frame.getPixelBuffer());
-  const bgra = frame.pixelFormat === 'rgb-bgra-8-bit';
-  const bytesPerPixel = frame.pixelFormat === 'rgb-rgb-8-bit' ? 3 : 4;
+  const isFullRange = snapshot.pixelFormat.indexOf('full') >= 0;
+  const packed = yuv ? null : planes[0].data;
+  const bgra = snapshot.pixelFormat === 'rgb-bgra-8-bit';
+  const bytesPerPixel = snapshot.pixelFormat === 'rgb-rgb-8-bit' ? 3 : 4;
   const packedStride =
-    frame.bytesPerRow > 0 ? frame.bytesPerRow : width * bytesPerPixel;
+    snapshot.bytesPerRow > 0 ? snapshot.bytesPerRow : width * bytesPerPixel;
 
   for (let y = 0; y < outputHeight; y += 1) {
     for (let x = 0; x < outputWidth; x += 1) {
@@ -371,7 +432,6 @@ export function stretchFrameToPlanarRgbU8(
       } else {
         throw new Error('Frame has no CPU-accessible pixel buffer.');
       }
-      // Uint8Array wraps out-of-range values instead of clamping them.
       const index = y * outputWidth + x;
       pixels[index] = r < 0 ? 0 : r > 255 ? 255 : r + 0.5;
       pixels[plane + index] = g < 0 ? 0 : g > 255 ? 255 : g + 0.5;
@@ -379,6 +439,20 @@ export function stretchFrameToPlanarRgbU8(
     }
   }
   return pixels;
+}
+
+/**
+ * Stretch the frame, rotated upright, into a planar uint8 RGB image of the given
+ * size. The CPU fallback for the recognition frame the GPU resizer normally makes;
+ * nearest-neighbour, like the letterbox above.
+ */
+export function stretchFrameToPlanarRgbU8(
+  frame: Frame,
+  outputWidth: number,
+  outputHeight: number,
+): Uint8Array {
+  'worklet';
+  return stretchSnapshotToPlanarRgbU8(captureFrameSnapshot(frame), outputWidth, outputHeight);
 }
 
 export function orientedFrameSize(

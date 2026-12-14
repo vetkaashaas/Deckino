@@ -311,15 +311,6 @@ export default function ScanScreen() {
     return () => clearTimeout(timer);
   }, [restarting]);
   const cameraOn = isFocused && appActive && !restarting;
-  // Back on the tab (or in the app), the first card is looked for at full speed.
-  useEffect(() => {
-    if (cameraOn) {
-      pace.empty = false;
-      keepPace(true);
-      if (!busyRef.current && skipFrameResize.getDirty()) skipFrameResize.setBlocking(false);
-      if (!needRecognitionFrame.getDirty()) needRecognitionFrame.setBlocking(true);
-    }
-  }, [cameraOn]);
   const cameraRef = useRef<ComponentRef<typeof Camera>>(null);
   const [viewSize, setViewSize] = useState({ width: 0, height: 0 });
   const [guideArea, setGuideArea] = useState<GuideArea | null>(null);
@@ -354,10 +345,12 @@ export default function ScanScreen() {
   const [useCpuResize, setUseCpuResize] = useState(false);
   const [nativeResolution, setNativeResolution] = useState(0);
   const useYuvStreamRef = useRef(useYuvStream);
-  useYuvStreamRef.current = useYuvStream;
   const nativeResolutionRef = useRef(nativeResolution);
-  nativeResolutionRef.current = nativeResolution;
   const refusedNativeResolutionsRef = useRef<string[]>([]);
+  useEffect(() => {
+    useYuvStreamRef.current = useYuvStream;
+    nativeResolutionRef.current = nativeResolution;
+  }, [nativeResolution, useYuvStream]);
   // The default handler only console.errors, which a release build hides behind a black preview.
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [resizeNote, setResizeNote] = useState<string | null>(null);
@@ -513,6 +506,14 @@ export default function ScanScreen() {
     const needRec = !pace.empty && !recSaturated;
     if (needRecognitionFrame.getDirty() !== needRec) needRecognitionFrame.setBlocking(needRec);
   }, []);
+  // Back on the tab (or in the app), the first card is looked for at full speed.
+  useEffect(() => {
+    if (cameraOn) {
+      pace.empty = false;
+      keepPace(true);
+      syncWorkletGates();
+    }
+  }, [cameraOn, syncWorkletGates]);
 
   const resizerState = useResizer({
     width: INPUT_SIZE,
@@ -537,9 +538,11 @@ export default function ScanScreen() {
       ? recognitionResizerState.resizer
       : null;
   const resizerStateRef = useRef(resizerState);
-  resizerStateRef.current = resizerState;
   const recognitionResizerStateRef = useRef(recognitionResizerState);
-  recognitionResizerStateRef.current = recognitionResizerState;
+  useEffect(() => {
+    resizerStateRef.current = resizerState;
+    recognitionResizerStateRef.current = recognitionResizerState;
+  }, [recognitionResizerState, resizerState]);
   useEffect(() => {
     const errMsg = recognitionResizerState.state === 'error' ? recognitionResizerState.error.message : '';
     console.log(`recognition resizer: ${recognitionResizerState.state}`, errMsg);

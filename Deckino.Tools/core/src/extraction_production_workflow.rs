@@ -561,12 +561,15 @@ impl ExtractionProductionWorkflowService {
             self.finish(&mut state, "diagnostics", outcome, on_progress)?;
         }
 
-        let mut provisional_zip: Option<PathBuf> = None;
+        // Write the final report before exporting so we create and SHA-256 verify the bundle once instead of twice.
+        let completed_utc = state.completed_utc.unwrap_or_else(Utc::now);
         if self.begin(&mut state, "export", "Creating the checksummed extraction bundle…", on_progress)? {
             let outcome = stage(async {
-                self.write_report(&state, false)?;
+                let mut report_state = state.clone();
+                report_state.completed = true;
+                report_state.completed_utc = Some(completed_utc);
+                self.write_report(&report_state, true)?;
                 let zip = self.exporter.export_extraction(&model_version, cancel).await?;
-                provisional_zip = Some(zip.clone());
                 state.export_path = Some(zip.clone());
                 Ok(StageCompletion::passed(format!("Created {}.", file_name(&zip))))
             })
@@ -585,19 +588,9 @@ impl ExtractionProductionWorkflowService {
         }
 
         state.completed = true;
-        state.completed_utc = Some(Utc::now());
+        state.completed_utc = Some(completed_utc);
         self.write_report(&state, true)?;
         self.save_state(&state)?;
-        let final_zip = self.exporter.export_extraction(&model_version, cancel).await?;
-        self.exporter.verify_extraction(&final_zip, cancel).await?;
-        state.export_path = Some(final_zip.clone());
-        self.save_state(&state)?;
-        if let Some(provisional) = provisional_zip
-            && !eq_ignore_case(&provisional.to_string_lossy(), &final_zip.to_string_lossy())
-            && provisional.is_file()
-        {
-            std::fs::remove_file(&provisional)?;
-        }
         self.exporter.export_extraction_handoff(&model_version, cancel).await?;
         Ok(to_snapshot(&state))
     }
@@ -1257,7 +1250,7 @@ fn inconsistent(detail: &str) -> anyhow::Error {
     invalid(format!("Extraction workflow state is inconsistent. {detail}"))
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase", default)]
 struct PersistedStage {
     id: String,
@@ -1267,7 +1260,7 @@ struct PersistedStage {
 }
 
 /// The run's state file, PascalCase on disk (C#'s default property names).
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 struct ExtractionState {
     schema_version: i32,

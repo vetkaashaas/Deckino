@@ -78,7 +78,7 @@ pub struct TrainingEnvironmentService {
 }
 
 impl TrainingEnvironmentService {
-    pub const REQUIRED_CLI_VERSION: &str = "0.19.4";
+    pub const REQUIRED_CLI_VERSION: &str = "0.20.0";
     pub const MINIMUM_VRAM_MIB: i64 = 6000;
     pub const PYTHON_VERSION: &str = "3.12.10";
 
@@ -87,7 +87,7 @@ impl TrainingEnvironmentService {
     }
 
     fn runtime_marker_path(&self) -> PathBuf {
-        self.paths.runtime_root.join("cuda-runtime-v3.marker")
+        self.paths.runtime_root.join("cuda-runtime-v4.marker")
     }
 
     pub fn build_private_python_installer_arguments(target_directory: &Path) -> Vec<String> {
@@ -154,8 +154,8 @@ impl TrainingEnvironmentService {
                 runtime = text("cuda_runtime");
                 packages_ready = text("cli_version").as_deref()
                     == Some(TrainingEnvironmentService::REQUIRED_CLI_VERSION)
-                    && torch.as_deref().is_some_and(|torch| torch.starts_with("2.4.1+cu118"))
-                    && runtime.as_deref() == Some("11.8")
+                    && torch.as_deref().is_some_and(|torch| torch.starts_with("2.6.0+cu124"))
+                    && runtime.as_deref() == Some("12.4")
                     && doctor.get("missing_packages").and_then(Value::as_array).is_some_and(Vec::is_empty);
                 if driver.is_none() {
                     driver = text("driver_version");
@@ -308,7 +308,7 @@ impl TrainingEnvironmentService {
                 .await?,
             "Caching pretrained weights",
         )?;
-        std::fs::write(self.runtime_marker_path(), "schema=3\nbackend=cuda\n")?;
+        std::fs::write(self.runtime_marker_path(), "schema=4\nbackend=cuda\n")?;
         Ok(())
     }
 

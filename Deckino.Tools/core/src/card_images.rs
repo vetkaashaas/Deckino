@@ -165,9 +165,12 @@ impl CardImageService {
         run_blocking(|| {
             let (legacy_files, legacy_bytes) =
                 if self.table == "card_images" { self.remove_legacy_caches()? } else { (0, 0) };
-            let requeued = self.requeue(retry_failed)?;
-            let recovered = self.reconcile_existing_files(progress, cancel)?;
-            let (unused_files, unused_bytes) = self.remove_unused_images(cancel)?;
+            // Walk the images directory once into an in-memory map so requeue(), reconcile_existing_files(),
+            // and remove_unused_images() share a single filesystem scan instead of ~80k sequential is_file() syscalls.
+            let disk_files = self.scan_images_directory(cancel)?;
+            let requeued = self.requeue(retry_failed, &disk_files)?;
+            let recovered = self.reconcile_existing_files(progress, cancel, &disk_files)?;
+            let (unused_files, unused_bytes) = self.remove_unused_images(cancel, &disk_files)?;
             Ok(CardImagePreparation {
                 files_removed: legacy_files + unused_files,
                 bytes_removed: legacy_bytes + unused_bytes,
@@ -177,11 +180,38 @@ impl CardImageService {
         })
     }
 
-    // Files of faces the catalogue dropped or whose scan Scryfall replaced (the name carries the old URI's hash), and
-    // interrupted downloads. Runs after reconciling, so every file a row can use is referenced by then.
-    fn remove_unused_images(&self, cancel: &CancellationToken) -> Result<(i64, i64)> {
+    fn scan_images_directory(&self, cancel: &CancellationToken) -> Result<std::collections::HashMap<String, PathBuf>> {
+        let mut files = std::collections::HashMap::new();
         let images_directory = self.images_directory();
         if !images_directory.is_dir() {
+            return Ok(files);
+        }
+        for entry in walkdir::WalkDir::new(&images_directory) {
+            let entry = entry?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            check(cancel)?;
+            let path = entry.into_path();
+            // `images_directory` is `self.options.data_root.join(self.folder)`, so every yielded path strips cleanly
+            // in-memory without calling `std::path::absolute()` ~80k times.
+            let key = match path.strip_prefix(&self.options.data_root) {
+                Ok(rel) => normalize_relative_key(&rel.to_string_lossy()),
+                Err(_) => normalize_relative_key(&path.to_string_lossy()),
+            };
+            files.insert(key, path);
+        }
+        Ok(files)
+    }
+
+    // Files of faces the catalogue dropped or whose scan Scryfall replaced (the name carries the old URI's hash), and
+    // interrupted downloads. Runs after reconciling, so every file a row can use is referenced by then.
+    fn remove_unused_images(
+        &self,
+        cancel: &CancellationToken,
+        disk_files: &std::collections::HashMap<String, PathBuf>,
+    ) -> Result<(i64, i64)> {
+        if disk_files.is_empty() {
             return Ok((0, 0));
         }
         let connection = self.database.open()?;
@@ -190,21 +220,17 @@ impl CardImageService {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .map(|path| full_path_key(&self.absolute(&path)))
+            .map(|path| normalize_relative_key(&path))
             .collect();
         let (mut files, mut bytes) = (0, 0);
-        for entry in walkdir::WalkDir::new(&images_directory) {
-            let entry = entry?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
+        for (rel_key, path) in disk_files {
             check(cancel)?;
-            if used.contains(&full_path_key(entry.path())) {
+            if used.contains(rel_key) {
                 continue;
             }
             // Open elsewhere; the next sync removes it.
-            let Ok(length) = entry.metadata().map(|metadata| metadata.len() as i64) else { continue };
-            if std::fs::remove_file(entry.path()).is_ok() {
+            let Ok(length) = std::fs::metadata(path).map(|metadata| metadata.len() as i64) else { continue };
+            if std::fs::remove_file(path).is_ok() {
                 files += 1;
                 bytes += length;
             }
@@ -231,7 +257,11 @@ impl CardImageService {
         Ok((files, bytes))
     }
 
-    fn requeue(&self, retry_failed: bool) -> Result<i64> {
+    fn requeue(
+        &self,
+        retry_failed: bool,
+        disk_files: &std::collections::HashMap<String, PathBuf>,
+    ) -> Result<i64> {
         let connection = self.database.open()?;
         let downloaded = connection
             .prepare(&format!(
@@ -242,7 +272,11 @@ impl CardImageService {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let missing: Vec<String> = downloaded
             .into_iter()
-            .filter(|(_, path)| path.as_ref().is_none_or(|path| !self.absolute(path).is_file()))
+            .filter(|(_, path)| {
+                path.as_ref().is_none_or(|path| {
+                    !disk_files.contains_key(&normalize_relative_key(path)) && !self.absolute(path).is_file()
+                })
+            })
             .map(|(id, _)| id)
             .collect();
         let now = round_trip_utc_now();
@@ -276,6 +310,7 @@ impl CardImageService {
         &self,
         progress: Option<&(dyn Fn(CardImageReconcileStatus) + Send + Sync)>,
         cancel: &CancellationToken,
+        disk_files: &std::collections::HashMap<String, PathBuf>,
     ) -> Result<i64> {
         let mut connection = self.database.open()?;
         let pending = load_pending(&connection, self.table, None)?;
@@ -290,7 +325,9 @@ impl CardImageService {
         for (index, face) in pending.iter().enumerate() {
             check(cancel)?;
             let relative = self.relative_path_of(face);
-            if let Some(bytes) = try_get_complete_jpeg_length(&self.absolute(&relative)) {
+            if let Some(disk_path) = disk_files.get(&normalize_relative_key(&relative))
+                && let Some(bytes) = try_get_complete_jpeg_length(disk_path)
+            {
                 found.push((face.image_id.clone(), relative, bytes));
             }
             let scanned = index as i64 + 1;
@@ -494,9 +531,8 @@ impl CardImageService {
     }
 }
 
-/// Path.GetFullPath, compared ignoring case (StringComparer.OrdinalIgnoreCase).
-fn full_path_key(path: &Path) -> String {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().to_lowercase()
+fn normalize_relative_key(path: &str) -> String {
+    path.replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_lowercase()
 }
 
 // Pending faces in image-id order, which is Scryfall-id order: effectively random across sets, so a capped

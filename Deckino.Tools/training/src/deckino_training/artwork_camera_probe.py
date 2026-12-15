@@ -73,6 +73,7 @@ class PhoneRecognizer:
     oracles: list[dict[str, str]]
     prototypes: list[dict[str, Any]]
     catalogue: int
+    score_frame: Callable[[np.ndarray, list[dict[str, float]]], tuple[np.ndarray, np.ndarray]] | None = None
 
 
 def load_phone_recognizer(training_root: Path, model_version: str | None = None) -> PhoneRecognizer:
@@ -91,18 +92,31 @@ def load_phone_recognizer(training_root: Path, model_version: str | None = None)
     session = ort.InferenceSession(str(mobile_root / manifest["recognizer"]["onnx"]),
                                    providers=["CPUExecutionProvider"])
 
-    def recognize(frame: np.ndarray, corners: list[dict[str, float]],
-                  thresholds: dict[str, float]) -> dict[str, Any]:
+    def score_frame(frame: np.ndarray, corners: list[dict[str, float]]) -> tuple[np.ndarray, np.ndarray]:
         # Exactly the app's call: planar uint8 frame plus the 3x3 grid transform.
         height, width = frame.shape[:2]
         _, scores, found = session.run(["embedding", "top_scores", "top_prototypes"], {
             "frame": np.ascontiguousarray(frame.transpose(2, 0, 1)[None]),
             "grid_transform": recognition_grid_transform(corners, width, height).astype(np.float32)})
-        return decide_top_k(scores[0], found[0], oracles, prototypes, thresholds, catalogue)
+        return scores[0], found[0]
+
+    def recognize(frame: np.ndarray, corners: list[dict[str, float]],
+                  thresholds: dict[str, float]) -> dict[str, Any]:
+        scores, found = score_frame(frame, corners)
+        return decide_top_k(scores, found, oracles, prototypes, thresholds, catalogue)
 
     return PhoneRecognizer(version, mobile_root, manifest, {oracle["oracle_id"]: oracle["name"] for oracle in oracles},
                            {key: manifest["app_decision"][key] for key in ("score_threshold", "margin_threshold")},
-                           recognize, oracles, prototypes, catalogue)
+                           recognize, oracles, prototypes, catalogue, score_frame=score_frame)
+
+
+def _topk_indices_stable(scores: np.ndarray, top_k: int) -> np.ndarray:
+    """O(N) top-k selection bit-identical to np.argsort(-scores, kind='stable')[:top_k], including cutoff ties."""
+    if top_k >= len(scores):
+        return np.argsort(-scores, kind="stable")[:top_k]
+    cutoff = scores[int(np.argpartition(-scores, top_k - 1)[top_k - 1])]
+    candidates = np.flatnonzero(scores >= cutoff)
+    return candidates[np.argsort(-scores[candidates], kind="stable")][:top_k]
 
 
 def probe_artwork_camera(training_root: Path, model_version: str | None = None, output_root: Path | None = None,
@@ -128,7 +142,7 @@ def probe_artwork_camera(training_root: Path, model_version: str | None = None, 
     def recognize_crop(crop: np.ndarray) -> dict[str, Any]:
         embedding = embedder.run(["embedding"], {"image": crop[None]})[0][0]
         scores = baked @ embedding
-        order = np.argsort(-scores, kind="stable")[:top_k]
+        order = _topk_indices_stable(scores, top_k)
         return decide_top_k(scores[order], order, oracles, prototypes, PERMISSIVE, catalogue)
 
     sidecars = sorted((training_root / "camera" / "imports").rglob("*._annotations.json"))
@@ -142,21 +156,27 @@ def probe_artwork_camera(training_root: Path, model_version: str | None = None, 
         if payload.get("CardCutOff") or not image_path.is_file():
             continue
         with Image.open(image_path) as source:
-            image = source.convert("RGB")
+            image = source if source.mode == "RGB" else source.convert("RGB")
+            image.load()
         card = bool(payload["CardPresent"])
         corners = ([{"x": payload[name]["X"], "y": payload[name]["Y"]} for name in CORNER_NAMES] if card
                    else NO_CARD_QUAD)
         frame = _phone_frame(image)
-        phone = recognize(frame, corners, PERMISSIVE)
-        app = recognize(frame, corners, app_thresholds)
+        if phone.score_frame is not None:
+            top_scores, top_found = phone.score_frame(frame, corners)
+            permissive_res = decide_top_k(top_scores, top_found, oracles, prototypes, PERMISSIVE, catalogue)
+            app = decide_top_k(top_scores, top_found, oracles, prototypes, app_thresholds, catalogue)
+        else:
+            permissive_res = recognize(frame, corners, PERMISSIVE)
+            app = recognize(frame, corners, app_thresholds)
         reference = recognize_crop(_reference_crop(image, corners))
         # For the contact sheet only; the graph cut its own crop.
         phone_crop = phone_recognition_crop(frame, corners)
-        candidates = phone["candidates"]
+        candidates = permissive_res["candidates"]
         rows.append({"image": str(image_path.relative_to(training_root.parent)), "group": payload.get("SourceGroup"),
-                     "kind": "card" if card else "no-card", "score": phone["score"],
-                     "margin": phone["margin"] if phone["margin"] is not None else 1.,
-                     "ambiguous": phone["rejection_reason"] == "ambiguous_artwork",
+                     "kind": "card" if card else "no-card", "score": permissive_res["score"],
+                     "margin": permissive_res["margin"] if permissive_res["margin"] is not None else 1.,
+                     "ambiguous": permissive_res["rejection_reason"] == "ambiguous_artwork",
                      "top1": names[candidates[0]["oracle_id"]],
                      "top2": names[candidates[1]["oracle_id"]] if len(candidates) > 1 else None,
                      "app_accepted": not app["rejected"],

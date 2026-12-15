@@ -916,7 +916,10 @@ def build_index(
             "dataset_version": prototypes[0].dataset_version,
             "model_version": checkpoint["model_version"],
             "source_checkpoint": checkpoint_path.name,
-            "config": {"embedding_dim": int(matrix.shape[1])},
+            "config": {
+                "embedding_dim": int(matrix.shape[1]),
+                "augmentation": checkpoint.get("config", {}).get("augmentation", LEGACY_RECIPE),
+            },
             "model_state": {key: value.detach().cpu() for key, value in model.state_dict().items()},
         },
         inference_temporary,
@@ -1268,14 +1271,15 @@ def evaluate_index(
 def recognize_index(
     checkpoint_path: Path,
     index_root: Path,
-    image_path: Path,
+    image_path: Path | Sequence[Path],
     thresholds_path: Path,
     device_name: str,
     cuda_device_index: int | None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | list[dict[str, Any]]:
     metadata, labels, vectors = _load_index(index_root)
     thresholds = json.loads(thresholds_path.read_text(encoding="utf-8"))
     device = _device(device_name, cuda_device_index)
+    enable_cuda_tf32(device)
     checkpoint, model = _load_embedding(checkpoint_path, device)
     if metadata["checkpoint_model_version"] != checkpoint["model_version"]:
         raise ValueError("Index checkpoint model version does not match the selected checkpoint")
@@ -1285,59 +1289,68 @@ def recognize_index(
         raise ValueError("Artwork thresholds dataset version does not match the index")
     if thresholds.get("checkpoint_model_version") != checkpoint["model_version"]:
         raise ValueError("Artwork thresholds checkpoint does not match the selected checkpoint")
+    single_input = isinstance(image_path, Path)
+    image_paths = [image_path] if single_input else list(image_path)
+    prototypes_gpu = torch.from_numpy(vectors).to(device)
+    results: list[dict[str, Any]] = []
     # A full card (a manifest reference) is cut to the recognition box; an art-sized image is used as is.
-    with Image.open(image_path) as image:
-        query = model(_view(crop_card_art(image.convert("RGB"), "auto"), "clean", 0).unsqueeze(0).to(device))
-    scores = query @ torch.from_numpy(vectors).to(device).T
-    oracle_best: dict[str, tuple[float, dict[str, Any]]] = {}
-    for index, score in enumerate(scores[0].tolist()):
-        label = labels[index]
-        for oracle_id in label.get("oracle_ids", [label["oracle_id"]]):
-            previous = oracle_best.get(oracle_id)
-            if previous is None or score > previous[0]:
-                oracle_best[oracle_id] = (score, label)
-    candidates = sorted(
-        ((score, oracle_id, label) for oracle_id, (score, label) in oracle_best.items()),
-        key=lambda item: item[0],
-        reverse=True,
-    )[:5]
-    best_score, best_oracle_id, best_label = candidates[0]
-    margin = best_score - candidates[1][0]
-    ambiguous_artwork = bool(best_label.get("ambiguous", False))
-    best_card_name = best_label.get("oracle_names", {}).get(best_oracle_id, best_label["card_name"])
-    rejected = (
-        ambiguous_artwork
-        or best_score < thresholds["score_threshold"]
-        or margin < thresholds["margin_threshold"]
-    )
-    result = {
-        "dataset_version": metadata["dataset_version"],
-        "model_version": checkpoint["model_version"],
-        "rejected": rejected,
-        "oracle_id": None if rejected else best_oracle_id,
-        "card_name": None if rejected else best_card_name,
-        "candidate_oracle_id": best_oracle_id,
-        "candidate_card_name": best_card_name,
-        "candidate_artwork_id": best_label["artwork_id"],
-        "cosine_score": best_score,
-        "margin": margin,
-        "score_threshold": thresholds["score_threshold"],
-        "margin_threshold": thresholds["margin_threshold"],
-        "ambiguous_artwork": ambiguous_artwork,
-        "candidate_oracle_ids": best_label.get("oracle_ids", [best_label["oracle_id"]]),
-        "rejection_reason": (
-            "ambiguous_artwork" if ambiguous_artwork
-            else "below_confidence_threshold" if rejected
-            else None
-        ),
-        "candidates": [
-            {
-                "oracle_id": item[1],
-                "card_name": item[2].get("oracle_names", {}).get(item[1], item[2]["card_name"]),
-                "score": item[0],
+    with torch.inference_mode():
+        for path in image_paths:
+            with Image.open(path) as image:
+                query = model(_view(crop_card_art(image if image.mode == "RGB" else image.convert("RGB"), "auto"),
+                                    "clean", 0).unsqueeze(0).to(device))
+            scores = query @ prototypes_gpu.T
+            oracle_best: dict[str, tuple[float, dict[str, Any]]] = {}
+            for index, score in enumerate(scores[0].tolist()):
+                label = labels[index]
+                for oracle_id in label.get("oracle_ids", [label["oracle_id"]]):
+                    previous = oracle_best.get(oracle_id)
+                    if previous is None or score > previous[0]:
+                        oracle_best[oracle_id] = (score, label)
+            candidates = sorted(
+                ((score, oracle_id, label) for oracle_id, (score, label) in oracle_best.items()),
+                key=lambda item: item[0],
+                reverse=True,
+            )[:5]
+            best_score, best_oracle_id, best_label = candidates[0]
+            margin = best_score - candidates[1][0]
+            ambiguous_artwork = bool(best_label.get("ambiguous", False))
+            best_card_name = best_label.get("oracle_names", {}).get(best_oracle_id, best_label["card_name"])
+            rejected = (
+                ambiguous_artwork
+                or best_score < thresholds["score_threshold"]
+                or margin < thresholds["margin_threshold"]
+            )
+            result = {
+                "dataset_version": metadata["dataset_version"],
+                "model_version": checkpoint["model_version"],
+                "image_path": str(path),
+                "rejected": rejected,
+                "oracle_id": None if rejected else best_oracle_id,
+                "card_name": None if rejected else best_card_name,
+                "candidate_oracle_id": best_oracle_id,
+                "candidate_card_name": best_card_name,
+                "candidate_artwork_id": best_label["artwork_id"],
+                "cosine_score": best_score,
+                "margin": margin,
+                "score_threshold": thresholds["score_threshold"],
+                "margin_threshold": thresholds["margin_threshold"],
+                "ambiguous_artwork": ambiguous_artwork,
+                "candidate_oracle_ids": best_label.get("oracle_ids", [best_label["oracle_id"]]),
+                "rejection_reason": (
+                    "ambiguous_artwork" if ambiguous_artwork
+                    else "below_confidence_threshold" if rejected
+                    else None
+                ),
+                "candidates": [
+                    {
+                        "oracle_id": item[1],
+                        "card_name": item[2].get("oracle_names", {}).get(item[1], item[2]["card_name"]),
+                        "score": item[0],
+                    }
+                    for item in candidates
+                ],
             }
-            for item in candidates
-        ],
-    }
-    emit("prototype_recognition", **result)
-    return result
+            emit("prototype_recognition", **result)
+            results.append(result)
+    return results[0] if single_input else results

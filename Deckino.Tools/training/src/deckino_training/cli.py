@@ -72,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     index_recognize_parser.add_argument("--checkpoint", type=Path, required=True)
     index_recognize_parser.add_argument("--index-root", type=Path, required=True)
-    index_recognize_parser.add_argument("--image", type=Path, required=True)
+    index_recognize_parser.add_argument("--image", type=Path, action="append", required=True)
     index_recognize_parser.add_argument("--thresholds", type=Path, required=True)
     index_recognize_parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     index_recognize_parser.add_argument("--cuda-device-index", type=int)
@@ -439,10 +439,11 @@ def run(arguments: argparse.Namespace) -> int:
         )
         return 0
     if arguments.command == "recognize-index":
+        image_arg = arguments.image[0] if len(arguments.image) == 1 else arguments.image
         artwork.recognize_index(
             arguments.checkpoint,
             arguments.index_root,
-            arguments.image,
+            image_arg,
             arguments.thresholds,
             arguments.device,
             arguments.cuda_device_index,

@@ -785,19 +785,39 @@ impl TrainingResultExporter {
 
         let mut checksums = BTreeMap::new();
         let mut archive = ZipWriter::new(File::create(&zip_path)?);
+        let now = dos_now();
         let options =
-            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).last_modified_time(dos_now());
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).last_modified_time(now);
+        let stored_options =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored).last_modified_time(now);
         for (path, entry) in &ordered {
             check(cancel)?;
             let lower = entry.to_lowercase();
-            let bytes = if entry.starts_with("logs/") || lower.ends_with(".json") || lower.ends_with(".jsonl") {
-                redact_absolute_paths(&drop_calibration_grids(&read_text(path)?)).into_bytes()
+            let is_text = entry.starts_with("logs/") || lower.ends_with(".json") || lower.ends_with(".jsonl");
+            let bytes = if is_text {
+                let text = read_text(path)?;
+                // Only evaluation.json ever held legacy calibration candidate grids; skip regex-scanning 25+ MB label JSONs.
+                let stripped = if lower == "evaluation.json" || lower.ends_with("/evaluation.json") {
+                    drop_calibration_grids(&text)
+                } else {
+                    Cow::Borrowed(text.as_str())
+                };
+                redact_absolute_paths(&stripped).into_bytes()
             } else {
                 std::fs::read(path).with_context(|| format!("Reading {} failed", path.display()))?
             };
             checksums.insert(entry.clone(), hex::encode(Sha256::digest(&bytes)));
+            // Already-compressed / incompressible weights & media use Stored (zero deflate waste on hundreds of MB).
+            let use_stored = lower.ends_with(".pt")
+                || lower.ends_with(".npy")
+                || lower.ends_with(".onnx")
+                || lower.ends_with(".f32")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".png");
+            let entry_options = if use_stored { stored_options } else { options };
             // Zip64 only where an entry needs it (evaluation.json passed 4 GiB at 726 validation photos).
-            archive.start_file(entry.as_str(), options.large_file(bytes.len() as u64 >= u32::MAX as u64))?;
+            archive.start_file(entry.as_str(), entry_options.large_file(bytes.len() as u64 >= u32::MAX as u64))?;
             archive.write_all(&bytes)?;
         }
         let dataset_version = match sources

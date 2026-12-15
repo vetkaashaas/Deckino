@@ -658,6 +658,11 @@ def evaluate(manifest: Path, checkpoint_path: Path, output: Path, device_name: s
              baseline_checkpoint: Path | None = None, refiner_checkpoint: Path | None = None) -> dict[str, Any]:
     records, root, _ = read_manifest(manifest)
     device = _device(device_name, cuda_index)
+    from concurrent.futures import ThreadPoolExecutor
+    from .extraction_phone import phone_frame
+    from .model import enable_cuda_tf32
+    enable_cuda_tf32(device)
+    eval_batch = max(batch_size, 128)
     checkpoint, model = _load_model(checkpoint_path, device)
     refiner, refiner_config = None, None
     if refiner_checkpoint is not None:
@@ -686,10 +691,40 @@ def evaluate(manifest: Path, checkpoint_path: Path, output: Path, device_name: s
             if not artifact.is_file() or (expected and _sha256(artifact) != expected):
                 raise ValueError(f"Completed evaluation artifact is missing or changed: {name}; restore the original run artifacts")
         return previous
-    calibration = predict(model, validation, root, device, batch_size, workers, checkpoint, "Real validation calibration",
-                          refiner=refiner)
-    coarse_calibration = (predict(model, validation, root, device, batch_size, workers, checkpoint,
-                                  "Real validation coarse-only ablation") if refiner is not None else calibration)
+    def _decode_phone_frames(subset: Sequence[ExtractionRecord]) -> dict[str, np.ndarray]:
+        def _one(rec: ExtractionRecord) -> tuple[str, np.ndarray]:
+            with Image.open(root / rec.image_path) as source:
+                return rec.sample_id, phone_frame(source)
+        if workers > 0 and len(subset) > 2:
+            with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
+                return dict(pool.map(_one, subset))
+        return dict(_one(rec) for rec in subset)
+
+    # Reuse refiner-validation-coarse.jsonl when it matches the exact checkpoint & manifest, else run coarse once.
+    coarse_calibration = None
+    cached_coarse_path = output / "refiner-validation-coarse.jsonl"
+    cached_refiner_cfg = output / "refiner-config.json"
+    if cached_coarse_path.is_file() and cached_refiner_cfg.is_file():
+        try:
+            ref_cfg = json.loads(cached_refiner_cfg.read_text(encoding="utf-8"))
+            if (ref_cfg.get("coarse_checkpoint_sha256") == identity["checkpoint_sha256"]
+                    and ref_cfg.get("manifest_sha256") == identity["manifest_sha256"]):
+                loaded_coarse = [json.loads(line) for line in cached_coarse_path.read_text(encoding="utf-8").splitlines()
+                                 if line.strip()]
+                if [row["sample_id"] for row in loaded_coarse] == [rec.sample_id for rec in validation]:
+                    coarse_calibration = loaded_coarse
+        except (OSError, json.JSONDecodeError, KeyError):
+            coarse_calibration = None
+    if coarse_calibration is None:
+        coarse_calibration = predict(model, validation, root, device, eval_batch, workers, checkpoint,
+                                     "Real validation coarse-only ablation" if refiner is not None else "Real validation calibration")
+    val_frame_cache: dict[str, np.ndarray] | None = None
+    if refiner is not None:
+        val_frame_cache = _decode_phone_frames(validation)
+        calibration = refine_predictions(refiner, coarse_calibration, validation, root, device,
+                                         frame_cache=val_frame_cache)
+    else:
+        calibration = coarse_calibration
     calibration_evidence = calibration_report(calibration)
     threshold = calibration_evidence["presence_threshold"]
     ambiguity_threshold = calibration_evidence.get("ambiguity_margin_threshold", 0.)
@@ -727,15 +762,20 @@ def evaluate(manifest: Path, checkpoint_path: Path, output: Path, device_name: s
                 raise ValueError("Preserved baseline corner refiner belongs to a different model")
             if old_refiner_config.get("manifest_sha256") != old_config.get("manifest_sha256"):
                 raise ValueError("Preserved baseline corner refiner was trained on a different manifest snapshot")
-        old_coarse = predict(old_model, validation, root, device, batch_size, workers, old_config,
+        old_coarse = predict(old_model, validation, root, device, eval_batch, workers, old_config,
                              "Baseline coarse-only on real validation")
+        if val_frame_cache is None and (old_refiner is not None or refiner is not None):
+            val_frame_cache = _decode_phone_frames(validation)
         # The primary comparison must include each run's own refiner; coarse-only remains an ablation.
-        old_predictions = (refine_predictions(old_refiner, old_coarse, validation, root, device)
+        old_predictions = (refine_predictions(old_refiner, old_coarse, validation, root, device,
+                                              frame_cache=val_frame_cache)
                            if old_refiner is not None else old_coarse)
         # The refiner only needs a coarse quad, so it can also be measured on top of the old extractor.
-        old_refined = (refine_predictions(refiner, old_coarse, validation, root, device)
+        old_refined = (refine_predictions(refiner, old_coarse, validation, root, device,
+                                          frame_cache=val_frame_cache)
                        if refiner is not None else None)
-        new_with_old_refiner = (refine_predictions(old_refiner, coarse_calibration, validation, root, device)
+        new_with_old_refiner = (refine_predictions(old_refiner, coarse_calibration, validation, root, device,
+                                                   frame_cache=val_frame_cache)
                                 if old_refiner is not None else None)
         new_with_old_calibration = (calibration_report(new_with_old_refiner)
                                     if new_with_old_refiner is not None else None)
@@ -790,8 +830,13 @@ def evaluate(manifest: Path, checkpoint_path: Path, output: Path, device_name: s
                    ambiguity_threshold,
                    model=model, config=checkpoint, device=device)
     # All calibration/comparison decisions precede the locked-test prediction pass.
-    predictions = predict(model, test, root, device, batch_size, workers, checkpoint, "Locked real test",
-                          refiner=refiner)
+    coarse_test = predict(model, test, root, device, eval_batch, workers, checkpoint, "Locked real test")
+    if refiner is not None and test:
+        valid_test_ids = {item["sample_id"] for item in coarse_test if item["quad_valid"]}
+        test_frame_cache = _decode_phone_frames([item for item in test if item.sample_id in valid_test_ids])
+        predictions = refine_predictions(refiner, coarse_test, test, root, device, frame_cache=test_frame_cache)
+    else:
+        predictions = coarse_test
     metrics = summarize(predictions, threshold, ambiguity_threshold)
     # Per condition tag (a photo with several tags counts under each); untagged photos are "unlabeled".
     conditions = {}

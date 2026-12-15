@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -357,45 +358,77 @@ def _decode_one(corner_logits: Tensor, offsets: Tensor, mask_logits: Tensor,
     # so a plateau cannot consume the eight-corner candidate budget.
     scores, indices = torch.topk(suppressed.flatten(), min(TOP_K_CORNERS * 4, suppressed.numel()))
     height, width = probability.shape
+    # Transfer outputs to CPU once per sample instead of syncing per peak inside the loop.
+    scores_cpu = scores.detach().cpu().tolist()
+    indices_cpu = indices.detach().cpu().tolist()
+    offsets_cpu = offsets.detach().clamp(-offset_range, offset_range).cpu().numpy()
+    binary_mask = mask_logits.sigmoid()[0].detach().cpu().numpy() >= MASK_THRESHOLD
+    mask_sum = int(binary_mask.sum())
+    orientation_scores = orientation_logits.detach().float().log_softmax(0).cpu()
+    role_log_probabilities = (semantic_corner_logits.detach().float().log_softmax(0).cpu()
+                              if semantic_corner_logits is not None else None)
+    role_probability = (semantic_corner_logits.detach().float().softmax(0).cpu()
+                        if semantic_corner_logits is not None else None)
+
     peaks = []
-    for score, index in zip(scores.cpu().tolist(), indices.cpu().tolist()):
+    inv_w = 1.0 / (width - 1)
+    inv_h = 1.0 / (height - 1)
+    for score, index in zip(scores_cpu, indices_cpu):
         if score < MINIMUM_CORNER_PEAK:
             continue
         y, x = divmod(index, width)
         if any(max(abs(x - peak_x), abs(y - peak_y)) <= 2 for _, _, peak_x, peak_y in peaks):
             continue
-        offset = offsets[:, y, x].detach().clamp(-offset_range, offset_range).cpu().tolist()
-        peaks.append(([float(np.clip((x + offset[0]) / (width - 1), 0., 1.)),
-                       float(np.clip((y + offset[1]) / (height - 1), 0., 1.))],
-                      float(score), x, y))
+        ox, oy = float(offsets_cpu[0, y, x]), float(offsets_cpu[1, y, x])
+        px = min(1.0, max(0.0, (x + ox) * inv_w))
+        py = min(1.0, max(0.0, (y + oy) * inv_h))
+        peaks.append(([px, py], float(score), x, y))
         if len(peaks) == TOP_K_CORNERS:
             break
-    binary_mask = mask_logits.sigmoid()[0].detach().cpu().numpy() >= MASK_THRESHOLD
+
     candidates: list[GeometryCandidate] = []
-    for combination in itertools.combinations(peaks, 4):
-        unordered = np.asarray([item[0] for item in combination], dtype=np.float64)
-        order = _screen_clockwise_indices(unordered, corner_anchor_policy)
-        points = unordered[order]
-        if not _valid_quad(points):
-            continue
-        polygon = _polygon_mask(points, width, height)
-        union = np.logical_or(binary_mask, polygon).sum()
-        iou = float(np.logical_and(binary_mask, polygon).sum() / union) if union else 0.
-        if iou < MINIMUM_MASK_IOU:
-            continue
-        confidences = [combination[index][1] for index in order]
-        cells = [(combination[index][2], combination[index][3]) for index in order]
-        score = float(np.mean(np.log(np.maximum(confidences, 1e-8))) + 2 * iou)
-        candidates.append(GeometryCandidate(points.tolist(), confidences, cells, score, iou))
+    if mask_sum > 0 and len(peaks) >= 4:
+        coords_x = np.arange(width, dtype=np.float64) * inv_w
+        coords_y = np.arange(height, dtype=np.float64) * inv_h
+        for combination in itertools.combinations(peaks, 4):
+            unordered = np.asarray([item[0] for item in combination], dtype=np.float64)
+            order = _screen_clockwise_indices(unordered, corner_anchor_policy)
+            points = unordered[order]
+            if not _valid_quad(points):
+                continue
+            # Vectorized bbox-restricted half-plane IoU (replaces per-candidate PIL ImageDraw.polygon).
+            x0 = max(0, int(math.floor((float(points[:, 0].min()) - 1e-4) * (width - 1))))
+            x1 = min(width - 1, int(math.ceil((float(points[:, 0].max()) + 1e-4) * (width - 1))))
+            y0 = max(0, int(math.floor((float(points[:, 1].min()) - 1e-4) * (height - 1))))
+            y1 = min(height - 1, int(math.ceil((float(points[:, 1].max()) + 1e-4) * (height - 1))))
+            gx = coords_x[x0 : x1 + 1]
+            gy = coords_y[y0 : y1 + 1]
+            pos = np.ones((len(gy), len(gx)), dtype=np.bool_)
+            neg = np.ones((len(gy), len(gx)), dtype=np.bool_)
+            for edge_i in range(4):
+                ax, ay = float(points[edge_i, 0]), float(points[edge_i, 1])
+                bx, by = float(points[(edge_i + 1) & 3, 0]), float(points[(edge_i + 1) & 3, 1])
+                cross = ((bx - ax) * (gy - ay))[:, None] - ((by - ay) * (gx - ax))[None, :]
+                pos &= cross >= -1e-6
+                neg &= cross <= 1e-6
+            polygon = pos | neg
+            poly_sum = int(polygon.sum())
+            inter = int((binary_mask[y0 : y1 + 1, x0 : x1 + 1] & polygon).sum())
+            union = mask_sum + poly_sum - inter
+            iou = float(inter / union) if union else 0.0
+            if iou < MINIMUM_MASK_IOU:
+                continue
+            confidences = [combination[index][1] for index in order]
+            cells = [(combination[index][2], combination[index][3]) for index in order]
+            score = float(np.mean(np.log(np.maximum(confidences, 1e-8))) + 2 * iou)
+            candidates.append(GeometryCandidate(points.tolist(), confidences, cells, score, iou))
     candidates.sort(key=lambda item: item.score, reverse=True)
-    orientation_scores = orientation_logits.detach().float().log_softmax(0).cpu()
     global_orientation = int(orientation_scores.argmax())
     semantic_margin = 1e9
     semantic_corner_scores = None
     if candidates:
         selected = candidates[0]
-        if semantic_corner_logits is not None:
-            role_log_probabilities = semantic_corner_logits.detach().float().log_softmax(0).cpu()
+        if role_log_probabilities is not None and role_probability is not None:
             semantic_scores = []
             for orientation in range(4):
                 local = [role_log_probabilities[(index - orientation) % 4, y, x]
@@ -409,7 +442,6 @@ def _decode_one(corner_logits: Tensor, offsets: Tensor, mask_logits: Tensor,
             ranked = semantic_scores.sort(descending=True).values
             semantic_margin = float(ranked[0] - ranked[1])
             orientation_probability = float(semantic_scores.softmax(0)[orientation])
-            role_probability = semantic_corner_logits.detach().float().softmax(0).cpu()
             semantic_corner_scores = [float(role_probability[(index - orientation) % 4, y, x])
                                       for index, (x, y) in enumerate(selected.peak_cells)]
         else:

@@ -924,7 +924,7 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
     passed = False
     for step in range(start, max_updates + 1):
         if step == start or step % 50 == 0 or step == max_updates:
-            predictions = predict(model, selected, root, device, batch_size, 0, config, phone=False)
+            predictions = predict(model, selected, root, device, batch_size, 0, config, loader=batches, phone=False)
             metrics = summarize(predictions)
             outline = summarize(_outline_only(predictions, selected))
             passed = ((outline["mean_corner_error"] or 0) <= .015 and (outline["all_four_within_4_percent"] or 0) >= .95
@@ -952,7 +952,7 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
         history.append({"update": step + 1, "amp_overflow_retries": retries, "loss_scale": scaler.get_scale(),
                         "loss": float(loss), **{key: float(value) for key, value in parts.items()}})
     loaded_config, loaded = _load_model(last, device)
-    reloaded_predictions = predict(loaded, selected, root, device, batch_size, 0, loaded_config, phone=False)
+    reloaded_predictions = predict(loaded, selected, root, device, batch_size, 0, loaded_config, loader=batches, phone=False)
     parity = all(np.allclose([v for point in before["corners"] for v in point.values()],
                              [v for point in after["corners"] for v in point.values()], atol=1e-6)
                  and abs(before["presence_probability"] - after["presence_probability"]) <= 1e-6

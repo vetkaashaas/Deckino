@@ -242,7 +242,10 @@ impl IdentityProductionWorkflowService {
         let index_root = artifact_root.join("index");
         let existing_checkpoint = paths.artifact_root(Self::EXISTING_MODEL_VERSION).join("best.pt");
         if !is_complete(&state, "evidence_index") && !is_complete(&state, "evidence_evaluate") {
-            state.bootstrap_training_required = Self::requires_bootstrap_training(&existing_checkpoint);
+            // Check the prior checkpoint's augmentation recipe up front so an older-recipe model skips
+            // the expensive evidence_index + evidence_evaluate passes immediately.
+            state.bootstrap_training_required = Self::requires_bootstrap_training(&existing_checkpoint)
+                || self.trained_with_other_recipe(Self::EXISTING_MODEL_VERSION)?;
             self.save_state(&state)?;
         }
 
@@ -432,6 +435,10 @@ impl IdentityProductionWorkflowService {
                     .await?;
                 state.logs.push(build.log_path);
                 let report_path = artifact_root.join("retrieval-report.json");
+                let eval_checkpoint = {
+                    let compact = artifact_root.join("embedding.pt");
+                    if compact.is_file() { compact } else { checkpoint.clone() }
+                };
                 let evaluate = self
                     .run_cli(
                         cli![
@@ -439,7 +446,7 @@ impl IdentityProductionWorkflowService {
                             "--manifest",
                             manifest,
                             "--checkpoint",
-                            checkpoint,
+                            eval_checkpoint,
                             "--index-root",
                             index_root,
                             "--output",
@@ -477,12 +484,19 @@ impl IdentityProductionWorkflowService {
                 let sample = self.read_known_sample(&state.dataset_version)?;
                 state.expected_oracle_id = Some(sample.oracle_id.clone());
                 state.expected_card_name = Some(sample.card_name.clone());
-                let checkpoint = state.selected_checkpoint_path.clone().unwrap_or_else(|| {
-                    if trained_checkpoint.is_file() { trained_checkpoint.clone() } else { existing_checkpoint.clone() }
-                });
+                let compact_embedding = artifact_root.join("embedding.pt");
+                let checkpoint = if compact_embedding.is_file() {
+                    compact_embedding
+                } else {
+                    state.selected_checkpoint_path.clone().unwrap_or_else(|| {
+                        if trained_checkpoint.is_file() { trained_checkpoint.clone() } else { existing_checkpoint.clone() }
+                    })
+                };
                 ensure_file(&checkpoint, "selected recognition checkpoint")?;
                 let thresholds = artifact_root.join("artwork-thresholds.json");
-                let known = self
+                let negative_image = self.write_negative_image(&model_version)?;
+                // Check both known card and generated non-card in a single Python process (1 index load & SHA-256 verify).
+                let recognized = self
                     .run_cli(
                         cli![
                             "recognize-index",
@@ -492,30 +506,6 @@ impl IdentityProductionWorkflowService {
                             index_root,
                             "--image",
                             sample.image_path,
-                            "--thresholds",
-                            thresholds,
-                            "--device",
-                            "cuda",
-                            "--cuda-device-index",
-                            state.gpu_index,
-                        ],
-                        &format!("{model_version}-recognize-known"),
-                        on_line,
-                        cancel,
-                    )
-                    .await?;
-                state.logs.push(known.log_path.clone());
-                let recognition = required_event(&known, "prototype_recognition")?;
-                state.known_recognition = Some(recognition.clone());
-                let negative_image = self.write_negative_image(&model_version)?;
-                let negative = self
-                    .run_cli(
-                        cli![
-                            "recognize-index",
-                            "--checkpoint",
-                            checkpoint,
-                            "--index-root",
-                            index_root,
                             "--image",
                             negative_image,
                             "--thresholds",
@@ -525,13 +515,27 @@ impl IdentityProductionWorkflowService {
                             "--cuda-device-index",
                             state.gpu_index,
                         ],
-                        &format!("{model_version}-recognize-negative"),
+                        &format!("{model_version}-recognize"),
                         on_line,
                         cancel,
                     )
                     .await?;
-                state.logs.push(negative.log_path.clone());
-                state.negative_diagnostic = Some(required_event(&negative, "prototype_recognition")?);
+                state.logs.push(recognized.log_path.clone());
+                let rec_events: Vec<&Value> = recognized
+                    .events
+                    .iter()
+                    .filter(|event| event.get("event").and_then(Value::as_str) == Some("prototype_recognition"))
+                    .collect();
+                let recognition = (*rec_events
+                    .first()
+                    .ok_or_else(|| invalid("Python command did not emit required prototype_recognition event."))?)
+                .clone();
+                let negative_rec = (*rec_events
+                    .get(1)
+                    .ok_or_else(|| invalid("Python command did not emit negative prototype_recognition event."))?)
+                .clone();
+                state.known_recognition = Some(recognition.clone());
+                state.negative_diagnostic = Some(negative_rec);
                 state.known_recognition_passed = !get_bool(property(&recognition, "rejected")?)?
                     && get_string(property(&recognition, "oracle_id")?)?.as_deref() == Some(sample.oracle_id.as_str());
                 Ok(if state.known_recognition_passed {
@@ -550,12 +554,16 @@ impl IdentityProductionWorkflowService {
             self.finish(&mut state, "recognize", outcome, on_progress)?;
         }
 
-        let mut provisional_zip: Option<PathBuf> = None;
+        // Write the final report before exporting so we create and SHA-256 verify the bundle once instead of twice.
+        let completed_utc = state.completed_utc.unwrap_or_else(Utc::now);
         if self.begin(&mut state, "export", "Creating the schema-v5 checksummed result bundle…", on_progress)? {
             let outcome = stage(async {
-                self.write_report(&state, false)?;
+                let mut report_state = state.clone();
+                report_state.completed = true;
+                report_state.completed_utc = Some(completed_utc);
+                report_state.qualified = report_state.qualified && report_state.known_recognition_passed;
+                self.write_report(&report_state, true)?;
                 let zip = self.exporter.export_artwork_identity(&model_version, cancel).await?;
-                provisional_zip = Some(zip.clone());
                 state.export_path = Some(zip.clone());
                 Ok(StageCompletion::passed(format!("Created {}.", file_name(&zip))))
             })
@@ -574,19 +582,10 @@ impl IdentityProductionWorkflowService {
         }
 
         state.completed = true;
-        state.completed_utc = Some(Utc::now());
+        state.completed_utc = Some(completed_utc);
         state.qualified = state.qualified && state.known_recognition_passed;
         self.write_report(&state, true)?;
-        let final_zip = self.exporter.export_artwork_identity(&model_version, cancel).await?;
-        self.exporter.verify_identity(&final_zip, cancel).await?;
-        state.export_path = Some(final_zip.clone());
         self.save_state(&state)?;
-        if let Some(provisional) = provisional_zip
-            && !eq_ignore_case(&provisional.to_string_lossy(), &final_zip.to_string_lossy())
-            && provisional.is_file()
-        {
-            std::fs::remove_file(&provisional)?;
-        }
         Ok(to_snapshot(&state))
     }
 
@@ -1039,12 +1038,6 @@ fn last_epoch(result: &PythonRunResult) -> Result<Option<i32>> {
     last_event(&result.events, "artwork_epoch_completed").map(|event| get_i32(property(event, "epoch")?)).transpose()
 }
 
-fn required_event(result: &PythonRunResult, event_name: &str) -> Result<Value> {
-    last_event(&result.events, event_name)
-        .cloned()
-        .ok_or_else(|| invalid(format!("Python command did not emit required {event_name} event.")))
-}
-
 fn ensure_file(path: &Path, description: &str) -> Result<()> {
     if !path.is_file() {
         return Err(inconsistent(&format!("Recorded {description} is missing.")));
@@ -1067,7 +1060,7 @@ fn inconsistent(detail: &str) -> anyhow::Error {
     ))
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case", default)]
 struct PersistedProductionStage {
     id: String,
@@ -1077,7 +1070,7 @@ struct PersistedProductionStage {
 }
 
 /// The run's state file, snake_case on disk (the C# JsonNamingPolicy.SnakeCaseLower).
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", default)]
 struct ProductionState {
     schema_version: i32,

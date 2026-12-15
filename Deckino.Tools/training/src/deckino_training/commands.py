@@ -176,8 +176,11 @@ def accelerator_smoke(
     from .camera_augmentation import CameraDegradation
 
     if metadata.get("schema_version") == ARTWORK_MANIFEST_SCHEMA_VERSION:
-        artwork_records, _ = read_artwork_manifest(manifest_path)
-        class_count = len({record.artwork_id for record in artwork_records})
+        if metadata.get("artworks"):
+            class_count = int(metadata["artworks"])
+        else:
+            artwork_records, _ = read_artwork_manifest(manifest_path)
+            class_count = len({record.artwork_id for record in artwork_records})
     else:
         records, _ = validate_manifest(manifest_path)
         class_count = len({record.oracle_id for record in records})

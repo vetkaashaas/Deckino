@@ -41,7 +41,7 @@ from .artwork_mobile import _homography
 from .camera_augmentation import CameraDegradation
 from .events import emit
 from .extraction_phone import phone_frame
-from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork
+from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork, enable_cuda_tf32, hardlink_or_copy
 
 SET_SCHEMA_VERSION = 1
 # The whole card as the network sees it (width, height): ~1.4 px of input per rectified-card pixel, so the set
@@ -89,7 +89,22 @@ def _hash(value: str) -> int:
     return int(hashlib.sha256(value.encode("utf-8")).hexdigest()[:15], 16)
 
 
-def load_printing_faces(data_root: Path) -> tuple[list[PrintingFace], dict[str, int]]:
+def _existing_image_paths(data_root: Path) -> set[str]:
+    """Walk card-images/ and printing-images/ once via os.walk instead of ~80k NTFS is_file() syscalls."""
+    existing: set[str] = set()
+    for folder in ("card-images", "printing-images"):
+        root = data_root / folder
+        if not root.is_dir():
+            continue
+        for dirpath, _, filenames in os.walk(root):
+            rel_dir = os.path.relpath(dirpath, data_root).replace("\\", "/")
+            prefix = "" if rel_dir == "." else f"{rel_dir}/"
+            for name in filenames:
+                existing.add(f"{prefix}{name}".lower())
+    return existing
+
+
+def load_printing_faces(data_root: Path, check_files: bool = True) -> tuple[list[PrintingFace], dict[str, int]]:
     """Every downloaded face of an artwork with more than one paper printing, and what was left out."""
     connection = sqlite3.connect(f"{(data_root / 'deckino.db').resolve().as_uri()}?mode=ro", uri=True)
     try:
@@ -111,6 +126,7 @@ def load_printing_faces(data_root: Path) -> tuple[list[PrintingFace], dict[str, 
     groups: dict[str, list[tuple]] = defaultdict(list)
     for row in rows:
         groups[row[2]].append(row)
+    existing_paths = _existing_image_paths(data_root) if check_files else None
     faces: list[PrintingFace] = []
     report = {"not_downloaded": 0, "missing_file": 0}
     # A face in both tables (Scryfall Sync moved the artwork's card_images printing since Sync printings) is one class.
@@ -123,8 +139,13 @@ def load_printing_faces(data_root: Path) -> tuple[list[PrintingFace], dict[str, 
                 continue
             if status != "downloaded" or not path:
                 report["not_downloaded"] += 1
-            elif not (data_root / path).is_file():
-                report["missing_file"] += 1
+            elif existing_paths is not None:
+                norm_path = path.replace("\\", "/").lstrip("./").lower()
+                if norm_path not in existing_paths and not (data_root / path).is_file():
+                    report["missing_file"] += 1
+                else:
+                    faces.append(PrintingFace(printing.lower(), int(face), art, path, set_code, collector, name))
+                    seen.add(faces[-1].key)
             else:
                 faces.append(PrintingFace(printing.lower(), int(face), art, path, set_code, collector, name))
                 seen.add(faces[-1].key)
@@ -349,12 +370,35 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
          training_photos=len(photos), **excluded)
 
     device = _device(device_name, cuda_device_index)
+    enable_cuda_tf32(device)
     model = EmbeddingNetwork(EMBEDDING_DIM, pretrained=resume is None).to(device)
     head = ArcMarginProduct(EMBEDDING_DIM, len(faces)).to(device)
     groups = {art: index for index, art in enumerate(sorted({face.illustration_id for face in faces}))}
-    class_groups = torch.tensor([groups[face.illustration_id] for face in faces], device=device)
+    face_groups_cpu = [groups[face.illustration_id] for face in faces]
+    class_groups = torch.tensor(face_groups_cpu, device=device)
+    # Precompute compact artwork-member table so within-artwork cross-entropy runs on [B, ~12] instead of [B, 79,901].
+    art_members: list[list[int]] = [[] for _ in range(len(groups))]
+    face_pos_cpu = [0] * len(faces)
+    for face_idx, art_idx in enumerate(face_groups_cpu):
+        face_pos_cpu[face_idx] = len(art_members[art_idx])
+        art_members[art_idx].append(face_idx)
+    art_lengths_cpu = [len(members) for members in art_members]
+    max_art_size = max(art_lengths_cpu)
+    art_member_table = torch.zeros((len(groups), max_art_size), dtype=torch.long)
+    for art_idx, members in enumerate(art_members):
+        art_member_table[art_idx, :len(members)] = torch.tensor(members, dtype=torch.long)
+    art_member_table = art_member_table.to(device)
+    art_lengths = torch.tensor(art_lengths_cpu, dtype=torch.long, device=device)
+    face_pos_in_art = torch.tensor(face_pos_cpu, dtype=torch.long, device=device)
+    face_art_len_cpu = [art_lengths_cpu[art_idx] for art_idx in face_groups_cpu]
+    photo_max_art_len_cpu = (
+        [max(face_art_len_cpu[int(c)] for c in row) for row in photo_candidates.tolist()]
+        if photo_candidates is not None else []
+    )
+    if photo_candidates is not None:
+        photo_candidates = photo_candidates.to(device)
     optimizer = torch.optim.AdamW(list(model.parameters()) + list(head.parameters()), lr=learning_rate,
-                                  weight_decay=1e-4)
+                                  weight_decay=1e-4, fused=(device.type == "cuda"))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
     config = {"set_schema_version": SET_SCHEMA_VERSION, "model_version": model_version, "card_size": list(CARD_SIZE),
               "embedding_dim": EMBEDDING_DIM, "classes": len(faces), "batch_size": batch_size, "epochs": epochs,
@@ -368,6 +412,10 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         model.load_state_dict(checkpoint["model_state"])
         head.load_state_dict(checkpoint["head_state"])
         optimizer.load_state_dict(checkpoint["optimizer_state"])
+        for opt_state in optimizer.state.values():
+            for opt_key, opt_val in opt_state.items():
+                if isinstance(opt_val, Tensor):
+                    opt_state[opt_key] = opt_val.to(device)
         scheduler.load_state_dict(checkpoint["scheduler_state"])
         start_epoch, best_loss = int(checkpoint["completed_epoch"]), float(checkpoint["best_loss"])
         # Fresh randomness for the remaining epochs, not a replay of epoch 1's batches and augmentations.
@@ -383,10 +431,13 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     real_batches = None
     if photos:
         real_batches = _endless(DataLoader(PhotoPairDataset(photos), batch_size=real_pairs, shuffle=True,
-                                           num_workers=min(2, workers), drop_last=True,
-                                           persistent_workers=workers > 0))
+                                           num_workers=min(2, workers), pin_memory=device.type == "cuda",
+                                           drop_last=True, persistent_workers=workers > 0))
     degrade = CameraDegradation()
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    col_arange = torch.arange(max_art_size, device=device).unsqueeze(0)
 
     def save(path: Path, epoch: int) -> None:
         temporary = path.with_suffix(".tmp")
@@ -396,51 +447,71 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         temporary.replace(path)
 
     for epoch in range(start_epoch + 1, epochs + 1):
-        started, total, batches = time.monotonic(), 0.0, 0
+        started, batches = time.monotonic(), 0
+        running_loss = torch.zeros((), device=device)
         reported = started
         model.train()
         head.train()
-        for first, second, labels in loader:
-            images = [_normalize(degrade(torch.cat((first, second)).to(device, non_blocking=True)))]
-            labels = labels.to(device)
+        for first, second, labels_cpu in loader:
+            max_k = max(face_art_len_cpu[idx] for idx in labels_cpu.tolist())
+            # Transfer pinned tensors before concatenating on GPU so pin_memory stays async.
+            scan_u8 = torch.cat((first.to(device, non_blocking=True), second.to(device, non_blocking=True)))
+            images = [(degrade(scan_u8) - norm_mean) / norm_std]
+            labels = labels_cpu.to(device, non_blocking=True)
             labels = torch.cat((labels, labels))
             if real_batches is not None:
                 real_first, real_second, photo_indices = next(real_batches)
-                images.append(torch.cat((real_first, real_second)).to(device, non_blocking=True))
+                for p_idx in photo_indices.tolist():
+                    p_len = photo_max_art_len_cpu[p_idx]
+                    if p_len > max_k:
+                        max_k = p_len
+                images.append(torch.cat((real_first.to(device, non_blocking=True),
+                                         real_second.to(device, non_blocking=True))))
+            batch_images = torch.cat(images) if len(images) > 1 else images[0]
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
-                embeddings = model(torch.cat(images)).float()
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+                embeddings = model(batch_images)
+            embeddings_f32 = embeddings.float()
             if real_batches is not None:
-                labels = torch.cat((labels, _real_targets(embeddings[labels.shape[0]:].detach(),
-                                                          photo_candidates[photo_indices].to(device),
+                photo_indices_gpu = photo_indices.to(device, non_blocking=True)
+                labels = torch.cat((labels, _real_targets(embeddings_f32[labels.shape[0]:].detach(),
+                                                          photo_candidates[photo_indices_gpu],
                                                           head.weight.detach())))
-            logits = head(embeddings, labels)
-            # The task itself: pick the right printing among the artwork's printings only.
-            same_artwork = class_groups.unsqueeze(0) == class_groups[labels].unsqueeze(1)
-            loss = (nn.functional.cross_entropy(logits, labels)
-                    + nn.functional.cross_entropy(logits.masked_fill(~same_artwork, -torch.inf), labels)
-                    + 0.2 * _supervised_contrastive_loss(embeddings, labels, 0.07))
+            # Run F.linear in FP16 under autocast (never BF16!) while ArcMarginProduct keeps norm & target phi in FP32.
+            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+                logits = head(embeddings_f32, labels)
+                global_loss = nn.functional.cross_entropy(logits, labels)
+            # The task itself: pick the right printing among the artwork's printings only (gathered [B, max_k] vs [B, 79,901]).
+            batch_arts = class_groups[labels]
+            cand_idx = art_member_table[batch_arts, :max_k]
+            valid = col_arange[:, :max_k] < art_lengths[batch_arts].unsqueeze(1)
+            group_logits = logits.gather(1, cand_idx).float().masked_fill(~valid, -torch.inf)
+            artwork_loss = nn.functional.cross_entropy(group_logits, face_pos_in_art[labels])
+            loss = (global_loss.float()
+                    + artwork_loss
+                    + 0.2 * _supervised_contrastive_loss(embeddings_f32, labels, 0.07))
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-            total += float(loss.detach())
+            running_loss = running_loss + loss.detach()
             batches += 1
             # An epoch is thousands of batches (the first also caches every reference image): say it's moving.
             if time.monotonic() - reported >= 10:
                 reported = time.monotonic()
                 emit("set_training_progress", epoch=epoch, epochs=epochs, batch=batches, batches=len(loader),
-                     loss=total / batches)
+                     loss=float(running_loss.item()) / batches)
         scheduler.step()
-        epoch_loss = total / max(1, batches)
+        epoch_loss = float(running_loss.item()) / max(1, batches)
         if not math.isfinite(epoch_loss):
             raise ValueError(f"Training diverged in epoch {epoch} (loss {epoch_loss}): resume from the last checkpoint "
                              "or start a new run with a lower learning rate")
         improved = epoch_loss < best_loss - 1e-5
         if improved:
             best_loss = epoch_loss
-        save(output / "last.pt", epoch)
+        last_path = output / "last.pt"
+        save(last_path, epoch)
         if improved:
-            save(output / "best.pt", epoch)
+            hardlink_or_copy(last_path, output / "best.pt")
         emit("set_epoch_completed", epoch=epoch, epochs=epochs, loss=epoch_loss,
              elapsed_seconds=round(time.monotonic() - started, 1))
     return {"model_version": model_version, "best_loss": best_loss}
@@ -478,15 +549,61 @@ class _SeededScanViews(Dataset[Tensor]):
         return TF.pil_to_tensor(_scan_view(_reference(self.data_root, face), rng))
 
 
+class _EvalScanPairDataset(Dataset[tuple[Tensor, Tensor]]):
+    """Single-pass evaluation dataset: opens each cached reference scan once to emit both clean and seeded views."""
+
+    def __init__(self, data_root: Path, faces: Sequence[PrintingFace]) -> None:
+        self.data_root, self.faces = data_root, list(faces)
+
+    def __len__(self) -> int:
+        return len(self.faces)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, Tensor]:
+        face = self.faces[index]
+        ref = _reference(self.data_root, face)
+        clean = TF.pil_to_tensor(ref.resize(CARD_SIZE, Image.Resampling.BICUBIC))
+        rng = random.Random(_hash(f"test:{face.key}"))
+        seeded = TF.pil_to_tensor(_scan_view(ref, rng))
+        return clean, seeded
+
+
 @torch.inference_mode()
 def _embed(model: EmbeddingNetwork, dataset: Dataset, device: torch.device, batch_size: int, workers: int,
            degrade: CameraDegradation | None = None) -> Tensor:
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    eval_batch = max(batch_size, 256)
     vectors = []
-    for views in DataLoader(dataset, batch_size=batch_size, num_workers=workers):
-        views = views.to(device)
+    for views in DataLoader(dataset, batch_size=eval_batch, num_workers=workers,
+                            pin_memory=device.type == "cuda", prefetch_factor=2 if workers else None):
+        views = views.to(device, non_blocking=True)
         views = degrade(views) if degrade is not None else views.float() / 255
-        vectors.append(model(_normalize(views)).float().cpu())
-    return torch.cat(vectors)
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda" and degrade is not None):
+            vectors.append(model((views - norm_mean) / norm_std).float())
+    return torch.cat(vectors).cpu() if vectors else torch.empty((0, EMBEDDING_DIM))
+
+
+@torch.inference_mode()
+def _embed_eval_pairs(model: EmbeddingNetwork, data_root: Path, faces: Sequence[PrintingFace],
+                      device: torch.device, batch_size: int, workers: int,
+                      degrade: CameraDegradation) -> tuple[Tensor, Tensor]:
+    """Embed both clean references (FP32 for ONNX parity) and degraded synthetic queries in one DataLoader pass."""
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    eval_batch = max(batch_size, 256)
+    ref_chunks: list[Tensor] = []
+    query_chunks: list[Tensor] = []
+    loader = DataLoader(_EvalScanPairDataset(data_root, faces), batch_size=eval_batch, num_workers=workers,
+                        pin_memory=device.type == "cuda", prefetch_factor=2 if workers else None)
+    for clean_u8, seeded_u8 in loader:
+        clean = (clean_u8.to(device, non_blocking=True).float() / 255 - norm_mean) / norm_std
+        ref_chunks.append(model(clean).float())
+        degraded = (degrade(seeded_u8.to(device, non_blocking=True)) - norm_mean) / norm_std
+        with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+            query_chunks.append(model(degraded).float())
+    references = torch.cat(ref_chunks).cpu() if ref_chunks else torch.empty((0, EMBEDDING_DIM))
+    queries = torch.cat(query_chunks).cpu() if query_chunks else torch.empty((0, EMBEDDING_DIM))
+    return references, queries
 
 
 def _rank(query: Tensor, references: Tensor, candidates: Sequence[int], faces: Sequence[PrintingFace]) -> list[dict[str, Any]]:
@@ -509,7 +626,7 @@ def _real_scores(model: EmbeddingNetwork, photos: Sequence[SetPhoto], references
     for index, face in enumerate(faces):
         by_printing[face.printing_id].append(index)
         by_art[face.illustration_id].append(index)
-    results = []
+    eligible: list[tuple[SetPhoto, list[int]]] = []
     for photo in photos:
         if photo.printing_id not in by_printing:
             continue
@@ -518,14 +635,25 @@ def _real_scores(model: EmbeddingNetwork, photos: Sequence[SetPhoto], references
         # Only its own printing left (the others' images gone): nothing to tell apart, as in the synthetic scores.
         if len({faces[index].printing_id for index in candidates}) < 2:
             continue
-        with Image.open(photo.image_path) as source:
-            card = photo_card(source.convert("RGB"), photo.corners)
+        eligible.append((photo, candidates))
+    results = []
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    for start in range(0, len(eligible), 64):
+        chunk = eligible[start : start + 64]
+        tensors = []
+        for photo, _ in chunk:
+            with Image.open(photo.image_path) as source:
+                card = photo_card(source.convert("RGB"), photo.corners)
+            tensors.append(TF.pil_to_tensor(card))
+        batch_u8 = torch.stack(tensors).to(device, non_blocking=True)
         with torch.inference_mode():
-            query = model(_normalize(TF.to_tensor(card).unsqueeze(0).to(device))).float().cpu()[0]
-        ranked = _rank(query, references, candidates, faces)
-        results.append({"image": photo.image_path.name, "printing_id": photo.printing_id,
-                        "predicted": ranked[0]["printing_id"], "confidence": ranked[0]["confidence"],
-                        "candidates": len(ranked), "correct": ranked[0]["printing_id"] == photo.printing_id})
+            queries = model((batch_u8.float() / 255 - norm_mean) / norm_std).float().cpu()
+        for (photo, candidates), query in zip(chunk, queries):
+            ranked = _rank(query, references, candidates, faces)
+            results.append({"image": photo.image_path.name, "printing_id": photo.printing_id,
+                            "predicted": ranked[0]["printing_id"], "confidence": ranked[0]["confidence"],
+                            "candidates": len(ranked), "correct": ranked[0]["printing_id"] == photo.printing_id})
     return _summary(results)
 
 
@@ -547,6 +675,7 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
     torch.manual_seed(20261129)
     random.seed(20261129)
     device = _device(device_name, cuda_device_index)
+    enable_cuda_tf32(device)
     model = _load_model(checkpoint, device)
     artifact_root = checkpoint.parent
     saved = json.loads((artifact_root / "printings.json").read_text(encoding="utf-8"))["printings"]
@@ -555,27 +684,46 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
     if not faces:
         raise ValueError("None of this run's printings are in the catalogue's downloaded images: run Scryfall Sync "
                          "again")
-    references = _embed(model, _CleanScans(data_root, faces), device, batch_size, workers)
-    np.save(artifact_root / "printing-embeddings.npy", references.numpy().astype(np.float16))
+    references, queries = _embed_eval_pairs(model, data_root, faces, device, batch_size, workers, CameraDegradation())
+    references_np = references.numpy()
+    np.save(artifact_root / "printing-embeddings.npy", references_np.astype(np.float16))
     _write_json(artifact_root / "printing-embeddings.json", {
         "set_schema_version": SET_SCHEMA_VERSION, "dtype": "float16", "dimension": int(references.shape[1]),
         "keys": [face.key for face in faces]})
     emit("set_references_embedded", faces=len(faces))
 
-    # Synthetic: one seeded camera view per scan, ranked among its artwork's printings.
-    queries = _embed(model, _SeededScanViews(data_root, faces), device, batch_size, workers, CameraDegradation())
+    # Synthetic: one seeded camera view per scan, ranked among its artwork's printings via per-artwork BLAS matmul.
+    queries_np = queries.numpy()
     by_art: dict[str, list[int]] = defaultdict(list)
     for index, face in enumerate(faces):
         by_art[face.illustration_id].append(index)
     synthetic = []
-    for index, face in enumerate(faces):
+    for members in by_art.values():
+        unique_printings = list(dict.fromkeys(faces[idx].printing_id for idx in members))
         # A group cut to one printing (the others' images gone) has nothing to tell apart.
-        if len({faces[other].printing_id for other in by_art[face.illustration_id]}) < 2:
+        if len(unique_printings) < 2:
             continue
-        ranked = _rank(queries[index], references, by_art[face.illustration_id], faces)
-        synthetic.append({"image": face.key, "printing_id": face.printing_id, "predicted": ranked[0]["printing_id"],
-                          "confidence": ranked[0]["confidence"], "candidates": len(ranked),
-                          "correct": ranked[0]["printing_id"] == face.printing_id})
+        p_to_col = {printing: col for col, printing in enumerate(unique_printings)}
+        member_cols = [p_to_col[faces[idx].printing_id] for idx in members]
+        sim = queries_np[members] @ references_np[members].T  # [K, K] float32
+        n_printings = len(unique_printings)
+        # Collapse multi-face printings to their max face score.
+        if n_printings == len(members):
+            printing_scores = sim
+        else:
+            printing_scores = np.full((len(members), n_printings), -np.inf, dtype=np.float32)
+            for j, col in enumerate(member_cols):
+                np.maximum(printing_scores[:, col], sim[:, j], out=printing_scores[:, col])
+        best_cols = printing_scores.argmax(axis=1)
+        max_scores = printing_scores[np.arange(len(members)), best_cols]
+        weights = np.exp(CONFIDENCE_SCALE * (printing_scores - max_scores[:, None]))
+        confidences = weights[np.arange(len(members)), best_cols] / weights.sum(axis=1)
+        for row_i, face_idx in enumerate(members):
+            face = faces[face_idx]
+            predicted = unique_printings[int(best_cols[row_i])]
+            synthetic.append({"image": face.key, "printing_id": face.printing_id, "predicted": predicted,
+                              "confidence": round(float(confidences[row_i]), 4), "candidates": n_printings,
+                              "correct": predicted == face.printing_id})
     imports = data_root / "training" / "camera" / "imports"
     validation = [photo for photo in (load_set_photos(imports) if imports.is_dir() else [])
                   if _is_validation(photo, imports)]
@@ -678,7 +826,7 @@ def score_set_benchmark(training_root: Path, version: str, output: Path,
     arts_of: dict[str, set[str]] = defaultdict(set)
     printings_of: dict[str, set[str]] = defaultdict(set)
     described: dict[str, PrintingFace] = {}
-    for face in load_printing_faces(training_root.parent)[0]:
+    for face in load_printing_faces(training_root.parent, check_files=False)[0]:
         arts_of[face.printing_id].add(face.illustration_id)
         printings_of[face.illustration_id].add(face.printing_id)
         described.setdefault(face.printing_id, face)

@@ -9,6 +9,7 @@ import random
 import sqlite3
 import time
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -34,6 +35,8 @@ from .model import (
     build_train_transform,
     camera_framing,
     crop_card_art,
+    enable_cuda_tf32,
+    hardlink_or_copy,
 )
 
 # v5: references are Scryfall's full-card image of each face, cut with the phone's recognition box.
@@ -150,15 +153,33 @@ def prepare_artwork_dataset(data_root: Path, dataset_version: str) -> dict[str, 
     artwork_oracles: dict[str, set[str]] = defaultdict(set)
     artwork_names: dict[str, dict[str, str]] = defaultdict(dict)
     from .artwork_real_photos import face_artwork_id
-    for index, row in enumerate(rows, start=1):
-        source = data_root / row["file_path"]
+    # Deduplicate paths and verify images concurrently (libjpeg header verify releases the GIL),
+    # then aggregate in exact SQL row order for deterministic manifest & conflict resolution.
+    unique_paths = list(dict.fromkeys(row["file_path"] for row in rows))
+
+    def _check_path(relative_path: str) -> tuple[str, str]:
+        source = data_root / relative_path
         if not source.is_file():
-            excluded_missing += 1
-            continue
+            return relative_path, "missing"
         try:
             with Image.open(source) as image:
                 image.verify()
         except (OSError, UnidentifiedImageError):
+            return relative_path, "corrupt"
+        return relative_path, "ok"
+
+    if len(unique_paths) > 8:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            path_status = dict(pool.map(_check_path, unique_paths))
+    else:
+        path_status = dict(_check_path(path) for path in unique_paths)
+
+    for index, row in enumerate(rows, start=1):
+        status = path_status[row["file_path"]]
+        if status == "missing":
+            excluded_missing += 1
+            continue
+        if status == "corrupt":
             excluded_corrupt += 1
             continue
         artwork_id = face_artwork_id(row["illustration_id"], row["scryfall_id"], row["face_index"])
@@ -319,8 +340,7 @@ def _reference(root: Path, record: ArtworkRecord) -> Image.Image:
     return image
 
 
-def _view(image: Image.Image, profile: str, seed: int) -> Tensor:
-    image = image.convert("RGB").resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+def _view_image_from_resized(image: Image.Image, profile: str, seed: int) -> Image.Image:
     if profile != "clean":
         rng = random.Random(seed)
         strength = {"mild": 0.45, "medium": 0.8, "severe": 1.25}[profile]
@@ -332,17 +352,27 @@ def _view(image: Image.Image, profile: str, seed: int) -> Tensor:
         angle = rng.uniform(-3.0, 3.0) * strength
         image = image.rotate(angle, resample=Image.Resampling.BICUBIC)
         if rng.random() < 0.55:
-            overlay = Image.new("RGB", image.size, "white")
             band = max(2, int(IMAGE_SIZE * rng.uniform(0.03, 0.10) * strength))
             left = rng.randrange(-band, IMAGE_SIZE)
-            mask = Image.new("L", image.size, 0)
             opacity = int(255 * rng.uniform(0.08, 0.25))
-            ImageDraw.Draw(mask).rectangle(
-                (max(0, left), 0, min(IMAGE_SIZE, left + band), IMAGE_SIZE),
-                fill=opacity,
-            )
-            image = Image.composite(overlay, image, mask)
-    tensor = TF.to_tensor(image)
+            x0, x1 = max(0, left), min(IMAGE_SIZE, left + band)
+            if x1 > x0:
+                strip_w = x1 - x0
+                strip = image.crop((x0, 0, x1, IMAGE_SIZE))
+                blended = Image.composite(
+                    Image.new("RGB", (strip_w, IMAGE_SIZE), "white"),
+                    strip,
+                    Image.new("L", (strip_w, IMAGE_SIZE), opacity),
+                )
+                image = image.copy()
+                image.paste(blended, (x0, 0))
+    return image
+
+
+def _view(image: Image.Image, profile: str, seed: int) -> Tensor:
+    resized = image.convert("RGB").resize((IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC)
+    processed = _view_image_from_resized(resized, profile, seed)
+    tensor = TF.to_tensor(processed)
     return TF.normalize(tensor, NORMALIZE_MEAN, NORMALIZE_STD)
 
 
@@ -359,6 +389,34 @@ class ArtworkViewDataset(Dataset[tuple[Tensor, int]]):
         record = self.records[index]
         tensor = _view(_reference(self.root, record), record.view_profile, record.view_seed)
         return tensor, self.oracle_indices[record.oracle_id]
+
+
+class _GroupedArtworkViewDataset(Dataset[tuple[Tensor, list[int]]]):
+    """Group evaluation views by source image so each artwork is opened and resized once instead of 4x,
+    returning compact uint8 tensors (4x less IPC)."""
+
+    def __init__(self, root: Path, groups: Sequence[list[tuple[int, ArtworkRecord]]]) -> None:
+        self.root = root
+        self.groups = list(groups)
+
+    def __len__(self) -> int:
+        return len(self.groups)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, list[int]]:
+        group = self.groups[index]
+        source = _reference(self.root, group[0][1])
+        resized = (source if source.mode == "RGB" else source.convert("RGB")).resize(
+            (IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC
+        )
+        views = [TF.pil_to_tensor(_view_image_from_resized(resized, rec.view_profile, rec.view_seed))
+                 for _, rec in group]
+        return torch.stack(views), [orig_idx for orig_idx, _ in group]
+
+
+def _collate_grouped_views(batch: list[tuple[Tensor, list[int]]]) -> tuple[Tensor, list[int]]:
+    tensors = torch.cat([item[0] for item in batch], dim=0)
+    indices = [idx for item in batch for idx in item[1]]
+    return tensors, indices
 
 
 def _load_embedding(checkpoint_path: Path, device: torch.device) -> tuple[dict[str, Any], EmbeddingNetwork]:
@@ -386,7 +444,7 @@ def _device(name: str, cuda_index: int | None) -> torch.device:
 
 
 class PrototypeViewsDataset(Dataset[Tensor]):
-    """A prototype's clean view and four mild ones, which its index vector averages."""
+    """A prototype's clean view and four mild ones, which its index vector averages (uint8 for 4x less IPC)."""
 
     def __init__(self, root: Path, records: Sequence[ArtworkRecord]) -> None:
         self.root = root
@@ -398,8 +456,13 @@ class PrototypeViewsDataset(Dataset[Tensor]):
     def __getitem__(self, index: int) -> Tensor:
         record = self.records[index]
         image = _reference(self.root, record)
-        views = [_view(image, "clean", record.view_seed)]
-        views.extend(_view(image, "mild", record.view_seed + offset) for offset in range(1, 5))
+        # Resize once per artwork instead of 5x (saves 211k bicubic resizes on 52.8k artworks).
+        resized = (image if image.mode == "RGB" else image.convert("RGB")).resize(
+            (IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC
+        )
+        views = [TF.pil_to_tensor(resized)]
+        views.extend(TF.pil_to_tensor(_view_image_from_resized(resized, "mild", record.view_seed + offset))
+                     for offset in range(1, 5))
         return torch.stack(views)
 
 
@@ -568,6 +631,7 @@ def train_artwork(
     records, root = read_artwork_manifest(manifest_path)
     prototypes = [item for item in records if item.role == "prototype"]
     device = _device(device_name, cuda_device_index)
+    enable_cuda_tf32(device)
     real_pairs = _real_pairs(batch_size)
     real_photos, real_candidates = (
         _real_training_photos(root, prototypes, artifacts_root / model_version / "real-photos.json",
@@ -578,7 +642,8 @@ def train_artwork(
     model = EmbeddingNetwork(embedding_dim, pretrained=pretrained).to(device)
     head = ArcMarginProduct(embedding_dim, len(prototypes)).to(device)
     optimizer = torch.optim.AdamW(
-        list(model.parameters()) + list(head.parameters()), lr=learning_rate, weight_decay=1e-4
+        list(model.parameters()) + list(head.parameters()), lr=learning_rate, weight_decay=1e-4,
+        fused=(device.type == "cuda"),
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     start_epoch = 0
@@ -669,41 +734,50 @@ def train_artwork(
         ))
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     degrade = None if augmentation == LEGACY_RECIPE else CameraDegradation()
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    if real_candidates is not None:
+        real_candidates = real_candidates.to(device)
     completed_epoch = start_epoch
     for epoch in range(start_epoch + 1, epochs + 1):
         started = time.monotonic()
         model.train()
         head.train()
-        total_loss = 0.0
+        total_loss = torch.zeros((), device=device)
         batches = 0
         for first, second, artwork_labels in loader:
-            views = [torch.cat((first, second)).to(device, non_blocking=True)]
+            # Transfer pinned tensors before concatenating on GPU so pin_memory stays async.
+            scan_views = torch.cat((first.to(device, non_blocking=True), second.to(device, non_blocking=True)))
             if degrade is not None:
-                views[0] = TF.normalize(degrade(views[0]), NORMALIZE_MEAN, NORMALIZE_STD)
+                scan_views = (degrade(scan_views) - norm_mean) / norm_std
+            views = [scan_views]
             if real_batches is not None:
                 real_first, real_second, photo_indices = next(real_batches)
-                views.append(torch.cat((real_first, real_second)).to(device, non_blocking=True))
-            images = torch.cat(views)
-            artwork_labels = artwork_labels.to(device)
+                views.append(torch.cat((real_first.to(device, non_blocking=True),
+                                        real_second.to(device, non_blocking=True))))
+            images = torch.cat(views) if len(views) > 1 else views[0]
+            artwork_labels = artwork_labels.to(device, non_blocking=True)
             labels = torch.cat((artwork_labels, artwork_labels))
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
                 embeddings = model(images)
+            embeddings_f32 = embeddings.float()
             if real_batches is not None:
+                photo_indices_gpu = photo_indices.to(device, non_blocking=True)
                 labels = torch.cat((labels, _real_targets(
-                    embeddings[labels.shape[0]:].detach().float(), real_candidates[photo_indices].to(device),
+                    embeddings_f32[labels.shape[0]:].detach(), real_candidates[photo_indices_gpu],
                     head.weight.detach())))
-            logits = head(embeddings.float(), labels)
+            logits = head(embeddings_f32, labels)
             arcface_loss = nn.functional.cross_entropy(logits, labels)
-            contrastive_loss = _supervised_contrastive_loss(embeddings.float(), labels, 0.07)
+            contrastive_loss = _supervised_contrastive_loss(embeddings_f32, labels, 0.07)
             loss = arcface_loss + 0.2 * contrastive_loss
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-            total_loss += float(loss.detach())
+            total_loss = total_loss + loss.detach()
             batches += 1
         scheduler.step()
-        epoch_loss = total_loss / max(1, batches)
+        epoch_loss = float(total_loss.item()) / max(1, batches)
         improved = epoch_loss < best_loss - 1e-5
         if improved:
             best_loss = epoch_loss
@@ -711,15 +785,13 @@ def train_artwork(
             epochs_without_improvement = 0
         else:
             epochs_without_improvement += 1
+        last_path = output / "last.pt"
         _save_artwork_checkpoint(
-            output / "last.pt", model, head, optimizer, scheduler, config, epoch, best_loss,
+            last_path, model, head, optimizer, scheduler, config, epoch, best_loss,
             best_epoch, epochs_without_improvement,
         )
         if improved:
-            _save_artwork_checkpoint(
-                output / "best.pt", model, head, optimizer, scheduler, config, epoch, best_loss,
-                best_epoch, epochs_without_improvement,
-            )
+            hardlink_or_copy(last_path, output / "best.pt")
         emit(
             "artwork_epoch_completed",
             epoch=epoch,
@@ -752,24 +824,24 @@ def build_index(
     records, root = read_artwork_manifest(manifest_path)
     prototypes = [item for item in records if item.role == "prototype"]
     device = _device(device_name, cuda_device_index)
+    enable_cuda_tf32(device)
     checkpoint, model = _load_embedding(checkpoint_path, device)
-    vectors: list[np.ndarray] = []
+    dim = int(checkpoint["config"]["embedding_dim"])
+    all_vectors = torch.empty((len(prototypes), dim), device=device, dtype=torch.float32)
     labels: list[dict[str, Any]] = []
-    # Workers prepare the views; each is seeded by its record, so the index is the same at any worker count. A
-    # batch is five float views per artwork (~190 MB at 64), so each worker keeps just one ready.
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    # Workers send compact uint8 views (~48 MB at batch 64 instead of 192 MB FP32), so prefetch_factor=2 fits easily.
     loader = DataLoader(PrototypeViewsDataset(root, prototypes), batch_size=batch_size, num_workers=workers,
-                        prefetch_factor=1 if workers else None, pin_memory=device.type == "cuda")
+                        prefetch_factor=2 if workers else None, pin_memory=device.type == "cuda")
     for batch_index, views in enumerate(loader):
         start = batch_index * batch_size
         batch_records = prototypes[start : start + batch_size]
-        images = views.flatten(0, 1)
-        embedded_chunks = [
-            model(images[offset : offset + batch_size].to(device))
-            for offset in range(0, images.shape[0], batch_size)
-        ]
-        embedded = torch.cat(embedded_chunks).reshape(len(batch_records), 5, -1).mean(dim=1)
-        embedded = torch.nn.functional.normalize(embedded, dim=1)
-        vectors.append(embedded.cpu().numpy().astype(np.float32))
+        count = len(batch_records)
+        images = views.flatten(0, 1).to(device, non_blocking=True)
+        images = (images.to(dtype=torch.float32) / 255.0 - norm_mean) / norm_std
+        embedded = model(images).reshape(count, 5, -1).mean(dim=1)
+        all_vectors[start : start + count] = torch.nn.functional.normalize(embedded, dim=1)
         labels.extend(
             {
                 "index": start + offset,
@@ -786,7 +858,7 @@ def build_index(
             for offset, item in enumerate(batch_records)
         )
         emit("index_progress", completed=min(start + batch_size, len(prototypes)), total=len(prototypes))
-    matrix = np.concatenate(vectors)
+    matrix = all_vectors.cpu().numpy().astype(np.float32, copy=False)
     output_root.mkdir(parents=True, exist_ok=True)
     vector_path = output_root / "index.f32"
     matrix.tofile(vector_path)
@@ -800,7 +872,7 @@ def build_index(
         "embedding_dimension": int(matrix.shape[1]),
         "dtype": "float32",
         "normalization": "l2",
-        "vectors_sha256": hashlib.sha256(vector_path.read_bytes()).hexdigest(),
+        "vectors_sha256": hashlib.sha256(memoryview(matrix).cast("B")).hexdigest(),
         "labels_sha256": hashlib.sha256(
             json.dumps(labels, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),
@@ -848,26 +920,56 @@ def _load_index(index_root: Path) -> tuple[dict[str, Any], list[dict[str, Any]],
 
 
 def _thresholds(scores: np.ndarray, margins: np.ndarray, correct: np.ndarray) -> dict[str, Any]:
+    score_grid = np.linspace(-0.2, 0.95, 116)
+    margin_grid = np.linspace(0.0, 0.30, 61)
+    n_samples = len(scores)
+    n_s, n_m = len(score_grid), len(margin_grid)
+    if n_samples == 0:
+        return {
+            "score_threshold": float(score_grid[-1]),
+            "margin_threshold": float(margin_grid[-1]),
+            "target_precision": STRICT_PRECISION,
+            "minimum_coverage": STRICT_COVERAGE,
+            "calibration_precision": 0.0,
+            "calibration_coverage": 0.0,
+            "qualified": False,
+        }
+    # Bin each sample into the highest (score_grid[i], margin_grid[j]) cell it qualifies for (>=),
+    # then a reverse 2D cumsum computes exact accepted & correct counts across all 7,076 threshold pairs in O(N).
+    s_bin = np.searchsorted(score_grid, scores, side="right") - 1
+    m_bin = np.searchsorted(margin_grid, margins, side="right") - 1
+    valid = (s_bin >= 0) & (m_bin >= 0)
+    total_hist = np.zeros((n_s, n_m), dtype=np.int64)
+    correct_hist = np.zeros((n_s, n_m), dtype=np.int64)
+    if valid.any():
+        np.add.at(total_hist, (s_bin[valid], m_bin[valid]), 1)
+        corr_valid = valid & correct.astype(bool)
+        if corr_valid.any():
+            np.add.at(correct_hist, (s_bin[corr_valid], m_bin[corr_valid]), 1)
+    accepted_counts = total_hist[::-1, ::-1].cumsum(axis=0).cumsum(axis=1)[::-1, ::-1]
+    correct_counts = correct_hist[::-1, ::-1].cumsum(axis=0).cumsum(axis=1)[::-1, ::-1]
+    coverages = accepted_counts / float(n_samples)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        precisions = np.where(accepted_counts > 0, correct_counts / accepted_counts, 0.0)
+
     best: tuple[float, float, float, float] | None = None
-    for score_threshold in np.linspace(-0.2, 0.95, 116):
-        for margin_threshold in np.linspace(0.0, 0.30, 61):
-            accepted = (scores >= score_threshold) & (margins >= margin_threshold)
-            coverage = float(accepted.mean())
-            precision = float(correct[accepted].mean()) if accepted.any() else 0.0
-            if precision >= STRICT_PRECISION and coverage >= STRICT_COVERAGE:
-                candidate = (coverage, precision, float(score_threshold), float(margin_threshold))
-                if best is None or candidate[:2] > best[:2]:
-                    best = candidate
-    if best is None:
-        candidates: list[tuple[float, float, float, float]] = []
-        for score_threshold in np.linspace(-0.2, 0.95, 116):
-            for margin_threshold in np.linspace(0.0, 0.30, 61):
-                accepted = (scores >= score_threshold) & (margins >= margin_threshold)
-                precision = float(correct[accepted].mean()) if accepted.any() else 0.0
-                candidates.append((precision, float(accepted.mean()), float(score_threshold), float(margin_threshold)))
-        precision, coverage, score_threshold, margin_threshold = max(candidates)
-    else:
+    qualified_mask = (precisions >= STRICT_PRECISION) & (coverages >= STRICT_COVERAGE)
+    if qualified_mask.any():
+        for i, j in zip(*np.nonzero(qualified_mask)):
+            candidate = (float(coverages[i, j]), float(precisions[i, j]),
+                         float(score_grid[i]), float(margin_grid[j]))
+            if best is None or candidate[:2] > best[:2]:
+                best = candidate
         coverage, precision, score_threshold, margin_threshold = best
+    else:
+        best_fallback: tuple[float, float, float, float] | None = None
+        for i in range(n_s):
+            for j in range(n_m):
+                candidate = (float(precisions[i, j]), float(coverages[i, j]),
+                             float(score_grid[i]), float(margin_grid[j]))
+                if best_fallback is None or candidate > best_fallback:
+                    best_fallback = candidate
+        precision, coverage, score_threshold, margin_threshold = best_fallback
     return {
         "score_threshold": score_threshold,
         "margin_threshold": margin_threshold,
@@ -890,80 +992,128 @@ def _predict(
     batch_size: int,
     workers: int = 0,
 ) -> list[dict[str, Any]]:
+    if not records:
+        return []
+    enable_cuda_tf32(device)
     oracle_ids = sorted({oracle_id for item in index_labels for oracle_id in item.get("oracle_ids", [item["oracle_id"]])})
     oracle_to_index = {value: index for index, value in enumerate(oracle_ids)}
-    expanded_prototypes = [
-        (prototype_index, oracle_to_index[oracle_id])
-        for prototype_index, item in enumerate(index_labels)
-        for oracle_id in item.get("oracle_ids", [item["oracle_id"]])
-    ]
-    expanded_prototype_indices = torch.tensor(
-        [item[0] for item in expanded_prototypes], device=device
-    )
-    prototype_oracles = torch.tensor([item[1] for item in expanded_prototypes], device=device)
-    oracle_prototype_indices = {
-        oracle_index: torch.nonzero(prototype_oracles == oracle_index, as_tuple=False).flatten()
-        for oracle_index in range(len(oracle_ids))
-    }
+    expanded_proto_cpu: list[int] = []
+    expanded_oracle_cpu: list[int] = []
+    oracle_to_expanded: list[list[int]] = [[] for _ in range(len(oracle_ids))]
+    for prototype_index, item in enumerate(index_labels):
+        for oracle_id in item.get("oracle_ids", [item["oracle_id"]]):
+            oracle_index = oracle_to_index[oracle_id]
+            exp_idx = len(expanded_proto_cpu)
+            expanded_proto_cpu.append(prototype_index)
+            expanded_oracle_cpu.append(oracle_index)
+            oracle_to_expanded[oracle_index].append(exp_idx)
+    expanded_prototype_indices = torch.tensor(expanded_proto_cpu, device=device)
+    prototype_oracles = torch.tensor(expanded_oracle_cpu, device=device)
     prototypes = torch.from_numpy(index_vectors).to(device)
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+
+    # Group views by artwork image so each image is opened and resized once instead of up to 4x.
+    grouped_map: dict[tuple[str, str], list[tuple[int, ArtworkRecord]]] = defaultdict(list)
+    for orig_idx, record in enumerate(records):
+        grouped_map[(record.input_kind, record.image_path)].append((orig_idx, record))
+    groups = list(grouped_map.values())
+    eval_batch_views = max(batch_size, 256)
+    avg_views_per_group = max(1, len(records) // max(1, len(groups)))
+    groups_per_batch = max(1, eval_batch_views // avg_views_per_group)
     # No worker processes for a set too small to need them (an empty one would still start them).
-    loader = DataLoader(ArtworkViewDataset(root, records, oracle_to_index), batch_size=batch_size,
-                        num_workers=min(workers, len(records)))
-    results: list[dict[str, Any]] = []
-    record_offset = 0
-    for images, actual in loader:
-        images = images.to(device)
+    num_workers = min(workers, len(groups))
+    loader = DataLoader(
+        _GroupedArtworkViewDataset(root, groups),
+        batch_size=groups_per_batch,
+        num_workers=num_workers,
+        collate_fn=_collate_grouped_views,
+        pin_memory=device.type == "cuda",
+        prefetch_factor=2 if num_workers else None,
+    )
+    results: list[dict[str, Any] | None] = [None] * len(records)
+    completed = 0
+    k_top = min(5, len(oracle_ids))
+    for images_u8, orig_indices in loader:
+        count = images_u8.shape[0]
+        images = (images_u8.to(device, non_blocking=True).to(dtype=torch.float32) / 255.0 - norm_mean) / norm_std
         query = model(images)
         similarities = query @ prototypes.T
         expanded_similarities = similarities[:, expanded_prototype_indices]
-        collapsed = torch.full(
-            (images.shape[0], len(oracle_ids)), -math.inf, device=device
-        )
+        collapsed = torch.full((count, len(oracle_ids)), -math.inf, device=device)
         collapsed.scatter_reduce_(
             1,
-            prototype_oracles.unsqueeze(0).expand(images.shape[0], -1),
+            prototype_oracles.unsqueeze(0).expand(count, -1),
             expanded_similarities,
             reduce="amax",
             include_self=True,
         )
-        values, indices = collapsed.topk(min(5, len(oracle_ids)), dim=1)
-        for row in range(images.shape[0]):
-            record = records[record_offset + row]
+        values, indices = collapsed.topk(k_top, dim=1)
+        # Single D2H transfer per batch instead of 4.23 million scalar GPU syncs!
+        values_cpu = values.cpu().tolist()
+        indices_cpu = indices.cpu().tolist()
+
+        # Gather winning prototype scores for multi-prototype oracles in ONE vectorized GPU lookup per batch.
+        multi_rows: list[int] = []
+        multi_cols: list[int] = []
+        multi_spans: dict[tuple[int, int], tuple[int, int, list[int]]] = {}
+        for row in range(count):
+            for rank in range(k_top):
+                oracle_index = indices_cpu[row][rank]
+                exp_list = oracle_to_expanded[oracle_index]
+                if len(exp_list) > 1:
+                    start_pos = len(multi_rows)
+                    multi_rows.extend([row] * len(exp_list))
+                    multi_cols.extend(exp_list)
+                    multi_spans[(row, rank)] = (start_pos, start_pos + len(exp_list), exp_list)
+        if multi_rows:
+            multi_scores = expanded_similarities[
+                torch.tensor(multi_rows, device=device),
+                torch.tensor(multi_cols, device=device),
+            ].cpu().tolist()
+        else:
+            multi_scores = []
+
+        for row in range(count):
+            orig_idx = orig_indices[row]
+            record = records[orig_idx]
             candidates: list[dict[str, Any]] = []
-            for rank in range(indices.shape[1]):
-                oracle_index = int(indices[row, rank])
-                expanded_indices = oracle_prototype_indices[oracle_index]
-                winning_offset = int(expanded_similarities[row, expanded_indices].argmax())
-                prototype_index = int(expanded_prototype_indices[expanded_indices[winning_offset]])
+            for rank in range(k_top):
+                oracle_index = indices_cpu[row][rank]
+                exp_list = oracle_to_expanded[oracle_index]
+                if len(exp_list) == 1:
+                    prototype_index = expanded_proto_cpu[exp_list[0]]
+                else:
+                    s_pos, e_pos, exp_list = multi_spans[(row, rank)]
+                    best_local = max(range(e_pos - s_pos), key=lambda offset: multi_scores[s_pos + offset])
+                    prototype_index = expanded_proto_cpu[exp_list[best_local]]
                 prototype_label = index_labels[prototype_index]
                 candidates.append(
                     {
                         "oracle_id": oracle_ids[oracle_index],
-                        "score": float(values[row, rank]),
+                        "score": float(values_cpu[row][rank]),
                         "artwork_id": prototype_label["artwork_id"],
                         "printing_id": prototype_label["printing_id"],
                         "card_name": prototype_label["card_name"],
                         "ambiguous_artwork": bool(prototype_label.get("ambiguous", False)),
                     }
                 )
-            results.append(
-                {
-                    "artwork_id": record.artwork_id,
-                    "actual_oracle_id": record.oracle_id,
-                    "category": record.category,
-                    "view_profile": record.view_profile,
-                    "predicted_oracle_id": candidates[0]["oracle_id"],
-                    "predicted_artwork_id": candidates[0]["artwork_id"],
-                    "predicted_printing_id": candidates[0]["printing_id"],
-                    "score": candidates[0]["score"],
-                    "margin": candidates[0]["score"] - candidates[1]["score"],
-                    "top5_correct": any(item["oracle_id"] == record.oracle_id for item in candidates),
-                    "candidates": candidates,
-                }
-            )
-        record_offset += images.shape[0]
-        emit("index_evaluation_progress", completed=record_offset, total=len(records))
-    return results
+            results[orig_idx] = {
+                "artwork_id": record.artwork_id,
+                "actual_oracle_id": record.oracle_id,
+                "category": record.category,
+                "view_profile": record.view_profile,
+                "predicted_oracle_id": candidates[0]["oracle_id"],
+                "predicted_artwork_id": candidates[0]["artwork_id"],
+                "predicted_printing_id": candidates[0]["printing_id"],
+                "score": candidates[0]["score"],
+                "margin": candidates[0]["score"] - candidates[1]["score"],
+                "top5_correct": any(item["oracle_id"] == record.oracle_id for item in candidates),
+                "candidates": candidates,
+            }
+        completed += count
+        emit("index_evaluation_progress", completed=completed, total=len(records))
+    return [item for item in results if item is not None]
 
 
 def _metrics(predictions: Sequence[dict[str, Any]], thresholds: dict[str, Any]) -> dict[str, Any]:
@@ -1006,14 +1156,19 @@ def evaluate_index(
     calibration_records = [item for item in records if item.role == "calibration"]
     test_records = [item for item in records if item.role == "test"]
     diagnostic_records = [item for item in records if item.role == "diagnostic"]
-    calibration_predictions = _predict(model, calibration_records, root, vectors, labels, device, batch_size, workers)
+    # Evaluate all three roles in a single grouped DataLoader pass (1 worker pool spawn, 1 image open/resize per artwork).
+    all_eval_records = calibration_records + test_records + diagnostic_records
+    all_predictions = _predict(model, all_eval_records, root, vectors, labels, device, batch_size, workers)
+    n_cal = len(calibration_records)
+    n_test = len(test_records)
+    calibration_predictions = all_predictions[:n_cal]
+    test_predictions = all_predictions[n_cal : n_cal + n_test]
+    diagnostic_predictions = all_predictions[n_cal + n_test :]
     thresholds = _thresholds(
         np.asarray([item["score"] for item in calibration_predictions]),
         np.asarray([item["margin"] for item in calibration_predictions]),
         np.asarray([item["actual_oracle_id"] == item["predicted_oracle_id"] for item in calibration_predictions]),
     )
-    test_predictions = _predict(model, test_records, root, vectors, labels, device, batch_size, workers)
-    diagnostic_predictions = _predict(model, diagnostic_records, root, vectors, labels, device, batch_size, workers)
     overall = _metrics(test_predictions, thresholds)
     groups: dict[str, Any] = {}
     oracle_counts = Counter(

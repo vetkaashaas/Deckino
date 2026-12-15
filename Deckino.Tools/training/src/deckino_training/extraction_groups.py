@@ -41,12 +41,19 @@ def assign_groups(groups: dict[str, dict[str, Any]], seed: int,
     unassigned = sorted((group for group in groups if group not in result), key=lambda group: (
         -vectors[group]["samples"], hashlib.sha256(f"{seed}:{group}".encode()).hexdigest()))
     required = splits if len(groups) >= 3 else splits[:2] if len(groups) == 2 else splits[:1]
+    remaining_label_groups = {
+        label: sum(1 for group in unassigned if vectors[group][label])
+        for label in ("positive", "negative")
+    }
     for index, group in enumerate(unassigned):
+        for label in ("positive", "negative"):
+            if vectors[group][label]:
+                remaining_label_groups[label] -= 1
         empty = [split for split in required if not assigned[split]["samples"]]
         choices = empty if len(unassigned) - index <= len(empty) else list(required)
         for label in ("positive", "negative"):
             if (not assigned["train"][label] and vectors[group][label]
-                    and not any(vectors[remaining][label] for remaining in unassigned[index + 1:])):
+                    and remaining_label_groups[label] == 0):
                 choices = ["train"]
         def score(split: str) -> float:
             return sum(

@@ -226,3 +226,24 @@ class TorchRefinerSession:
         if not all(torch.isfinite(value).all() for value in outputs.values()):
             raise RuntimeError("Corner refiner inference returned non-finite predictions")
         return [outputs[name].cpu().numpy() for name in output_names]
+
+    @torch.inference_mode()
+    def run_batch(self, frames_centered: Tensor, crop_affines: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Batched equivalent of run(): frames_centered is [B, 3, H, W] float32 (already - fill) on device,
+        crop_affines is [B, 4, 2, 3] float32. Returns (points [B, 4, 2], log_scale [B, 4]) on CPU."""
+        batch = frames_centered.shape[0]
+        affine = torch.from_numpy(crop_affines).to(self.device, non_blocking=True)
+        # [B, 4, side*side, 2] -> [B, side, 4*side, 2]
+        grids = (self.points[None, None] @ affine.transpose(-1, -2)).reshape(batch, 4, self.side, self.side, 2)
+        grid = grids.permute(0, 2, 1, 3, 4).reshape(batch, self.side, 4 * self.side, 2)
+        sampled = torch.nn.functional.grid_sample(frames_centered, grid, mode="bicubic",
+                                                  padding_mode="zeros", align_corners=True) + self.fill
+        row = sampled.clamp(0, 255).round() / 255
+        crops = row.reshape(batch, 3, self.side, 4, self.side).permute(0, 3, 1, 2, 4).reshape(
+            batch * 4, 3, self.side, self.side)
+        outputs = self.model((crops - self.mean) / self.std)
+        points, log_scale = outputs["points"], outputs["log_scale"]
+        if not (torch.isfinite(points).all() and torch.isfinite(log_scale).all()):
+            raise RuntimeError("Corner refiner inference returned non-finite predictions")
+        return (points.reshape(batch, 4, 2).cpu().numpy(),
+                log_scale.reshape(batch, 4).cpu().numpy())

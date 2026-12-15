@@ -451,11 +451,47 @@ def decode_geometry(outputs: dict[str, Tensor], corner_anchor_policy: str = CORN
     return torch.tensor(corners, dtype=torch.float32), diagnostics
 
 
+_TARGET_GRID_CACHE: dict[tuple[torch.device, int, int], tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]] = {}
+
+
+def _target_grids(device: torch.device, height: int, width: int) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    key = (device, height, width)
+    cached = _TARGET_GRID_CACHE.get(key)
+    if cached is None:
+        yy, xx = torch.meshgrid(torch.arange(height, device=device),
+                                torch.arange(width, device=device), indexing="ij")
+        grid = torch.stack((xx / max(1, width - 1), yy / max(1, height - 1)), dim=-1)
+        steps = torch.arange(-OFFSET_NEIGHBORHOOD, OFFSET_NEIGHBORHOOD + 1, device=device)
+        grid_offsets = torch.stack(torch.meshgrid(steps, steps, indexing="xy"), dim=-1).reshape(-1, 2)
+        limits = torch.tensor([width - 1, height - 1], device=device)
+        scale_wh = torch.tensor([width - 1, height - 1], device=device, dtype=torch.float32)
+        cached = (yy, xx, grid, grid_offsets, limits, scale_wh)
+        _TARGET_GRID_CACHE[key] = cached
+    return cached
+
+
 def _orientation_targets(corners: Tensor) -> Tensor:
-    targets = []
-    for points in corners.detach().cpu().reshape(-1, 4, 2).numpy():
-        targets.append(readable_orientation_class(points))
-    return torch.tensor(targets, dtype=torch.long, device=corners.device)
+    """Vectorized GPU equivalent of readable_orientation_class (screen-top-left-v2), zero host sync."""
+    pts = corners.detach().reshape(-1, 4, 2).to(dtype=torch.float64)
+    center = pts.mean(dim=1, keepdim=True)
+    angles = torch.atan2(pts[..., 1] - center[..., 1], pts[..., 0] - center[..., 0])
+    order = torch.argsort(angles, dim=1, stable=True)
+    ordered = pts.gather(1, order.unsqueeze(-1).expand(-1, -1, 2))
+    x = ordered[..., 0]
+    y = ordered[..., 1]
+    s = x + y
+    idx = torch.arange(4, device=corners.device)
+    # Exact pairwise lexicographic comparison matching np.lexsort((x, y, x + y))[0].
+    less = ((s.unsqueeze(2) < s.unsqueeze(1))
+            | ((s.unsqueeze(2) == s.unsqueeze(1))
+               & ((y.unsqueeze(2) < y.unsqueeze(1))
+                  | ((y.unsqueeze(2) == y.unsqueeze(1))
+                     & ((x.unsqueeze(2) < x.unsqueeze(1))
+                        | ((x.unsqueeze(2) == x.unsqueeze(1))
+                           & (idx.view(1, 4, 1) < idx.view(1, 1, 4))))))))
+    anchor = less.sum(dim=2).argmax(dim=1)
+    pos0 = (order == 0).long().argmax(dim=1)
+    return (pos0 - anchor) % 4
 
 
 def _geometry_targets(corners: Tensor, presence: Tensor, height: int, width: int,
@@ -463,48 +499,41 @@ def _geometry_targets(corners: Tensor, presence: Tensor, height: int, width: int
     batch = corners.shape[0]
     points = corners.reshape(batch, 4, 2).float()
     positive = presence > .5
-    heatmaps = torch.zeros((batch, 1, height, width), device=corners.device)
-    semantic_heatmaps = torch.zeros((batch, 4, height, width), device=corners.device)
-    offsets = torch.zeros((batch, 4, 2), device=corners.device)
-    cells = torch.zeros((batch, 4, 2), dtype=torch.long, device=corners.device)
+    pos_4d = positive.float().view(batch, 1, 1, 1)
+    yy, xx, grid, grid_offsets, limits, scale_wh = _target_grids(corners.device, height, width)
+
+    scaled = points * scale_wh
+    rounded = scaled.round()
+    cells = rounded.long().clamp_min(0)
+    cells = torch.minimum(cells, limits)
+    offsets = scaled - rounded
+
+    # Recipe 8 centred each Gaussian on the rounded cell, so the heatmap
+    # carried no sub-cell information at all. Recipe 9 centres it on the
+    # exact position and keeps the nearest cell as the single focal peak.
+    center = scaled if subpixel else rounded
+    distance = ((xx[None, None] - center[..., 0, None, None]) ** 2
+                + (yy[None, None] - center[..., 1, None, None]) ** 2)
+    gaussian = torch.exp(-distance / (2 * GAUSSIAN_SIGMA_CELLS ** 2))
     span = 2 * OFFSET_NEIGHBORHOOD + 1
-    neighborhood_offsets = torch.zeros((batch, 4, span * span, 2), device=corners.device)
-    neighborhood_cells = torch.zeros((batch, 4, span * span, 2), dtype=torch.long, device=corners.device)
-    masks = torch.zeros((batch, 1, height, width), device=corners.device)
-    orientations = torch.zeros(batch, dtype=torch.long, device=corners.device)
-    if positive.any():
-        actual = points[positive]
-        scaled = actual * torch.tensor([width - 1, height - 1], device=corners.device)
-        rounded = scaled.round()
-        cells[positive] = rounded.long()
-        offsets[positive] = scaled - rounded
-        yy, xx = torch.meshgrid(torch.arange(height, device=corners.device),
-                                torch.arange(width, device=corners.device), indexing="ij")
-        # Recipe 8 centred each Gaussian on the rounded cell, so the heatmap
-        # carried no sub-cell information at all. Recipe 9 centres it on the
-        # exact position and keeps the nearest cell as the single focal peak.
-        center = scaled if subpixel else rounded
-        distance = ((xx[None, None] - center[..., 0, None, None]) ** 2
-                    + (yy[None, None] - center[..., 1, None, None]) ** 2)
-        gaussian = torch.exp(-distance / (2 * GAUSSIAN_SIGMA_CELLS ** 2))
-        if subpixel:
-            peak = (xx[None, None] == rounded[..., 0, None, None]) & (yy[None, None] == rounded[..., 1, None, None])
-            gaussian = torch.where(peak, torch.ones_like(gaussian), gaussian.clamp_max(.999))
-            steps = torch.arange(-OFFSET_NEIGHBORHOOD, OFFSET_NEIGHBORHOOD + 1, device=corners.device)
-            grid_offsets = torch.stack(torch.meshgrid(steps, steps, indexing="xy"), dim=-1).reshape(-1, 2)
-            limits = torch.tensor([width - 1, height - 1], device=corners.device)
-            neighbors = (rounded.long()[:, :, None] + grid_offsets[None, None]).clamp_min(0)
-            neighbors = torch.minimum(neighbors, limits)
-            neighborhood_cells[positive] = neighbors
-            neighborhood_offsets[positive] = scaled[:, :, None] - neighbors.float()
-        heatmaps[positive, 0] = gaussian.amax(1)
-        semantic_heatmaps[positive] = gaussian
-        grid = torch.stack((xx / max(1, width - 1), yy / max(1, height - 1)), dim=-1)
-        edges = torch.roll(actual, -1, dims=1) - actual
-        relative = grid[None, None] - actual[:, :, None, None]
-        cross = edges[..., 0, None, None] * relative[..., 1] - edges[..., 1, None, None] * relative[..., 0]
-        masks[positive, 0] = (torch.all(cross >= -1e-6, dim=1) | torch.all(cross <= 1e-6, dim=1)).float()
-        orientations[positive] = _orientation_targets(actual)
+    if subpixel:
+        peak = (xx[None, None] == rounded[..., 0, None, None]) & (yy[None, None] == rounded[..., 1, None, None])
+        gaussian = torch.where(peak, torch.ones_like(gaussian), gaussian.clamp_max(.999))
+        neighbors = (rounded.long()[:, :, None] + grid_offsets[None, None]).clamp_min(0)
+        neighbors = torch.minimum(neighbors, limits)
+        neighborhood_cells = neighbors
+        neighborhood_offsets = scaled[:, :, None] - neighbors.float()
+    else:
+        neighborhood_cells = torch.zeros((batch, 4, span * span, 2), dtype=torch.long, device=corners.device)
+        neighborhood_offsets = torch.zeros((batch, 4, span * span, 2), device=corners.device)
+
+    heatmaps = gaussian.amax(1, keepdim=True) * pos_4d
+    semantic_heatmaps = gaussian * pos_4d
+    edges = torch.roll(points, -1, dims=1) - points
+    relative = grid[None, None] - points[:, :, None, None]
+    cross = edges[..., 0, None, None] * relative[..., 1] - edges[..., 1, None, None] * relative[..., 0]
+    masks = (torch.all(cross >= -1e-6, dim=1) | torch.all(cross <= 1e-6, dim=1)).float().unsqueeze(1) * pos_4d
+    orientations = _orientation_targets(points) * positive.long()
     return {"corner_heatmaps": heatmaps, "semantic_corner_heatmaps": semantic_heatmaps,
             "offsets": offsets, "cells": cells, "subpixel": subpixel,
             "neighborhood_offsets": neighborhood_offsets, "neighborhood_cells": neighborhood_cells,
@@ -535,35 +564,59 @@ def geometry_loss(outputs: dict[str, Tensor], corners: Tensor, presence: Tensor,
     semantic_corner_focal = (_modified_focal_loss(outputs["semantic_corner_logits"],
                                                    targets["semantic_corner_heatmaps"])
                              if "semantic_corner_logits" in outputs else zero)
-    offset_loss = orientation_loss = semantic_role_loss = zero
     positive = targets["positive"]
-    if positive.any():
-        sample_indices = torch.arange(corners.shape[0], device=corners.device)[:, None].expand(-1, 4)[positive]
-        cells = targets["cells"][positive]
-        if subpixel:
-            # Supervise every cell the decoder might pick as the peak, not only
-            # the exact ground-truth cell, which recipe 8 hit less than half the time.
-            neighbors = targets["neighborhood_cells"][positive]
-            neighbor_samples = sample_indices[..., None].expand(-1, -1, neighbors.shape[2])
-            sampled_offsets = outputs["offsets"][neighbor_samples, :, neighbors[..., 1], neighbors[..., 0]]
-            offset_loss = 2 * F.smooth_l1_loss(sampled_offsets, targets["neighborhood_offsets"][positive], beta=1 / 9)
-        else:
-            sampled_offsets = outputs["offsets"][sample_indices, :, cells[..., 1], cells[..., 0]]
-            offset_loss = F.smooth_l1_loss(sampled_offsets, targets["offsets"][positive], beta=1 / 9)
-        orientation_loss = F.cross_entropy(outputs["orientation_logits"][positive],
-                                           targets["orientations"][positive], label_smoothing=.05)
-        if "semantic_corner_logits" in outputs:
-            semantic_logits = outputs["semantic_corner_logits"][sample_indices, :, cells[..., 1], cells[..., 0]]
-            semantic_roles = torch.arange(4, device=corners.device)[None].expand(cells.shape[0], -1)
-            semantic_role_loss = F.cross_entropy(semantic_logits.reshape(-1, 4), semantic_roles.reshape(-1))
+    pos_w = positive.float()
+    pos_cnt = pos_w.sum()
+    pos_denom = pos_cnt.clamp_min(1.0)
+    pos_has = (pos_cnt > 0).float()
+
+    batch = corners.shape[0]
+    sample_indices = torch.arange(batch, device=corners.device)[:, None].expand(-1, 4)
+    cells = targets["cells"]
+    if subpixel:
+        # Supervise every cell the decoder might pick as the peak, not only
+        # the exact ground-truth cell, which recipe 8 hit less than half the time.
+        neighbors = targets["neighborhood_cells"]
+        neighbor_samples = sample_indices[..., None].expand(-1, -1, neighbors.shape[2])
+        sampled_offsets = outputs["offsets"][neighbor_samples, :, neighbors[..., 1], neighbors[..., 0]]
+        per_sample_off = F.smooth_l1_loss(
+            sampled_offsets, targets["neighborhood_offsets"], beta=1 / 9, reduction="none"
+        ).mean(dim=(1, 2, 3))
+        offset_loss = 2 * (per_sample_off * pos_w).sum() / pos_denom * pos_has
+    else:
+        sampled_offsets = outputs["offsets"][sample_indices, :, cells[..., 1], cells[..., 0]]
+        per_sample_off = F.smooth_l1_loss(
+            sampled_offsets, targets["offsets"], beta=1 / 9, reduction="none"
+        ).mean(dim=(1, 2))
+        offset_loss = (per_sample_off * pos_w).sum() / pos_denom * pos_has
+
+    per_sample_ori = F.cross_entropy(
+        outputs["orientation_logits"], targets["orientations"], label_smoothing=.05, reduction="none"
+    )
+    orientation_loss = (per_sample_ori * pos_w).sum() / pos_denom * pos_has
+
+    if "semantic_corner_logits" in outputs:
+        semantic_logits = outputs["semantic_corner_logits"][sample_indices, :, cells[..., 1], cells[..., 0]]
+        semantic_roles = torch.arange(4, device=corners.device)[None].expand(batch, -1)
+        per_sample_role = F.cross_entropy(
+            semantic_logits.reshape(-1, 4), semantic_roles.reshape(-1), reduction="none"
+        ).reshape(batch, 4).mean(dim=1)
+        semantic_role_loss = (per_sample_role * pos_w).sum() / pos_denom * pos_has
+    else:
+        semantic_role_loss = zero
+
     mask_bce = F.binary_cross_entropy_with_logits(outputs["mask_logits"], targets["masks"])
     mask_probability = outputs["mask_logits"].sigmoid()
     intersection = (mask_probability * targets["masks"]).sum((1, 2, 3))
     mask_dice = (1 - (2 * intersection + 1) /
                  (mask_probability.sum((1, 2, 3)) + targets["masks"].sum((1, 2, 3)) + 1)).mean()
     per_sample = F.binary_cross_entropy_with_logits(outputs["presence_logits"], presence.float(), reduction="none")
-    class_terms = [per_sample[mask].mean() for mask in (positive, ~positive) if mask.any()]
-    presence_loss = torch.stack(class_terms).mean()
+    neg_w = (~positive).float()
+    neg_cnt = neg_w.sum()
+    neg_has = (neg_cnt > 0).float()
+    pos_pres = (per_sample * pos_w).sum() / pos_denom
+    neg_pres = (per_sample * neg_w).sum() / neg_cnt.clamp_min(1.0)
+    presence_loss = (pos_pres * pos_has + neg_pres * neg_has) / (pos_has + neg_has).clamp_min(1.0)
     total = (2 * corner_focal + semantic_corner_focal + .75 * semantic_role_loss + offset_loss
              + mask_bce + mask_dice + orientation_loss + presence_loss)
     return total, {"corner_focal_loss": corner_focal, "semantic_corner_focal_loss": semantic_corner_focal,

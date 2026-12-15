@@ -6,18 +6,20 @@ import math
 import os
 import random
 import copy
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 import numpy as np
 import torch
+from PIL import Image
 from torch.utils.data import DataLoader, Sampler
 
 from .events import emit
-from .extraction_phone import PhoneExtractionDataset, PHONE_PIPELINE_POLICY
+from .extraction_phone import PhoneExtractionDataset, PHONE_PIPELINE_POLICY, phone_frame
 from .extraction import (COORDINATE_TRANSFORM, CORNER_ORDER, NORMALIZE_MEAN, NORMALIZE_STD,
                          ExtractionDataset, ExtractionRecord,
-                         _atomic_torch_save, _device, _load_model, _sha256, _write_json, _write_jsonl, read_manifest)
+                         _atomic_torch_save, _cpu, _device, _load_model, _sha256, _write_json, _write_jsonl, read_manifest)
 from .extraction_network import (ARCHITECTURE, CORNER_ANCHOR_POLICY, DECODER_CHANNELS, EMA_DECAY, GAUSSIAN_SIGMA_CELLS,
                                  HEATMAP_SIZE, INPUT_SIZE, MASK_THRESHOLD, MINIMUM_CORNER_PEAK, MINIMUM_MASK_IOU,
                                  OFFSET_NEIGHBORHOOD,
@@ -25,6 +27,7 @@ from .extraction_network import (ARCHITECTURE, CORNER_ANCHOR_POLICY, DECODER_CHA
                                  CardExtractor, geometry_loss, readable_orientation_class)
 from .extraction_evaluation import (CHECKPOINT_SELECTION_POLICY, _corner_errors, predict, selection_key,
                                     selection_operating_point, summarize, write_failures)
+from .model import enable_cuda_tf32
 
 MAX_AMP_OVERFLOW_RETRIES = 16
 SELECTION_TOLERANCE = .002  # geometry error a later epoch may give up and still replace the selected one
@@ -50,17 +53,28 @@ def _optimizer_update(model, optimizer, scaler, images, corners, presence, devic
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
             outputs = model.forward_geometry(images)
             loss, parts = geometry_loss(outputs, corners, presence)
-        if not torch.isfinite(loss):
-            raise RuntimeError(f"{phase}: non-finite forward loss at update {completed_updates + 1}; AMP scaling cannot repair a forward failure")
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
-        gradients = [(name, torch.isfinite(parameter.grad).all()) for name, parameter in model.named_parameters()
-                     if parameter.grad is not None]
-        if not gradients:
+        grads = [parameter.grad for parameter in model.parameters() if parameter.grad is not None]
+        if not grads:
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"{phase}: non-finite forward loss at update {completed_updates + 1}; AMP scaling cannot repair a forward failure")
             raise RuntimeError(f"{phase}: no gradients at update {completed_updates + 1}")
-        finite = torch.stack([check for _, check in gradients]).cpu().tolist()
-        if not all(finite):
-            affected = [name for (name, _), valid in zip(gradients, finite) if not valid][:8]
+        # Single fused multi-tensor norm check replaces ~360 per-parameter isfinite kernel launches + 2 extra syncs.
+        # Compute norm before scaling so non-finite gradients are never overwritten before reporting affected parameters.
+        norms = torch._foreach_norm(grads)
+        total_norm = torch.linalg.vector_norm(torch.stack(norms))
+        loss_ok, norm_ok = torch.stack((torch.isfinite(loss.detach()), torch.isfinite(total_norm))).tolist()
+        if not loss_ok:
+            optimizer.zero_grad(set_to_none=True)
+            raise RuntimeError(f"{phase}: non-finite forward loss at update {completed_updates + 1}; AMP scaling cannot repair a forward failure")
+        if not norm_ok:
+            affected = [name for name, parameter in model.named_parameters()
+                        if parameter.grad is not None and not torch.isfinite(parameter.grad).all()][:8]
+            if not affected:
+                # All gradient elements were finite, but the L2 norm overflowed (e.g. 1e30 elements): fatal guard.
+                optimizer.zero_grad(set_to_none=True)
+                raise RuntimeError(f"{phase}: The total norm of order 2.0 for gradients from parameters is non-finite at update {completed_updates + 1}")
             if not scaler.is_enabled():
                 optimizer.zero_grad(set_to_none=True)
                 raise RuntimeError(f"{phase}: non-finite gradients without AMP at update {completed_updates + 1}: {affected}")
@@ -80,9 +94,8 @@ def _optimizer_update(model, optimizer, scaler, images, corners, presence, devic
                                    f"after {attempt + 1} attempts (loss scale {next_scale}); stopping without updating weights. "
                                    f"Affected parameters: {affected}")
             continue
-        # Retain the strict guard if the norm overflows despite finite elements:
-        # the scaler would not detect/skip that separate failure.
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 5., error_if_nonfinite=True)
+        clip_coef = torch.clamp(5.0 / (total_norm + 1e-6), max=1.0)
+        torch._foreach_mul_(grads, clip_coef)
         scaler.step(optimizer)
         scaler.update()
         return loss.detach(), {name: value.detach() for name, value in parts.items()}, attempt
@@ -115,6 +128,7 @@ class RealFirstBatches(Sampler[list[tuple[int, int]]]):
                 [index for index in pool if records[index].source_group == group]
                 for group in sorted({records[index].source_group for index in pool})
             ]
+        self.orientation_keys = sorted(self.orientations)
         missing = ["positive" if present else "negative" for present, pool in self.classes.items() if not pool]
         if missing:
             emit("extraction_sampling_warning", missing_classes=missing,
@@ -145,8 +159,7 @@ class RealFirstBatches(Sampler[list[tuple[int, int]]]):
                         continue
                     strategy = float(torch.rand((), generator=self.generator))
                     if present and self.orientations and strategy < SAMPLING_POLICY["orientation_balanced_fraction"]:
-                        orientation_keys = sorted(self.orientations)
-                        orientation = orientation_keys[int(torch.randint(len(orientation_keys), (), generator=self.generator))]
+                        orientation = self.orientation_keys[int(torch.randint(len(self.orientation_keys), (), generator=self.generator))]
                         orientation_pool = self.orientations[orientation]
                         orientation_groups = self.orientation_groups[orientation]
                         if torch.rand((), generator=self.generator) < SAMPLING_POLICY["orientation_group_balanced_fraction"]:
@@ -241,11 +254,12 @@ def _restore_random(checkpoint, generator):
         torch.cuda.set_rng_state_all(checkpoint["cuda_rng_states"])
 
 
-def _optimizer(model):
+def _optimizer(model, device: torch.device | None = None):
+    use_fused = device is not None and device.type == "cuda"
     return torch.optim.AdamW([
         {"params": list(model.features.parameters()), "lr": 3e-5},
         {"params": [parameter for name, parameter in model.named_parameters() if not name.startswith("features.")], "lr": 1e-3},
-    ], weight_decay=1e-4)
+    ], weight_decay=1e-4, fused=use_fused)
 
 
 class ModelEma:
@@ -254,16 +268,156 @@ class ModelEma:
         self.decay = decay
         for parameter in self.model.parameters():
             parameter.requires_grad_(False)
+        self._ema_fp: list[torch.Tensor] = []
+        self._src_fp: list[torch.Tensor] = []
+        self._ema_other: list[torch.Tensor] = []
+        self._src_other: list[torch.Tensor] = []
+        src_map = dict(model.named_parameters())
+        src_map.update(dict(model.named_buffers()))
+        ema_map = dict(self.model.named_parameters())
+        ema_map.update(dict(self.model.named_buffers()))
+        for name, ema_tensor in ema_map.items():
+            src_tensor = src_map[name]
+            if ema_tensor.is_floating_point():
+                self._ema_fp.append(ema_tensor)
+                self._src_fp.append(src_tensor)
+            else:
+                self._ema_other.append(ema_tensor)
+                self._src_other.append(src_tensor)
 
     @torch.no_grad()
     def update(self, model: CardExtractor) -> None:
-        source = model.state_dict()
-        for name, value in self.model.state_dict().items():
-            incoming = source[name].detach()
-            if value.is_floating_point():
-                value.mul_(self.decay).add_(incoming, alpha=1 - self.decay)
-            else:
-                value.copy_(incoming)
+        if self._ema_fp:
+            torch._foreach_mul_(self._ema_fp, self.decay)
+            torch._foreach_add_(self._ema_fp, self._src_fp, alpha=1.0 - self.decay)
+        for ema_tensor, src_tensor in zip(self._ema_other, self._src_other):
+            ema_tensor.copy_(src_tensor)
+
+
+class _CachedPhoneValidationLoader:
+    """Pre-decoded static phone validation frames kept as compact uint8 in pinned RAM (~267 MB for 871 photos)."""
+
+    def __init__(self, root: Path, records: Sequence[ExtractionRecord], input_size: int,
+                 batch_size: int, workers: int, pin_memory: bool) -> None:
+        self.records = list(records)
+        self.batch_size = max(batch_size, 128)
+        self.ids = [record.sample_id for record in self.records]
+        self.presence = torch.tensor([float(record.card_present) for record in self.records], dtype=torch.float32)
+
+        def decode_one(record: ExtractionRecord) -> np.ndarray:
+            with Image.open(root / record.image_path) as image:
+                frame = phone_frame(image)
+            # Store pre-letterboxed [3, S, S] uint8 (same pixels as _letterbox * 255).
+            height, width = frame.shape[:2]
+            from .extraction import LEGACY_COORDINATE_TRANSFORM, _letterbox_geometry
+            resized_width, resized_height, left, top, _, _ = _letterbox_geometry(
+                width, height, input_size, LEGACY_COORDINATE_TRANSFORM)
+            xs = np.minimum(width - 1, ((np.arange(resized_width) + .5) / resized_width * width).astype(np.int64))
+            ys = np.minimum(height - 1, ((np.arange(resized_height) + .5) / resized_height * height).astype(np.int64))
+            canvas = np.zeros((3, input_size, input_size), dtype=np.uint8)
+            canvas[:, top:top + resized_height, left:left + resized_width] = frame[ys[:, None], xs[None, :]].transpose(2, 0, 1)
+            return canvas
+
+        if workers > 0 and len(self.records) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
+                arrays = list(pool.map(decode_one, self.records))
+        else:
+            arrays = [decode_one(record) for record in self.records]
+        stacked = torch.from_numpy(np.stack(arrays)) if arrays else torch.empty((0, 3, input_size, input_size), dtype=torch.uint8)
+        self.frames = stacked.pin_memory() if (pin_memory and stacked.numel() > 0) else stacked
+
+    def __len__(self) -> int:
+        return math.ceil(len(self.records) / self.batch_size) if self.records else 0
+
+    def iter_gpu(self, device: torch.device, mean: torch.Tensor, std: torch.Tensor):
+        total = len(self.records)
+        for start in range(0, total, self.batch_size):
+            end = min(start + self.batch_size, total)
+            batch_u8 = self.frames[start:end].to(device, non_blocking=True)
+            images = (batch_u8.to(dtype=torch.float32) / 255.0 - mean) / std
+            yield images, self.ids[start:end]
+
+
+@torch.inference_mode()
+def _validate_cached_models(models: Sequence[CardExtractor], cache: _CachedPhoneValidationLoader,
+                            records: Sequence[ExtractionRecord], device: torch.device,
+                            config: dict[str, Any],
+                            phases: Sequence[str] | None = None) -> list[list[dict[str, Any]]]:
+    """Run phone validation for one or two models (raw + EMA) over cached frames with a single H2D transfer."""
+    from dataclasses import replace
+    from .extraction import LEGACY_COORDINATE_TRANSFORM, unletterbox
+    from .extraction_evaluation import measure_corners
+    from .extraction_network import corner_anchor_policy_for_config, offset_range_for_config
+    from .extraction_phone import _sigmoid, decode_phone_geometry, phone_frame_size
+
+    for net in models:
+        net.eval()
+    lookup = {record.sample_id: record for record in records}
+    coordinate_transform = config.get("coordinate_transform", LEGACY_COORDINATE_TRANSFORM)
+    mean = torch.tensor(config.get("normalization_mean", NORMALIZE_MEAN), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    std = torch.tensor(config.get("normalization_std", NORMALIZE_STD), dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    all_predictions: list[list[dict[str, Any]]] = [[] for _ in models]
+    total_samples = len(records)
+
+    for device_images, ids in cache.iter_gpu(device, mean, std):
+        for net_index, net in enumerate(models):
+            outputs = net.forward_geometry(device_images)
+            arrays = {name: value.detach().cpu().double().numpy() for name, value in outputs.items()}
+            manifest = {**config, "heatmap_size": outputs["corner_logits"].shape[-1],
+                        "corner_anchor_policy": corner_anchor_policy_for_config(config),
+                        "offset_range": offset_range_for_config(config)}
+            decoded = [decode_phone_geometry({name: value[index] for name, value in arrays.items()}, manifest)
+                       for index in range(len(ids))]
+            predicted = [item[0] for item in decoded]
+            geometry = [item[1] for item in decoded]
+            logits = outputs["presence_logits"].detach().cpu().double().tolist()
+            if not all(math.isfinite(v) for row in predicted for v in row) or not all(math.isfinite(v) for v in logits):
+                raise RuntimeError("Extractor inference returned non-finite predictions")
+            probabilities = [_sigmoid(value) for value in logits]
+            preds = all_predictions[net_index]
+            for values, probability, details, sample_id in zip(predicted, probabilities, geometry, ids):
+                record = lookup[sample_id]
+                width, height = phone_frame_size(record.image_width, record.image_height)
+                sized = replace(record, image_width=width, image_height=height)
+                corners = unletterbox(values, sized.image_width, sized.image_height, config["input_size"], coordinate_transform)
+                quad_valid = bool(details["geometry_valid"])
+                measured = measure_corners(corners, sized, quad_valid)
+                peak_recall = None
+                if sized.card_present and details.get("peak_points"):
+                    peak_values = [value for point in details["peak_points"] for value in point]
+                    peak_corners = unletterbox(peak_values, sized.image_width, sized.image_height,
+                                               config["input_size"], coordinate_transform)
+                    actual = [(p["x"] * (sized.image_width - 1), p["y"] * (sized.image_height - 1))
+                              for p in sized.corners]
+                    peak_pixels = [(p["x"] * (sized.image_width - 1), p["y"] * (sized.image_height - 1))
+                                   for p in peak_corners]
+                    diagonal = max(1., math.dist(actual[0], actual[2]), math.dist(actual[1], actual[3]))
+                    peak_recall = sum(min(math.dist(point, peak) for peak in peak_pixels) / diagonal <= .04
+                                      for point in actual) / 4
+                preds.append({"sample_id": sample_id, "image_sha256": sized.image_sha256,
+                              "actual_present": sized.card_present, "presence_probability": probability,
+                              "corners": corners, "quad_valid": quad_valid,
+                              "candidate_score": details["candidate_score"],
+                              "ambiguity_margin": details["ambiguity_margin"], "mask_iou": details["mask_iou"],
+                              "geometry_ambiguity_margin": details.get("geometry_ambiguity_margin"),
+                              "semantic_ambiguity_margin": details.get("semantic_ambiguity_margin"),
+                              "detected_peaks": details["detected_peaks"], "candidate_count": details["candidate_count"],
+                              "corner_scores": details["corner_scores"], "orientation_class": details["orientation_class"],
+                              "orientation_probability": details["orientation_probability"],
+                              "global_orientation_class": details.get("global_orientation_class"),
+                              "global_orientation_probability": details.get("global_orientation_probability"),
+                              "semantic_corner_scores": details.get("semantic_corner_scores"),
+                              "corner_peak_recall_at_8": peak_recall,
+                              **measured,
+                              "coarse_corner_errors": measured["corner_errors"],
+                              "refined": None, "corner_refined": None, "refiner_uncertainty": None,
+                              "source_kind": sized.source_kind, "source_group": sized.source_group,
+                              "capture_condition": sized.capture_condition or "unlabeled",
+                              "condition_tags": sized.condition_tags})
+            if phases and net_index < len(phases) and phases[net_index]:
+                emit("extraction_evaluation_progress", phase=phases[net_index],
+                     completed_samples=len(preds), total_samples=total_samples)
+    return all_predictions
 
 
 def _snapshot_dataset(output, manifest, metadata, root):
@@ -294,8 +448,13 @@ def _preprocessing(config):
             "corner_order": list(CORNER_ORDER), "rectified_size": [315, 440]}
 
 
-def _training_reports(output, history, best, development_only):
-    _write_jsonl(output / "training-history.jsonl", history)
+def _training_reports(output, history, best, development_only, append_row: dict[str, Any] | None = None):
+    history_path = output / "training-history.jsonl"
+    if append_row is not None and history_path.is_file():
+        with history_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(append_row, sort_keys=True) + "\n")
+    else:
+        _write_jsonl(history_path, history)
     selected = next((item for item in reversed(history) if item["selected"]), history[-1])
     _write_json(output / "checkpoint-selection.json", {
         "policy": CHECKPOINT_SELECTION_POLICY,
@@ -322,6 +481,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
     if not any(item.source_kind == "real" and item.card_present for item in training):
         raise ValueError("Training requires at least one real annotated positive photograph")
     device = _device(device_name, cuda_index)
+    enable_cuda_tf32(device)
     output = artifacts_root.resolve() / model_version
     config = _configuration(records, metadata, manifest, model_version, batch_size, seed, device, pretrained)
     config.update(max_epochs=epochs,
@@ -336,7 +496,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
     elif (output / "last.pt").exists():
         raise ValueError("This run already has a checkpoint; resume it or start a fresh model version")
     model = CardExtractor(pretrained=pretrained and checkpoint is None).to(device)
-    optimizer = _optimizer(model)
+    optimizer = _optimizer(model, device)
     def decay(index):
         return .01 + .99 * (1 + math.cos(math.pi * min(1., max(0., (index - 5) / max(1, epochs - 5))))) / 2
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, [lambda index: 0 if index < 5 else decay(index),
@@ -353,6 +513,10 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
             ema = ModelEma(model)
             ema.model.load_state_dict(checkpoint["ema_model_state"])
         optimizer.load_state_dict(checkpoint["optimizer_state"])
+        for opt_state in optimizer.state.values():
+            for opt_key, opt_val in opt_state.items():
+                if isinstance(opt_val, torch.Tensor):
+                    opt_state[opt_key] = opt_val.to(device)
         scheduler.load_state_dict(checkpoint["scheduler_state"])
         scaler.load_state_dict(checkpoint["scaler_state"])
         _restore_random(checkpoint, generator)
@@ -374,15 +538,18 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
     sampler = RealFirstBatches(training, batch_size, steps, generator)
     loader = DataLoader(ExtractionDataset(root, training, training=True), batch_sampler=sampler,
                         num_workers=workers, pin_memory=device.type == "cuda", persistent_workers=workers > 0)
-    # Unaugmented phone photos, read once an epoch: two workers keep up, and as persistent workers they hold RAM
-    # for the whole run beside the training loader's.
-    validation_loader = DataLoader(PhoneExtractionDataset(root, validation), batch_size=batch_size,
-                                   num_workers=min(2, workers), persistent_workers=workers > 0,
-                                   pin_memory=device.type == "cuda") if validation else None
+    # Static unaugmented validation photos: pre-decoded once into compact uint8 (~267 MB for 871 photos),
+    # eliminating 250k+ redundant JPEG decodes and freeing 2 persistent worker processes.
+    validation_cache = (_CachedPhoneValidationLoader(root, validation, config["input_size"], batch_size,
+                                                     workers, pin_memory=device.type == "cuda")
+                        if validation else None)
     completed = start - 1
     hard_refreshed = None
     real_positives = [item for item in training if item.source_kind == "real" and item.card_present]
     real_negatives = [item for item in training if item.source_kind == "real" and not item.card_present]
+    real_ids = {item.sample_id for item in training if item.source_kind == "real"}
+    loss_keys = ("loss", "corner_focal_loss", "semantic_corner_focal_loss", "semantic_role_loss", "offset_loss",
+                 "mask_bce_loss", "mask_dice_loss", "orientation_loss", "presence_loss")
     # Always the full schedule: the cosine decay does its best work in the last epochs, and an early stop on a
     # noisy validation key ended a run at epoch 85 of 150 with half the learning rate left (2026-11-14).
     while completed < epochs:
@@ -390,7 +557,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
         # Once the backbone trains, re-measure which training photos the model gets wrong (unaugmented, as
         # served) and draw a share of each batch from them. Recomputed after a resume rather than checkpointed.
         if epoch > 5 and (hard_refreshed is None or epoch - hard_refreshed >= SAMPLING_POLICY["hard_refresh_epochs"]):
-            measured = predict(model, real_positives + real_negatives, root, device, batch_size, workers, config,
+            measured = predict(model, real_positives + real_negatives, root, device, max(batch_size, 128), workers, config,
                                "Finding hard training photos")
             hard_ids = {item["sample_id"] for item in measured if item["actual_present"] and (
                         not item["quad_valid"] or max(item["corner_errors"]) > SAMPLING_POLICY["hard_corner_error"])}
@@ -407,11 +574,9 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
             ema = ModelEma(model)
         model.train()
         learning_rates = {"backbone": optimizer.param_groups[0]["lr"], "heads": optimizer.param_groups[1]["lr"]}
-        totals = {key: 0. for key in ("loss", "corner_focal_loss", "semantic_corner_focal_loss", "semantic_role_loss", "offset_loss", "mask_bce_loss",
-                                      "mask_dice_loss", "orientation_loss", "presence_loss")}
+        gpu_totals = {key: torch.zeros((), device=device) for key in loss_keys}
         epoch_retries = 0
         sampled_real = sampled_synthetic = sampled_positive = sampled_negative = 0
-        real_ids = {item.sample_id for item in training if item.source_kind == "real"}
         for batch, (images, corners, presence, sample_ids) in enumerate(loader, 1):
             for sample_id, present in zip(sample_ids, presence.tolist()):
                 if sample_id in real_ids:
@@ -420,7 +585,9 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                     sampled_negative += int(present <= .5)
                 else:
                     sampled_synthetic += 1
-            images, corners, presence = images.to(device), corners.to(device), presence.to(device)
+            images = images.to(device, non_blocking=True)
+            corners = corners.to(device, non_blocking=True)
+            presence = presence.to(device, non_blocking=True)
             loss, parts, retries = _optimizer_update(model, optimizer, scaler, images, corners, presence,
                                                      device, "Extraction geometry training", updates)
             if ema is not None:
@@ -428,29 +595,41 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
             epoch_retries += retries
             overflow_retries += retries
             updates += 1
-            for key, value in {"loss": loss, **parts}.items():
-                totals[key] += float(value.detach())
+            gpu_totals["loss"] = gpu_totals["loss"] + loss
+            for key, value in parts.items():
+                gpu_totals[key] = gpu_totals[key] + value
             if batch == 1 or batch == steps or batch % 8 == 0:
+                host_vals = torch.stack([gpu_totals[key] for key in loss_keys]).cpu().tolist()
                 emit("extraction_training_progress", phase="main", phase_epoch=epoch, phase_epochs=epochs,
                      epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
                      amp_overflow_retries=overflow_retries, loss_scale=scaler.get_scale(),
                      optimizer_updates=updates, sampled_real=sampled_real, sampled_synthetic=sampled_synthetic,
                      sampled_real_positive=sampled_positive, sampled_real_negative=sampled_negative,
-                     **{key: value / batch for key, value in totals.items()})
-        raw_predictions = predict(model, validation, root, device, batch_size, workers, config,
-                                  "Real validation raw checkpoint selection", loader=validation_loader)
+                     **{key: value / batch for key, value in zip(loss_keys, host_vals)})
+        totals = dict(zip(loss_keys, torch.stack([gpu_totals[key] for key in loss_keys]).cpu().tolist()))
+        if validation_cache is not None:
+            models_to_eval = [model, ema.model] if ema is not None else [model]
+            eval_phases = (["Real validation raw checkpoint selection", "Real validation EMA checkpoint selection"]
+                           if ema is not None else ["Real validation raw checkpoint selection"])
+            eval_results = _validate_cached_models(models_to_eval, validation_cache, validation, device, config,
+                                                   phases=eval_phases)
+            raw_predictions = eval_results[0]
+            ema_predictions = eval_results[1] if len(eval_results) > 1 else None
+        else:
+            raw_predictions = []
+            ema_predictions = [] if ema is not None else None
         raw_operating = selection_operating_point(raw_predictions) if has_validation else None
-        candidates = [("raw", model, raw_predictions, selection_key(raw_predictions) if has_validation else None,
-                       raw_operating)]
-        if ema is not None:
-            ema_predictions = predict(ema.model, validation, root, device, batch_size, workers, config,
-                                      "Real validation EMA checkpoint selection", loader=validation_loader)
-            candidates.append(("ema", ema.model, ema_predictions,
-                               selection_key(ema_predictions) if has_validation else None,
-                               selection_operating_point(ema_predictions) if has_validation else None))
+        raw_key = selection_key(raw_predictions, operating=raw_operating) if has_validation else None
+        candidates = [("raw", model, raw_predictions, raw_key, raw_operating)]
+        if ema is not None and ema_predictions is not None:
+            ema_operating = selection_operating_point(ema_predictions) if has_validation else None
+            ema_key = selection_key(ema_predictions, operating=ema_operating) if has_validation else None
+            candidates.append(("ema", ema.model, ema_predictions, ema_key, ema_operating))
         selected_source, selected_model, predictions, key, operating = max(
             candidates, key=lambda item: item[3] or ())
-        metrics = summarize(predictions)
+        raw_metrics = summarize(raw_predictions)
+        ema_metrics = summarize(candidates[1][2]) if len(candidates) > 1 else None
+        metrics = raw_metrics if selected_source == "raw" else ema_metrics
         # Warm-up epochs (frozen backbone) never become best.pt: an untrained epoch can meet the selection
         # constraints when trained epochs narrowly miss them, and win on that alone (17 Nov kept epoch 2).
         selectable = epoch > 5 or epochs <= 5
@@ -475,8 +654,8 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                "learning_rates": learning_rates, "backbone_frozen": epoch <= 5,
                "validation_metrics": metrics, "selection_key": key, "selected": improved,
                "selected_weight_source": selected_source,
-               "raw_validation_metrics": summarize(raw_predictions),
-               "ema_validation_metrics": summarize(candidates[1][2]) if len(candidates) > 1 else None,
+               "raw_validation_metrics": raw_metrics,
+               "ema_validation_metrics": ema_metrics,
                "selection_operating_point": operating,
                "raw_selection_operating_point": raw_operating,
                "ema_selection_operating_point": candidates[1][4] if len(candidates) > 1 else None,
@@ -485,20 +664,26 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                "sampled_real": sampled_real, "sampled_synthetic": sampled_synthetic,
                "sampled_real_positive": sampled_positive, "sampled_real_negative": sampled_negative}
         history.append(row)
+        # Copy GPU states to CPU once so writing both last.pt and best.pt never duplicates GPU->CPU transfers.
+        model_state_cpu = _cpu(model.state_dict())
+        ema_state_cpu = _cpu(ema.model.state_dict()) if ema is not None else None
+        optimizer_state_cpu = _cpu(optimizer.state_dict())
         saved = {**config, "epoch": epoch, "training_phase": "main", "phase_epoch": epoch,
                  "main_completed_epochs": completed,
-                 "model_state": model.state_dict(), "optimizer_state": optimizer.state_dict(),
+                 "model_state": model_state_cpu, "optimizer_state": optimizer_state_cpu,
                  "scheduler_state": scheduler.state_dict(), "scaler_state": scaler.state_dict(),
                  "best_selection_key": best, "best_geometry_error": best_error, "optimizer_updates": updates,
                  "amp_overflow_retries": overflow_retries,
-                 "ema_model_state": ema.model.state_dict() if ema is not None else None,
+                 "ema_model_state": ema_state_cpu,
                  "history": history, **_random_state(generator)}
         _atomic_torch_save(saved, output / "last.pt")
         if improved or not has_validation:
-            selected_saved = {**saved, "model_state": selected_model.state_dict(),
+            selected_state_cpu = ema_state_cpu if selected_source == "ema" else model_state_cpu
+            selected_saved = {**saved, "model_state": selected_state_cpu,
                               "selected_weight_source": selected_source}
             _atomic_torch_save(selected_saved, output / "best.pt")
-        _training_reports(output, history, best, not validation_has_both_classes)
+        _training_reports(output, history, best, not validation_has_both_classes,
+                          append_row=row if epoch > start else None)
         emit("extraction_epoch_completed", **row)
     result = {"model_version": model_version, "completed_epoch": completed,
               "best_selection_key": best, "training_phase": "main"}
@@ -533,6 +718,7 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
     if not any(item.card_present for item in selected):
         raise ValueError("Learning check requires real positive training photographs")
     device = _device(device_name, cuda_index)
+    enable_cuda_tf32(device)
     output = artifacts_root / model_version
     config = _configuration(selected, metadata, manifest, model_version, batch_size, seed, device, pretrained, True)
     config["learning_sample_ids"] = [item.sample_id for item in selected]
@@ -543,7 +729,7 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
         if previous["learning_sample_ids"] != config["learning_sample_ids"]:
             raise ValueError("Learning-check sample selection differs from its checkpoint")
     model = CardExtractor(pretrained=pretrained and previous is None).to(device)
-    optimizer = _optimizer(model)
+    optimizer = _optimizer(model, device)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda", init_scale=AMP_INITIAL_LOSS_SCALE)
     generator = torch.Generator().manual_seed(seed)
     start, history = 0, []
@@ -551,6 +737,10 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
     if previous:
         model.load_state_dict(previous["model_state"])
         optimizer.load_state_dict(previous["optimizer_state"])
+        for opt_state in optimizer.state.values():
+            for opt_key, opt_val in opt_state.items():
+                if isinstance(opt_val, torch.Tensor):
+                    opt_state[opt_key] = opt_val.to(device)
         scaler.load_state_dict(previous["scaler_state"])
         _restore_random(previous, generator)
         start, history = previous["optimizer_updates"], previous["history"]
@@ -584,7 +774,9 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
         optimizer.param_groups[0]["lr"] = 3e-5 if step >= 100 else 0.
         optimizer.param_groups[1]["lr"] = 3e-4 if step >= 100 else 1e-3
         images, corners, presence, _ = batches[step % len(batches)]
-        images, corners, presence = images.to(device), corners.to(device), presence.to(device)
+        images = images.to(device, non_blocking=True)
+        corners = corners.to(device, non_blocking=True)
+        presence = presence.to(device, non_blocking=True)
         loss, parts, retries = _optimizer_update(model, optimizer, scaler, images, corners, presence,
                                                  device, "Real-photo learning check", step)
         overflow_retries += retries

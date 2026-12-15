@@ -66,27 +66,75 @@ def measure_corners(corners, record: ExtractionRecord, quad_valid: bool) -> dict
             "orientation_correct": None if shift is None else shift == 0}
 
 
-def refine_predictions(refiner, predictions, records, root, device):
+def refine_predictions(refiner, predictions, records, root, device,
+                       frame_cache: dict[str, np.ndarray] | None = None, batch_size: int = 32):
     """Replay both phone refinement passes on cached coarse validation outputs; never re-run the extractor."""
     from .extraction_phone import TorchRefinerSession, phone_frame
-    from .extraction_mobile import refine_on_frame
+    from .extraction_mobile import _grid_affine
+    from .extraction_refiner import (CROP_HALF_EXTENT, CROP_SIZE, DEFAULT_PASSES, _diagonal, _pixels,
+                                     crop_frame, serve_refinement)
     session = TorchRefinerSession(refiner, device)
     lookup = {item.sample_id: item for item in records}
-    refined = []
-    for item in predictions:
-        row = dict(item)
-        if item["quad_valid"]:
-            record = lookup[item["sample_id"]]
+    refined = [dict(item) for item in predictions]
+
+    # Collect valid items grouped by (height, width) so we can batch grid_sample + refiner forwards on GPU.
+    by_shape: dict[tuple[int, int], list[tuple[int, ExtractionRecord, np.ndarray, np.ndarray, float, float]]] = {}
+    for row_index, item in enumerate(predictions):
+        if not item["quad_valid"]:
+            continue
+        record = lookup[item["sample_id"]]
+        if frame_cache is not None and item["sample_id"] in frame_cache:
+            frame = frame_cache[item["sample_id"]]
+        else:
             with Image.open(root / record.image_path) as image:
                 frame = phone_frame(image)
-            height, width = frame.shape[:2]
-            record = replace(record, image_width=width, image_height=height)
-            result = refine_on_frame(session, frame, item["corners"])
+        height, width = frame.shape[:2]
+        sized_record = replace(record, image_width=width, image_height=height)
+        coarse = _pixels(item["corners"], width, height)
+        diagonal = _diagonal(coarse)
+        step = 2 * CROP_HALF_EXTENT * diagonal / CROP_SIZE
+        if step >= 2:
+            result = serve_refinement(coarse, coarse, diagonal, [math.inf] * 4, item["corners"], width, height)
+            row = refined[row_index]
             row.update(corners=result["corners"], coarse_corner_errors=item["corner_errors"],
                        refined=result["refined"], corner_refined=result["corner_refined"],
                        refiner_uncertainty=result["corner_uncertainty"])
-            row.update(measure_corners(result["corners"], record, True))
-        refined.append(row)
+            row.update(measure_corners(result["corners"], sized_record, True))
+            continue
+        by_shape.setdefault((height, width), []).append((row_index, sized_record, frame, coarse, diagonal, step))
+
+    for (height, width), entries in by_shape.items():
+        for start in range(0, len(entries), batch_size):
+            chunk = entries[start : start + batch_size]
+            planar = np.stack([np.ascontiguousarray(entry[2].transpose(2, 0, 1)) for entry in chunk])
+            frames_centered = torch.from_numpy(planar).to(device, dtype=torch.float32, non_blocking=True) - session.fill
+            points_list = [entry[3].copy() for entry in chunk]
+            uncertainties: list[list[float | None]] = [[None] * 4 for _ in chunk]
+            for _ in range(DEFAULT_PASSES):
+                frames_batch = [[crop_frame(pts, corner_idx, entry[4]) for corner_idx in range(4)]
+                                for pts, entry in zip(points_list, chunk)]
+                affines = np.stack([
+                    np.stack([_grid_affine(origin, matrix, width, height) for origin, matrix in item_frames])
+                    for item_frames in frames_batch
+                ]).astype(np.float32)
+                predicted_batch, log_scale_batch = session.run_batch(frames_centered, affines)
+                for idx, (entry, item_frames) in enumerate(zip(chunk, frames_batch)):
+                    predicted = predicted_batch[idx].astype(np.float64)
+                    log_scale = log_scale_batch[idx].astype(np.float64)
+                    points_list[idx] = np.array([
+                        origin + matrix @ point for (origin, matrix), point in zip(item_frames, predicted)
+                    ])
+                    uncertainties[idx] = [float(value) for value in np.exp(log_scale) * entry[5] / entry[4]]
+            for idx, entry in enumerate(chunk):
+                row_index, sized_record, _, coarse, diagonal, _ = entry
+                item = predictions[row_index]
+                result = serve_refinement(points_list[idx], coarse, diagonal, uncertainties[idx],
+                                          item["corners"], width, height)
+                row = refined[row_index]
+                row.update(corners=result["corners"], coarse_corner_errors=item["corner_errors"],
+                           refined=result["refined"], corner_refined=result["corner_refined"],
+                           refiner_uncertainty=result["corner_uncertainty"])
+                row.update(measure_corners(result["corners"], sized_record, True))
     return refined
 
 
@@ -106,11 +154,11 @@ def predict(model, records: Sequence[ExtractionRecord], root: Path, device: torc
                                          mean=config.get("normalization_mean", NORMALIZE_MEAN),
                                          std=config.get("normalization_std", NORMALIZE_STD),
                                          coordinate_transform=coordinate_transform),
-                        batch_size=batch_size, num_workers=workers)
+                        batch_size=batch_size, num_workers=workers, pin_memory=device.type == "cuda")
     predictions = []
     with torch.inference_mode():
         for batch, (images, _, _, ids) in enumerate(loader, 1):
-            device_images = images.to(device)
+            device_images = images.to(device, non_blocking=True)
             if hasattr(model, "forward_geometry"):
                 outputs = model.forward_geometry(device_images)
                 if phone:
@@ -256,28 +304,73 @@ def summarize(predictions: Sequence[dict[str, Any]], threshold: float = 0.5,
 
 def selection_operating_point(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Find a provisional validation threshold without using the locked test set."""
-    scores = sorted({float(item["presence_probability"]) for item in predictions})
-    if any(not math.isfinite(score) or score < 0 or score > 1 for score in scores):
+    if not predictions:
+        return {"presence_threshold": .5, "constraints_met": False, "metrics": summarize(predictions, .5, 0.)}
+    probs = np.array([float(item["presence_probability"]) for item in predictions], dtype=np.float64)
+    if not np.isfinite(probs).all() or (probs < 0).any() or (probs > 1).any():
         raise ValueError("Checkpoint selection requires finite presence probabilities in [0, 1]")
-    thresholds = sorted({0., .5, 1., *scores, *((left + right) / 2
-                                               for left, right in zip(scores, scores[1:]))})
-    candidates = []
-    for threshold in thresholds:
-        metrics = summarize(predictions, threshold, 0.)
-        negative_acceptance = metrics["negative_acceptance_rate"]
-        # A few accepted no-card photos are tolerated (2, or 3% of many): with dozens of hard negatives a hard
-        # zero rejects every trained epoch, and the serving threshold is calibrated separately afterwards anyway.
-        eligible = (metrics["positives"] > 0 and (metrics["presence_recall"] or 0.) >= .9
-                    and (metrics["negatives"] == 0 or negative_acceptance is not None
-                         and negative_acceptance * metrics["negatives"] <= max(2, .03 * metrics["negatives"]) + 1e-9))
-        key = ((1 if eligible else 0), metrics["correct_warp_coverage"] or 0.,
-               metrics["accepted_warp_coverage"] or 0., -(negative_acceptance or 0.),
-               metrics["presence_recall"] or 0., threshold)
-        candidates.append((key, threshold, metrics, eligible))
-    if not candidates:
-        metrics = summarize(predictions, .5, 0.)
-        return {"presence_threshold": .5, "constraints_met": False, "metrics": metrics}
-    _, threshold, metrics, eligible = max(candidates, key=lambda item: item[0])
+    unique_scores = np.unique(probs)
+    mids = (unique_scores[:-1] + unique_scores[1:]) / 2 if len(unique_scores) > 1 else np.empty(0, dtype=np.float64)
+    thresholds = np.unique(np.concatenate(([0., .5, 1.], unique_scores, mids)))
+
+    order = np.argsort(probs, kind="mergesort")
+    sorted_probs = probs[order]
+    actual = np.array([bool(item["actual_present"]) for item in predictions], dtype=np.bool_)[order]
+    quad_valid = np.array([bool(item["quad_valid"]) for item in predictions], dtype=np.bool_)[order]
+    margin_ok = np.array([float(item.get("ambiguity_margin", math.inf)) >= 0. for item in predictions], dtype=np.bool_)[order]
+    warp_ok = np.array([item.get("warp_error") is not None and item["warp_error"] <= 0.03
+                        for item in predictions], dtype=np.bool_)[order]
+
+    positives = int(actual.sum())
+    negatives = len(predictions) - positives
+    accepted_mask = quad_valid & margin_ok
+
+    def suffix_sum(flags: np.ndarray) -> np.ndarray:
+        out = np.zeros(len(flags) + 1, dtype=np.int64)
+        out[:-1] = np.cumsum(flags[::-1], dtype=np.int64)[::-1]
+        return out
+
+    true_suf = suffix_sum(actual)
+    acc_pos_suf = suffix_sum(accepted_mask & actual)
+    acc_neg_suf = suffix_sum(accepted_mask & ~actual)
+    succ_suf = suffix_sum(accepted_mask & actual & warp_ok)
+
+    idx = np.searchsorted(sorted_probs, thresholds, side="left")
+    true_cnt = true_suf[idx]
+    acc_pos_cnt = acc_pos_suf[idx]
+    acc_neg_cnt = acc_neg_suf[idx]
+    succ_cnt = succ_suf[idx]
+
+    if positives > 0:
+        presence_recall = true_cnt / positives
+        correct_warp_coverage = succ_cnt / positives
+        accepted_warp_coverage = acc_pos_cnt / positives
+    else:
+        presence_recall = np.zeros_like(thresholds)
+        correct_warp_coverage = np.zeros_like(thresholds)
+        accepted_warp_coverage = np.zeros_like(thresholds)
+    negative_acceptance = (acc_neg_cnt / negatives) if negatives > 0 else np.zeros_like(thresholds)
+
+    # A few accepted no-card photos are tolerated (2, or 3% of many): with dozens of hard negatives a hard
+    # zero rejects every trained epoch, and the serving threshold is calibrated separately afterwards anyway.
+    neg_limit = max(2, .03 * negatives) + 1e-9
+    eligible_arr = ((positives > 0) & (presence_recall >= .9)
+                    & ((negatives == 0) | (acc_neg_cnt <= neg_limit)))
+
+    best_index = max(
+        range(len(thresholds)),
+        key=lambda i: (
+            1 if eligible_arr[i] else 0,
+            float(correct_warp_coverage[i]),
+            float(accepted_warp_coverage[i]),
+            -float(negative_acceptance[i]),
+            float(presence_recall[i]),
+            float(thresholds[i]),
+        ),
+    )
+    threshold = float(thresholds[best_index])
+    eligible = bool(eligible_arr[best_index])
+    metrics = summarize(predictions, threshold, 0.)
     return {"presence_threshold": threshold, "constraints_met": eligible, "metrics": metrics}
 
 
@@ -296,9 +389,10 @@ def robust_geometry_error(predictions: Sequence[dict[str, Any]]) -> float | None
                           for item in positive]))
 
 
-def selection_key(predictions: Sequence[dict[str, Any]]) -> tuple[bool, float, float, float, float, float, float]:
+def selection_key(predictions: Sequence[dict[str, Any]],
+                  operating: dict[str, Any] | None = None) -> tuple[bool, float, float, float, float, float, float]:
     """Rank the safe operating point first, then continuous geometry, then coverage counts."""
-    operating = selection_operating_point(predictions)
+    operating = operating if operating is not None else selection_operating_point(predictions)
     forced = summarize(predictions, 0., 0.)
     metrics = operating["metrics"]
     robust = robust_geometry_error(predictions)

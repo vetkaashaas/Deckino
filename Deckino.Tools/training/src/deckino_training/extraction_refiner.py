@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import random
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -33,10 +34,11 @@ from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
 from torchvision.transforms import functional as TF
 
 from .events import emit
-from .extraction import (NORMALIZE_MEAN, NORMALIZE_STD, ExtractionRecord, _atomic_torch_save, _device,
+from .extraction import (NORMALIZE_MEAN, NORMALIZE_STD, ExtractionRecord, _atomic_torch_save, _cpu, _device,
                          _sha256, _validate_quad, _write_json, read_manifest)
 from .extraction_augmentation import _apply_camera_artifacts
 from .extraction_network import SpatialRefinement
+from .model import enable_cuda_tf32
 
 REFINER_ARCHITECTURE = "mobilenetv3-small-corner-refiner-v1"
 REFINER_SCHEMA_VERSION = 1
@@ -68,6 +70,32 @@ MAXIMUM_PHOTO_REGRESSION = .01  # A one-percent-of-diagonal worst-corner regress
 # behind the card) veto a refiner that fixed ~27 others; a share keeps the guard as strict as the set is large.
 MAXIMUM_REGRESSION_SHARE = .02  # photos whose worst corner moves more than MAXIMUM_PHOTO_REGRESSION further off
 MAXIMUM_NEW_FAILURE_SHARE = .01  # photos pushed past 4%; it must also fix more photos than it pushes past
+
+
+_REFINER_AXIS_CACHE: dict[tuple[torch.device, int, int], tuple[Tensor, Tensor]] = {}
+_REFINER_GRID_CACHE: dict[tuple[torch.device, int, int], tuple[Tensor, Tensor]] = {}
+
+
+def _refiner_axes(device: torch.device, height: int, width: int) -> tuple[Tensor, Tensor]:
+    if torch.jit.is_tracing():
+        return (torch.arange(width, device=device, dtype=torch.float32) * OUTPUT_STRIDE,
+                torch.arange(height, device=device, dtype=torch.float32) * OUTPUT_STRIDE)
+    key = (device, height, width)
+    cached = _REFINER_AXIS_CACHE.get(key)
+    if cached is None:
+        cached = (torch.arange(width, device=device, dtype=torch.float32) * OUTPUT_STRIDE,
+                  torch.arange(height, device=device, dtype=torch.float32) * OUTPUT_STRIDE)
+        _REFINER_AXIS_CACHE[key] = cached
+    return cached
+
+
+def _refiner_grid(device: torch.device, height: int, width: int) -> tuple[Tensor, Tensor]:
+    key = (device, height, width)
+    cached = _REFINER_GRID_CACHE.get(key)
+    if cached is None:
+        cached = torch.meshgrid(torch.arange(height, device=device), torch.arange(width, device=device), indexing="ij")
+        _REFINER_GRID_CACHE[key] = cached
+    return cached
 
 
 class CornerRefiner(nn.Module):
@@ -105,8 +133,7 @@ class CornerRefiner(nn.Module):
         height, width = logits.shape[-2:]
         distribution = logits.flatten(1).softmax(-1).reshape_as(logits)
         # A stride-2 cell j is centred on crop pixel 2j.
-        xs = torch.arange(width, device=logits.device, dtype=torch.float32) * OUTPUT_STRIDE
-        ys = torch.arange(height, device=logits.device, dtype=torch.float32) * OUTPUT_STRIDE
+        xs, ys = _refiner_axes(logits.device, height, width)
         points = torch.stack(((distribution.sum(1) * xs).sum(-1), (distribution.sum(2) * ys).sum(-1)), dim=-1)
         pooled = torch.cat((F.adaptive_avg_pool2d(maps[3], 1).flatten(1), F.adaptive_avg_pool2d(spatial, 1).flatten(1)), 1)
         log_scale = self.uncertainty_head(pooled).float()[:, 0].clamp(-4., 4.)
@@ -121,8 +148,7 @@ def refiner_loss(outputs: dict[str, Tensor], targets: Tensor, valid: Tensor) -> 
     l1 = (error * weight).sum() / count
     logits = outputs["logits"]
     height, width = logits.shape[-2:]
-    ys, xs = torch.meshgrid(torch.arange(height, device=logits.device), torch.arange(width, device=logits.device),
-                            indexing="ij")
+    ys, xs = _refiner_grid(logits.device, height, width)
     cells = targets / OUTPUT_STRIDE
     gaussian = torch.exp(-((xs[None] - cells[:, 0, None, None]) ** 2 + (ys[None] - cells[:, 1, None, None]) ** 2)
                          / (2 * HEATMAP_SIGMA_CELLS ** 2))
@@ -373,11 +399,12 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
     if not training:
         raise ValueError("Refiner training requires annotated positive photographs")
     device = _device(device_name, cuda_index)
+    enable_cuda_tf32(device)
     output = artifacts_root.resolve() / model_version
     output.mkdir(parents=True, exist_ok=True)
     from .extraction import _load_model, _write_jsonl
     from .extraction_evaluation import predict, refine_predictions, summarize
-    from .extraction_phone import PHONE_PIPELINE_POLICY
+    from .extraction_phone import PHONE_PIPELINE_POLICY, phone_frame
     coarse_checkpoint = coarse_checkpoint or output / "best.pt"
     if not coarse_checkpoint.is_file():
         raise ValueError("Train the coarse extractor before selecting its corner refiner")
@@ -386,10 +413,22 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
         raise ValueError("Refiner selection extractor was trained on a different manifest snapshot")
     if not any(item.card_present for item in validation):
         raise ValueError("Refiner selection requires independent real validation card photographs")
-    coarse_validation = predict(coarse_model, validation, root, device, batch_size, workers, coarse_config,
+    coarse_validation = predict(coarse_model, validation, root, device, max(batch_size, 128), workers, coarse_config,
                                 "Phone coarse validation for refiner selection")
     del coarse_model
     _write_jsonl(output / "refiner-validation-coarse.jsonl", coarse_validation)
+    # Pre-decode static validation phone_frames once (~690 MB for 750 photos) so 60 epochs of refine_predictions
+    # never re-open 45,000 JPEGs from disk.
+    valid_ids = {item["sample_id"] for item in coarse_validation if item["quad_valid"]}
+    valid_records = [item for item in validation if item.sample_id in valid_ids]
+    def _decode_val_frame(record: ExtractionRecord) -> tuple[str, np.ndarray]:
+        with Image.open(root / record.image_path) as image:
+            return record.sample_id, phone_frame(image)
+    if workers > 0 and len(valid_records) > 1:
+        with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
+            val_frame_cache = dict(pool.map(_decode_val_frame, valid_records))
+    else:
+        val_frame_cache = dict(_decode_val_frame(record) for record in valid_records)
     config = _configuration(records, manifest, model_version, seed, pretrained, epochs, batch_size)
     config.update(learning_rate=learning_rate, selection_policy=REFINER_SELECTION_POLICY,
                   evaluation_pipeline=PHONE_PIPELINE_POLICY, coarse_checkpoint_sha256=_sha256(coarse_checkpoint),
@@ -403,7 +442,8 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
             if checkpoint.get(key) != config.get(key):
                 raise ValueError(f"Resume refiner checkpoint {key} does not match this run; start a fresh run")
     model = CornerRefiner(pretrained=pretrained and checkpoint is None).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4,
+                                  fused=(device.type == "cuda"))
     total_steps = epochs
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda index: min(1., (index + 1) / 3)
                                                   * (.02 + .98 * (1 + math.cos(math.pi * index / total_steps)) / 2))
@@ -412,6 +452,10 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
     if checkpoint:
         model.load_state_dict(checkpoint["model_state"])
         optimizer.load_state_dict(checkpoint["optimizer_state"])
+        for opt_state in optimizer.state.values():
+            for opt_key, opt_val in opt_state.items():
+                if isinstance(opt_val, Tensor):
+                    opt_state[opt_key] = opt_val.to(device)
         scheduler.load_state_dict(checkpoint["scheduler_state"])
         scaler.load_state_dict(checkpoint["scaler_state"])
         start, best, history = checkpoint["epoch"] + 1, checkpoint["best_mean_corner_error"], checkpoint["history"]
@@ -425,33 +469,41 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
                         drop_last=len(dataset) > batch_size,
                         generator=torch.Generator().manual_seed(seed))
     _write_json(output / "refiner-config.json", config)
+    refiner_loss_keys = ("loss", "point_l1", "heatmap_kl", "uncertainty_nll")
     for epoch in range(start, epochs + 1):
         dataset.epoch = epoch
         model.train()
-        totals: dict[str, float] = {}
+        gpu_totals = {key: torch.zeros((), device=device) for key in refiner_loss_keys}
         steps = len(loader) if max_batches is None else min(len(loader), max_batches)
         for batch, (crops, targets, valid, _) in enumerate(loader, 1):
             if batch > steps:
                 break
-            crops, targets, valid = crops.to(device), targets.to(device), valid.to(device)
+            crops = crops.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            valid = valid.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
                 outputs = model(crops)
             loss, parts = refiner_loss(outputs, targets, valid)
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}, batch {batch}")
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.)
             scaler.step(optimizer)
             scaler.update()
-            for key, value in {"loss": loss, **parts}.items():
-                totals[key] = totals.get(key, 0.) + float(value.detach())
+            gpu_totals["loss"] = gpu_totals["loss"] + loss.detach()
+            for key, value in parts.items():
+                gpu_totals[key] = gpu_totals[key] + value.detach()
             if batch == 1 or batch == steps or batch % 10 == 0:
+                host_vals = torch.stack([gpu_totals[key] for key in refiner_loss_keys]).cpu().tolist()
+                if not math.isfinite(host_vals[0]):
+                    raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}, batch {batch}")
                 emit("extraction_refiner_progress", epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
-                     **{key: value / batch for key, value in totals.items()})
+                     **{key: value / batch for key, value in zip(refiner_loss_keys, host_vals)})
+        totals = dict(zip(refiner_loss_keys, torch.stack([gpu_totals[key] for key in refiner_loss_keys]).cpu().tolist()))
+        if not math.isfinite(totals["loss"]):
+            raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}")
         scheduler.step()
-        predictions = refine_predictions(model, coarse_validation, validation, root, device)
+        predictions = refine_predictions(model, coarse_validation, validation, root, device, frame_cache=val_frame_cache)
         metrics = summarize(predictions, 0., 0.)
         decision = refiner_selection(predictions, best_predictions if best_predictions is not None else coarse_validation)
         improved = decision["eligible"] and (best_key is None or tuple(decision["key"]) > tuple(best_key))
@@ -460,10 +512,11 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
         row = {"epoch": epoch, **{key: value / max(1, steps) for key, value in totals.items()},
                "validation": metrics, "selection": decision, "selected": improved}
         history.append(row)
-        saved = {**config, "epoch": epoch, "model_state": model.state_dict(), "history": history,
+        model_state_cpu = _cpu(model.state_dict())
+        saved = {**config, "epoch": epoch, "model_state": model_state_cpu, "history": history,
                  "best_mean_corner_error": best, "validation_metrics": metrics,
                  "best_selection_key": best_key, "best_validation_predictions": best_predictions}
-        _atomic_torch_save({**saved, "optimizer_state": optimizer.state_dict(),
+        _atomic_torch_save({**saved, "optimizer_state": _cpu(optimizer.state_dict()),
                             "scheduler_state": scheduler.state_dict(), "scaler_state": scaler.state_dict()},
                            output / "refiner-last.pt")
         if improved:

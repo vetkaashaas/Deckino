@@ -254,7 +254,7 @@ impl SetIdentifierWorkflowService {
                         "--cuda-device-index",
                         profile.device_index,
                         "--batch-size",
-                        state.batch_size,
+                        (state.batch_size * 4).max(256),
                         "--workers",
                         training_workers(),
                     ],

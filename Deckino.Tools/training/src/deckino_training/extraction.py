@@ -5,6 +5,7 @@ import json
 import math
 import random
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -112,19 +113,26 @@ def _image_dimensions(path: Path) -> tuple[int, int]:
         return image.size
 
 
-def _perceptual_hash(path: Path) -> tuple[int, tuple[float, float, float], np.ndarray]:
-    """Return a difference hash plus mean colour for conservative leakage detection."""
-    with Image.open(path) as image:
-        rgb = np.asarray(image.convert("RGB").resize((32, 32), Image.Resampling.BILINEAR), dtype=np.float32)
-        grayscale = image.convert("L")
-        pixels = np.asarray(grayscale.resize((9, 8), Image.Resampling.BILINEAR), dtype=np.int16)
-        structure = np.asarray(grayscale.resize((16, 16), Image.Resampling.BILINEAR), dtype=np.float32)
-        structure -= structure.mean()
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+
+
+def _perceptual_hash_from_image(image: Image.Image) -> tuple[int, tuple[float, float, float], np.ndarray]:
+    rgb = np.asarray(image.convert("RGB").resize((32, 32), Image.Resampling.BILINEAR), dtype=np.float32)
+    grayscale = image.convert("L")
+    pixels = np.asarray(grayscale.resize((9, 8), Image.Resampling.BILINEAR), dtype=np.int16)
+    structure = np.asarray(grayscale.resize((16, 16), Image.Resampling.BILINEAR), dtype=np.float32)
+    structure -= structure.mean()
     bits = (pixels[:, 1:] >= pixels[:, :-1]).reshape(-1)
     value = 0
     for bit in bits:
         value = (value << 1) | int(bit)
     return value, tuple(float(channel) for channel in rgb.mean(axis=(0, 1))), structure
+
+
+def _perceptual_hash(path: Path) -> tuple[int, tuple[float, float, float], np.ndarray]:
+    """Return a difference hash plus mean colour for conservative leakage detection."""
+    with Image.open(path) as image:
+        return _perceptual_hash_from_image(image)
 
 
 def _validate_quad(corners: Sequence[dict[str, float]]) -> None:
@@ -160,18 +168,25 @@ def _validate_quad(corners: Sequence[dict[str, float]]) -> None:
         raise ValueError("Card quadrilateral produces a non-finite 315x440 homography")
 
 
-def _sidecar_to_record(sidecar: Path, data_root: Path, dataset_version: str) -> tuple[dict[str, Any], Path]:
-    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+def _sidecar_to_record(sidecar: Path, data_root: Path, dataset_version: str,
+                       payload: dict[str, Any] | None = None,
+                       include_perceptual: bool = False):
+    if payload is None:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
     image_file = payload.get("ImageFile")
     if not isinstance(image_file, str) or Path(image_file).name != image_file:
         raise ValueError(f"{sidecar}: ImageFile must be a local filename")
     image_path = sidecar.parent / image_file
     if not image_path.is_file():
         raise ValueError(f"{sidecar}: matching image does not exist")
+    perceptual_data = None
     with Image.open(image_path) as source_image:
         if source_image.getexif().get(274) not in (None, 1):
             raise ValueError(f"{sidecar}: stored image still has a non-normalized EXIF orientation")
-    width, height = _image_dimensions(image_path)
+        source_image.load()
+        width, height = source_image.size
+        if include_perceptual:
+            perceptual_data = _perceptual_hash_from_image(source_image)
     if (payload.get("SchemaVersion") != 1
             or payload.get("DatasetVersion") != ANNOTATION_DATASET_VERSION):
         raise ValueError(f"{sidecar}: incompatible annotation schema or dataset version")
@@ -200,7 +215,7 @@ def _sidecar_to_record(sidecar: Path, data_root: Path, dataset_version: str) -> 
     # Each photo is split on its own: how many photos were taken in one sitting must not decide where they go. Bursts
     # of the same frame are still kept together by the near-duplicate merge in prepare.
     capture, evidence = f"photo:{image_hash}", {"method": "photo"}
-    return ({
+    record_dict = {
         "image_path": relative,
         "image_sha256": image_hash,
         "image_width": width,
@@ -220,7 +235,10 @@ def _sidecar_to_record(sidecar: Path, data_root: Path, dataset_version: str) -> 
         "generation_seed": None,
         "requested_split": payload.get("Split"),
         "corner_convention": payload.get("CornerConvention"),
-    }, image_path)
+    }
+    if include_perceptual:
+        return record_dict, image_path, perceptual_data
+    return record_dict, image_path
 
 
 def inspect_foreign_dataset(input_root: Path, output: Path) -> dict[str, Any]:
@@ -399,22 +417,50 @@ def prepare_extraction_dataset(
             emit("extraction_preparation_progress", phase=phase, completed=completed,
                  total=total, detail=detail)
 
-    cut_off = 0
-    for index, sidecar in enumerate(sidecars, start=1):
+    def _process_sidecar(sidecar: Path):
         try:
+            sidecar_bytes = sidecar.read_bytes()
+            payload = json.loads(sidecar_bytes.decode("utf-8"))
             # A card cut off by the photo edge is neither a card (its corners can't all be placed) nor a no-card
             # example (that taught the extractor to doubt clear cards): it stays in the library, out of training.
-            if json.loads(sidecar.read_text(encoding="utf-8")).get("CardCutOff"):
-                cut_off += 1
-                progress("annotations", index, len(sidecars), "Validating annotated photographs")
-                continue
-            value, _ = _sidecar_to_record(sidecar, data_root, dataset_version)
-            raw.append(value)
-            annotation_inventory.append({"annotation_path": _safe_relative(sidecar, data_root),
-                                         "sha256": _sha256(sidecar)})
+            if payload.get("CardCutOff"):
+                return ("cut_off", None, None, None)
+            value, _, perceptual_data = _sidecar_to_record(
+                sidecar, data_root, dataset_version, payload=payload, include_perceptual=True
+            )
+            inv = {"annotation_path": _safe_relative(sidecar, data_root),
+                   "sha256": hashlib.sha256(sidecar_bytes).hexdigest()}
+            return ("ok", value, inv, perceptual_data)
         except (OSError, ValueError, json.JSONDecodeError) as error:
-            errors.append(str(error))
-        progress("annotations", index, len(sidecars), "Validating annotated photographs")
+            return ("error", str(error), None, None)
+
+    cut_off = 0
+    perceptual_by_index: list[tuple[int, tuple[float, float, float], np.ndarray]] = []
+    if len(sidecars) > 8:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            sidecar_results = pool.map(_process_sidecar, sidecars)
+            for index, (status, value, inv, pdata) in enumerate(sidecar_results, start=1):
+                if status == "cut_off":
+                    cut_off += 1
+                elif status == "ok":
+                    raw.append(value)
+                    annotation_inventory.append(inv)
+                    perceptual_by_index.append(pdata)
+                else:
+                    errors.append(value)
+                progress("annotations", index, len(sidecars), "Validating annotated photographs")
+    else:
+        for index, sidecar in enumerate(sidecars, start=1):
+            status, value, inv, pdata = _process_sidecar(sidecar)
+            if status == "cut_off":
+                cut_off += 1
+            elif status == "ok":
+                raw.append(value)
+                annotation_inventory.append(inv)
+                perceptual_by_index.append(pdata)
+            else:
+                errors.append(value)
+            progress("annotations", index, len(sidecars), "Validating annotated photographs")
     if errors:
         _write_json(export_root / "preparation-errors.json", {"errors": errors[:200]})
         raise ValueError(f"{len(errors)} extraction annotations are invalid; see preparation-errors.json")
@@ -484,21 +530,48 @@ def prepare_extraction_dataset(
         group_parent[second] = first
 
     hashes: list[tuple[str, int, tuple[float, float, float], np.ndarray, str]] = []
-    for index, item in enumerate(raw, start=1):
-        image_path = data_root / item["image_path"]
-        perceptual, mean_rgb, structure = _perceptual_hash(image_path)
+    for index, (item, (perceptual, mean_rgb, structure)) in enumerate(zip(raw, perceptual_by_index), start=1):
         hashes.append((item["image_sha256"], perceptual, mean_rgb, structure, item["source_group"]))
         progress("real_image_hashes", index, len(raw), "Grouping related camera photographs")
     near_duplicate_pairs = 0
-    for index, (digest, perceptual, mean_rgb, structure, group) in enumerate(hashes):
-        for other_digest, other_perceptual, other_mean_rgb, other_structure, other_group in hashes[:index]:
-            colour_distance = math.dist(mean_rgb, other_mean_rgb)
-            structural_distance = float(np.mean(np.abs(structure - other_structure)))
-            if digest == other_digest or ((perceptual ^ other_perceptual).bit_count() <= 4
-                                          and colour_distance <= 35 and structural_distance <= 1):
-                if find(group) != find(other_group):
-                    near_duplicate_pairs += 1
-                merge(group, other_group)
+    n_hashes = len(hashes)
+    if n_hashes > 1:
+        # Vectorized block Hamming check filters >99.99% of pairs before touching mean_rgb or 16x16 structure.
+        perceptual_u64 = np.array([item[1] for item in hashes], dtype=np.uint64)
+        perceptual_bytes = perceptual_u64.view(np.uint8).reshape(n_hashes, 8)
+        digest_indices: dict[str, list[int]] = {}
+        for idx, item in enumerate(hashes):
+            digest_indices.setdefault(item[0], []).append(idx)
+        candidates_by_row: list[set[int]] = [set() for _ in range(n_hashes)]
+        for indices in digest_indices.values():
+            if len(indices) > 1:
+                for pos in range(1, len(indices)):
+                    row_i = indices[pos]
+                    candidates_by_row[row_i].update(indices[:pos])
+        block = 512
+        for start in range(0, n_hashes, block):
+            end = min(start + block, n_hashes)
+            xor = perceptual_bytes[start:end, None, :] ^ perceptual_bytes[None, :end, :]
+            distances = _POPCOUNT_LUT[xor].sum(axis=2)
+            rows_b, cols_b = np.nonzero(distances <= 4)
+            for bi, j in zip(rows_b.tolist(), cols_b.tolist()):
+                i = start + bi
+                if j < i:
+                    candidates_by_row[i].add(j)
+        for index in range(1, n_hashes):
+            if not candidates_by_row[index]:
+                continue
+            digest, perceptual, mean_rgb, structure, group = hashes[index]
+            for other_index in sorted(candidates_by_row[index]):
+                other_digest, other_perceptual, other_mean_rgb, other_structure, other_group = hashes[other_index]
+                if digest == other_digest or (
+                    (perceptual ^ other_perceptual).bit_count() <= 4
+                    and math.dist(mean_rgb, other_mean_rgb) <= 35
+                    and float(np.mean(np.abs(structure - other_structure))) <= 1
+                ):
+                    if find(group) != find(other_group):
+                        near_duplicate_pairs += 1
+                    merge(group, other_group)
     for item in raw:
         item["source_group"] = find(item["source_group"])
     # v3: photos split one by one. A new file rather than v2's, so every photo is reassigned once (v2 had sent whole

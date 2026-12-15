@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import random
+import shutil
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -228,25 +230,26 @@ class ArcMarginProduct(nn.Module):
         super().__init__()
         self.scale = scale
         self.margin = margin
+        self._cos_m = math.cos(margin)
+        self._sin_m = math.sin(margin)
+        self._threshold = math.cos(math.pi - margin)
+        self._mm = math.sin(math.pi - margin) * margin
         self.weight = nn.Parameter(torch.empty(class_count, embedding_dim))
         nn.init.xavier_uniform_(self.weight)
 
     def forward(self, embeddings: Tensor, labels: Tensor) -> Tensor:
-        cosine = F.linear(F.normalize(embeddings), F.normalize(self.weight)).clamp(
-            -1 + 1e-7, 1 - 1e-7
-        )
-        sine = torch.sqrt((1.0 - cosine.square()).clamp_min(1e-7))
-        phi = cosine * math.cos(self.margin) - sine * math.sin(self.margin)
-        threshold = math.cos(math.pi - self.margin)
-        phi = torch.where(
-            cosine > threshold,
-            phi,
-            cosine - math.sin(math.pi - self.margin) * self.margin,
-        )
-        # Equality avoids allocating a separate integer one-hot tensor.
-        class_indices = torch.arange(self.weight.shape[0], device=labels.device)
-        one_hot = labels.unsqueeze(1).eq(class_indices).to(dtype=cosine.dtype)
-        return (one_hot * phi + (1.0 - one_hot) * cosine) * self.scale
+        # Normalize in FP32 so unit norms never underflow under autocast, while letting
+        # F.linear use Tensor Cores (FP16 under autocast or TF32 in FP32).
+        cosine = F.linear(F.normalize(embeddings.float()), F.normalize(self.weight.float()))
+        # Only the ground-truth class per row receives the additive angular margin; computing
+        # sqrt/phi/where on just [B, 1] instead of [B, C] avoids gigabytes of wasted VRAM traffic.
+        target_idx = labels.unsqueeze(1)
+        target_cos = cosine.gather(1, target_idx).float().clamp(-1.0 + 1e-7, 1.0 - 1e-7)
+        target_sin = torch.sqrt((1.0 - target_cos.square()).clamp_min(1e-7))
+        target_phi = target_cos * self._cos_m - target_sin * self._sin_m
+        target_phi = torch.where(target_cos > self._threshold, target_phi, target_cos - self._mm)
+        logits = cosine.scatter(1, target_idx, target_phi.to(cosine.dtype))
+        return logits * self.scale
 
     def centers(self) -> Tensor:
         return F.normalize(self.weight.detach(), dim=1)
@@ -406,6 +409,24 @@ def calibrate_thresholds(
         coverage=coverage,
         qualified=qualified,
     )
+
+
+def enable_cuda_tf32(device: torch.device) -> None:
+    """Enable TF32 Tensor Cores on Ampere+ CUDA GPUs without touching cudnn.benchmark."""
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+
+def hardlink_or_copy(source: Path, destination: Path) -> None:
+    """Atomically publish ``destination`` from ``source`` via hardlink (zero bytes copied) with copy fallback."""
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary.unlink(missing_ok=True)
+    try:
+        os.link(source, temporary)
+    except OSError:
+        shutil.copyfile(source, temporary)
+    temporary.replace(destination)
 
 
 def evaluate_model(

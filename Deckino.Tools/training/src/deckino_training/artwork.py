@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import functional as TF
 
 from .camera_augmentation import (AUGMENTATION_RECIPES, CAMERA_REAL_RECIPE, DEFAULT_RECIPE, LEGACY_RECIPE,
-                                  CameraDegradation)
+                                  CameraDegradation, gpu_color_jitter, gpu_random_erasing)
 from .events import emit
 from .model import (
     CARD_ART_BOX,
@@ -313,17 +313,28 @@ ART_CROP_SIDE = 256
 ART_CROP_CACHE = f"art-crops/{'-'.join(map(str, CARD_ART_BOX))}-{ART_CROP_SIDE}"
 
 
-def _reference(root: Path, record: ArtworkRecord) -> Image.Image:
+def _reference(root: Path, record: ArtworkRecord, verified_cache: set[str] | None = None) -> Image.Image:
     """A manifest image as the phone sees that card: the recognition box of the full card."""
-    source_path = root / record.image_path
+    cache_key = f"{record.input_kind}:{record.image_path}"
     cached = root / ART_CROP_CACHE / record.input_kind / record.image_path
-    with contextlib.suppress(OSError):
+    if verified_cache is not None and cache_key in verified_cache:
+        try:
+            with Image.open(cached) as image:
+                image.load()
+                return image.copy() if image.mode == "RGB" else image.convert("RGB")
+        except (OSError, ValueError):
+            verified_cache.discard(cache_key)
+    source_path = root / record.image_path
+    with contextlib.suppress(OSError, ValueError):
         # A scan downloaded again since its box was cut is cut again.
         if cached.stat().st_mtime >= source_path.stat().st_mtime:
             with Image.open(cached) as image:
-                return image.convert("RGB")
+                image.load()
+                if verified_cache is not None:
+                    verified_cache.add(cache_key)
+                return image.copy() if image.mode == "RGB" else image.convert("RGB")
     with Image.open(source_path) as source:
-        image = crop_card_art(source.convert("RGB"), record.input_kind)
+        image = crop_card_art(source if source.mode == "RGB" else source.convert("RGB"), record.input_kind)
     # Every use resizes it to IMAGE_SIZE, so a short side of 256 loses nothing and halves the disk and the decode.
     scale = ART_CROP_SIDE / min(image.size)
     if scale < 1:
@@ -335,6 +346,8 @@ def _reference(root: Path, record: ArtworkRecord) -> Image.Image:
         # Full-resolution colour: at its default 4:2:0, PIL blurs the colour of saturated art.
         image.save(temporary, "JPEG", quality=95, subsampling=0)
         temporary.replace(cached)
+        if verified_cache is not None:
+            verified_cache.add(cache_key)
     with contextlib.suppress(OSError):
         temporary.unlink(missing_ok=True)
     return image
@@ -467,17 +480,23 @@ class PrototypeViewsDataset(Dataset[Tensor]):
 
 
 class PairedArtworkDataset(Dataset[tuple[Tensor, Tensor, int]]):
-    def __init__(self, root: Path, records: Sequence[ArtworkRecord], augmentation: str = LEGACY_RECIPE) -> None:
+    def __init__(self, root: Path, records: Sequence[ArtworkRecord], augmentation: str = LEGACY_RECIPE,
+                 gpu_color_jitter: bool = False) -> None:
         self.root = root
         self.records = list(records)
+        self._verified_cache: set[str] = set()
         # Camera recipes leave their damage to CameraDegradation, batched on the training device.
-        self.transform = build_train_transform(augmentation) if augmentation == LEGACY_RECIPE else camera_framing()
+        self.transform = (
+            build_train_transform(augmentation)
+            if augmentation == LEGACY_RECIPE
+            else camera_framing(include_color_jitter=not gpu_color_jitter)
+        )
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, index: int) -> tuple[Tensor, Tensor, int]:
-        image = _reference(self.root, self.records[index])
+        image = _reference(self.root, self.records[index], self._verified_cache)
         return self.transform(image), self.transform(image), index
 
 
@@ -708,13 +727,15 @@ def train_artwork(
         **config,
         "epochs": epochs,
     })
+    use_gpu_color_jitter = augmentation != LEGACY_RECIPE
     loader = DataLoader(
-        PairedArtworkDataset(root, prototypes, augmentation),
+        PairedArtworkDataset(root, prototypes, augmentation, gpu_color_jitter=use_gpu_color_jitter),
         # Real photo pairs take their places in the batch, so it stays the size the GPU profile was tested at.
         batch_size=config["scan_pairs_per_batch"],
         shuffle=True,
         num_workers=workers,
         pin_memory=device.type == "cuda",
+        prefetch_factor=4 if workers else None,
         drop_last=True,
         # On Windows each epoch would otherwise start every worker again, each importing torch.
         persistent_workers=workers > 0,
@@ -723,12 +744,13 @@ def train_artwork(
     if real_photos:
         from .artwork_real_photos import RealPhotoPairDataset
         real_batches = _endless(DataLoader(
-            RealPhotoPairDataset(real_photos),
+            RealPhotoPairDataset(real_photos, data_root=root, gpu_augment=True),
             batch_size=real_pairs,
             shuffle=True,
             # A few crops per step; two workers keep up without another full pool of torch processes.
             num_workers=min(2, workers),
             pin_memory=device.type == "cuda",
+            prefetch_factor=4 if workers else None,
             drop_last=True,
             persistent_workers=workers > 0,
         ))
@@ -749,12 +771,18 @@ def train_artwork(
             # Transfer pinned tensors before concatenating on GPU so pin_memory stays async.
             scan_views = torch.cat((first.to(device, non_blocking=True), second.to(device, non_blocking=True)))
             if degrade is not None:
-                scan_views = (degrade(scan_views) - norm_mean) / norm_std
+                scan_f32 = scan_views.to(dtype=torch.float32) * (1.0 / 255.0)
+                scan_f32 = gpu_color_jitter(scan_f32, contrast=0.15, saturation=0.15, hue=0.03, p=0.5)
+                scan_views = (degrade(scan_f32) - norm_mean) / norm_std
             views = [scan_views]
             if real_batches is not None:
                 real_first, real_second, photo_indices = next(real_batches)
-                views.append(torch.cat((real_first.to(device, non_blocking=True),
-                                        real_second.to(device, non_blocking=True))))
+                real_u8 = torch.cat((real_first.to(device, non_blocking=True),
+                                     real_second.to(device, non_blocking=True)))
+                real_f32 = real_u8.to(dtype=torch.float32) * (1.0 / 255.0)
+                real_f32 = gpu_color_jitter(real_f32, brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02, p=0.7)
+                real_f32 = gpu_random_erasing(real_f32, p=0.1, scale=(0.01, 0.06), ratio=(0.2, 4.0))
+                views.append((real_f32 - norm_mean) / norm_std)
             images = torch.cat(views) if len(views) > 1 else views[0]
             artwork_labels = artwork_labels.to(device, non_blocking=True)
             labels = torch.cat((artwork_labels, artwork_labels))

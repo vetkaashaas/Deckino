@@ -140,7 +140,7 @@ def refine_predictions(refiner, predictions, records, root, device,
 
 def predict(model, records: Sequence[ExtractionRecord], root: Path, device: torch.device,
             batch_size: int, workers: int, config: dict[str, Any], phase: str = "", loader=None,
-            refiner=None, phone: bool = True) -> list[dict[str, Any]]:
+            refiner=None, phone: bool = True, compute_diagnostics: bool = True) -> list[dict[str, Any]]:
     """Predict corners; with a refiner, served corners are refined and coarse errors are kept for ablation."""
     model.eval()
     lookup = {record.sample_id: record for record in records}
@@ -202,19 +202,28 @@ def predict(model, records: Sequence[ExtractionRecord], root: Path, device: torc
                         refinement = (refine_on_frame(refiner_session, phone_frame(source), corners) if phone else
                                       refine_corners(refiner, source.convert("RGB"), corners, device))
                     corners = refinement["corners"]
-                measured = measure_corners(corners, record, quad_valid)
-                peak_recall = None
-                if record.card_present and details.get("peak_points"):
-                    peak_values = [value for point in details["peak_points"] for value in point]
-                    peak_corners = unletterbox(peak_values, record.image_width, record.image_height,
-                                               config["input_size"], coordinate_transform)
-                    actual = [(p["x"] * (record.image_width - 1), p["y"] * (record.image_height - 1))
-                              for p in record.corners]
-                    peak_pixels = [(p["x"] * (record.image_width - 1), p["y"] * (record.image_height - 1))
-                                   for p in peak_corners]
-                    diagonal = max(1., math.dist(actual[0], actual[2]), math.dist(actual[1], actual[3]))
-                    peak_recall = sum(min(math.dist(point, peak) for peak in peak_pixels) / diagonal <= .04
-                                      for point in actual) / 4
+                if compute_diagnostics:
+                    measured = measure_corners(corners, record, quad_valid)
+                    peak_recall = None
+                    if record.card_present and details.get("peak_points"):
+                        peak_values = [value for point in details["peak_points"] for value in point]
+                        peak_corners = unletterbox(peak_values, record.image_width, record.image_height,
+                                                   config["input_size"], coordinate_transform)
+                        actual = [(p["x"] * (record.image_width - 1), p["y"] * (record.image_height - 1))
+                                  for p in record.corners]
+                        peak_pixels = [(p["x"] * (record.image_width - 1), p["y"] * (record.image_height - 1))
+                                       for p in peak_corners]
+                        diagonal = max(1., math.dist(actual[0], actual[2]), math.dist(actual[1], actual[3]))
+                        peak_recall = sum(min(math.dist(point, peak) for peak in peak_pixels) / diagonal <= .04
+                                          for point in actual) / 4
+                    coarse_errors = (measured["corner_errors"] if refinement is None
+                                     else _corner_errors(coarse_corners, record))
+                else:
+                    corner_errors = _corner_errors(corners, record) if record.card_present else []
+                    measured = {"corner_errors": corner_errors, "mean_corner_error": None, "max_corner_error": None,
+                                "warp_error": None, "orientation_error_quadrants": None, "orientation_correct": None}
+                    peak_recall = None
+                    coarse_errors = corner_errors
                 predictions.append({"sample_id": sample_id, "image_sha256": record.image_sha256,
                                     "actual_present": record.card_present, "presence_probability": probability,
                                     "corners": corners, "quad_valid": quad_valid,
@@ -230,7 +239,7 @@ def predict(model, records: Sequence[ExtractionRecord], root: Path, device: torc
                                     "semantic_corner_scores": details.get("semantic_corner_scores"),
                                     "corner_peak_recall_at_8": peak_recall,
                                     **measured,
-                                    "coarse_corner_errors": _corner_errors(coarse_corners, record),
+                                    "coarse_corner_errors": coarse_errors,
                                     "refined": None if refinement is None else refinement["refined"],
                                     "corner_refined": None if refinement is None else refinement["corner_refined"],
                                     "refiner_uncertainty": None if refinement is None

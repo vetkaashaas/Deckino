@@ -230,13 +230,49 @@ def _card_homography(corners: list[dict[str, float]], width: int, height: int) -
     return _homography(destination, [(point["x"] * (width - 1), point["y"] * (height - 1)) for point in corners])
 
 
+_CANONICAL_GRID_CACHE: tuple[np.ndarray, np.ndarray] | None = None
+_CANONICAL_HOMOG_CACHE: torch.Tensor | None = None
+
+
 def _canonical_grid() -> tuple[np.ndarray, np.ndarray]:
     """Rectified-card pixel coordinates of each crop output pixel (recognition_crop_v1 stretched to 224)."""
-    box = RECOGNITION_CROP["canonical_pixels"]
-    steps = (np.arange(IMAGE_SIZE, dtype=np.float64) + .5) / IMAGE_SIZE
-    canonical_x = box["left"] + steps * (box["right"] - box["left"]) - .5
-    canonical_y = box["top"] + steps * (box["bottom"] - box["top"]) - .5
-    return np.meshgrid(canonical_x, canonical_y)
+    global _CANONICAL_GRID_CACHE
+    if _CANONICAL_GRID_CACHE is None:
+        box = RECOGNITION_CROP["canonical_pixels"]
+        steps = (np.arange(IMAGE_SIZE, dtype=np.float64) + .5) / IMAGE_SIZE
+        canonical_x = box["left"] + steps * (box["right"] - box["left"]) - .5
+        canonical_y = box["top"] + steps * (box["bottom"] - box["top"]) - .5
+        _CANONICAL_GRID_CACHE = np.meshgrid(canonical_x, canonical_y)
+    return _CANONICAL_GRID_CACHE
+
+
+def fast_phone_recognition_crops_u8(
+    frame: np.ndarray, corners_batch: Sequence[list[dict[str, float]]]
+) -> list[torch.Tensor]:
+    """Fast F.grid_sample equivalent of phone_recognition_crop matching shipped recognizer.onnx.
+
+    Samples all views of ``frame`` in a single bilinear grid_sample call and returns compact uint8 [3, 224, 224] tensors.
+    """
+    global _CANONICAL_HOMOG_CACHE
+    if _CANONICAL_HOMOG_CACHE is None:
+        gx, gy = _canonical_grid()
+        _CANONICAL_HOMOG_CACHE = torch.from_numpy(
+            np.stack([gx, gy, np.ones_like(gx)], axis=-1).astype(np.float32)
+        )
+    height, width = frame.shape[:2]
+    n_views = len(corners_batch)
+    mats = torch.from_numpy(
+        np.stack([recognition_grid_transform(c, width, height) for c in corners_batch]).astype(np.float32)
+    )  # [N, 3, 3]
+    # [1, 224, 224, 3] @ [N, 3, 3]^T -> [N, 224, 224, 3]
+    proj = torch.einsum("hwc,noc->nhwo", _CANONICAL_HOMOG_CACHE, mats)
+    grid = proj[..., :2] / proj[..., 2:3]
+    src = torch.from_numpy(np.ascontiguousarray(frame)).permute(2, 0, 1).unsqueeze(0).to(torch.float32)
+    sampled = torch.nn.functional.grid_sample(
+        src.expand(n_views, -1, -1, -1), grid, mode="bilinear", padding_mode="border", align_corners=True
+    )
+    crops_u8 = sampled.clamp(0.0, 255.0).round().to(torch.uint8)
+    return [crops_u8[i] for i in range(n_views)]
 
 
 def recognition_grid_transform(corners: list[dict[str, float]], width: int, height: int) -> np.ndarray:

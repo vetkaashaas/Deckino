@@ -22,6 +22,7 @@ import sqlite3
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -30,15 +31,17 @@ import numpy as np
 import torch
 from PIL import Image
 from torch import Tensor, nn
+from torch.nn import functional as F
 from torch.utils.data import DataLoader, Dataset, Sampler
+from torchvision import io as tv_io
 from torchvision import transforms
 from torchvision.transforms import functional as TF
 
-from .artwork import _device, _endless, _real_targets, _supervised_contrastive_loss, _write_json
+from .artwork import _device, _real_targets, _supervised_contrastive_loss, _write_json
 from .artwork_benchmark import LABEL_STATUSES, benchmark_oracles
 from .artwork_camera_probe import CORNER_NAMES
 from .artwork_mobile import _homography
-from .camera_augmentation import CameraDegradation
+from .camera_augmentation import CameraDegradation, gpu_color_jitter
 from .events import emit
 from .extraction_phone import phone_frame
 from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork, enable_cuda_tf32, hardlink_or_copy
@@ -241,6 +244,176 @@ def _scan_view(image: Image.Image, rng: random.Random) -> Image.Image:
 _COLOUR = transforms.RandomApply([transforms.ColorJitter(contrast=0.15, saturation=0.15, hue=0.03)], p=0.5)
 
 
+_CARD_GRID_CACHE: dict[torch.device, tuple[Tensor, Tensor, Tensor, Tensor]] = {}
+
+
+def _card_warp_constants(device: torch.device) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Cached normalized [-1, 1] constants (dest_homog, dx_base, dy_base, base_corners) per device."""
+    cached = _CARD_GRID_CACHE.get(device)
+    if cached is None:
+        w, h = CARD_SIZE
+        xs = torch.linspace(-1.0, 1.0, w, device=device, dtype=torch.float32)
+        ys = torch.linspace(-1.0, 1.0, h, device=device, dtype=torch.float32)
+        gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+        dest_homog = torch.stack((gx, gy, torch.ones_like(gx)), dim=-1)
+        dx_base = torch.tensor((-1.0, 1.0, 1.0, -1.0), device=device, dtype=torch.float32)
+        dy_base = torch.tensor((-1.0, -1.0, 1.0, 1.0), device=device, dtype=torch.float32)
+        base_corners = torch.stack((dx_base, dy_base), dim=-1)
+        cached = (dest_homog, dx_base, dy_base, base_corners)
+        _CARD_GRID_CACHE[device] = cached
+    return cached
+
+
+def _batched_homography_grids(src_norm_corners: Tensor, device: torch.device) -> Tensor:
+    """Solve [B, 4, 2] normalized [-1, 1] source corners -> [B, H_card, W_card, 2] grid_sample sampling grids.
+
+    Destination corners are [(-1, -1), (1, -1), (1, 1), (-1, 1)], keeping the 8x8 system well-conditioned in FP32.
+    """
+    dest, dx_base, dy_base, _ = _card_warp_constants(device)
+    batch = src_norm_corners.shape[0]
+    u = src_norm_corners[:, :, 0]  # [B, 4]
+    v = src_norm_corners[:, :, 1]  # [B, 4]
+    dx = dx_base.unsqueeze(0).expand(batch, 4)
+    dy = dy_base.unsqueeze(0).expand(batch, 4)
+    ones = torch.ones_like(dx)
+    zeros = torch.zeros_like(dx)
+
+    row_u = torch.stack((dx, dy, ones, zeros, zeros, zeros, -u * dx, -u * dy), dim=-1)  # [B, 4, 8]
+    row_v = torch.stack((zeros, zeros, zeros, dx, dy, ones, -v * dx, -v * dy), dim=-1)  # [B, 4, 8]
+    A = torch.cat((row_u, row_v), dim=1)  # [B, 8, 8]
+    b = torch.cat((u, v), dim=1)  # [B, 8]
+    h_vec = torch.linalg.solve(A, b)  # [B, 8]
+    H = torch.cat((h_vec, torch.ones((batch, 1), device=device, dtype=torch.float32)), dim=1).view(batch, 3, 3)
+
+    proj = torch.einsum("hwc,boc->bhwo", dest, H)
+    return proj[..., :2] / proj[..., 2:3]
+
+
+def _gpu_scan_pair_views(scans_u8: Tensor) -> Tensor:
+    """Generate 2 jittered perspective-warped + ColorJittered views per [N, 3, 492, 352] scan on GPU.
+
+    Returns [2*N, 3, 448, 320] float32 in [0, 1], ready for CameraDegradation.
+    """
+    n = scans_u8.shape[0]
+    device = scans_u8.device
+    _, _, _, base = _card_warp_constants(device)
+    src_f32 = scans_u8.to(dtype=torch.float32) * (1.0 / 255.0)
+    src_pair = torch.cat((src_f32, src_f32), dim=0)  # [2N, 3, H_ref, W_ref]
+    total = 2 * n
+    # Source corners in [-1, 1], jittered by +/- 2 * CORNER_JITTER (matches +/- CORNER_JITTER * size in pixel space).
+    jitter = (torch.rand((total, 4, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * (2.0 * CORNER_JITTER)
+    grids = _batched_homography_grids(base.unsqueeze(0) + jitter, device)
+    # Random RGB background fill via zero-padded centered grid_sample (exact match to PIL fillcolor=bg).
+    bg = torch.randint(0, 256, (total, 3, 1, 1), device=device).to(dtype=torch.float32) * (1.0 / 255.0)
+    warped = F.grid_sample(src_pair - bg, grids, mode="bilinear", padding_mode="zeros", align_corners=True) + bg
+    warped = warped.clamp(0.0, 1.0)
+    return gpu_color_jitter(warped, contrast=0.15, saturation=0.15, hue=0.03, p=0.5)
+
+
+def _gpu_real_photo_views(
+    frames_u8: Sequence[Tensor],
+    corners_list: Sequence[tuple[tuple[float, float], ...]],
+    indices: Sequence[int],
+    device: torch.device,
+) -> Tensor:
+    """Warp 2 jittered card views per sampled in-RAM VGA photo on GPU, then apply ColorJitter.
+
+    Returns [2*len(indices), 3, 448, 320] float32 in [0, 1] ordered [first_0..first_{k-1}, second_0..second_{k-1}].
+    """
+    k = len(indices)
+    out = torch.empty((2 * k, 3, CARD_SIZE[1], CARD_SIZE[0]), device=device, dtype=torch.float32)
+    by_shape: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for pos, p_idx in enumerate(indices):
+        f = frames_u8[p_idx]
+        by_shape[(int(f.shape[1]), int(f.shape[2]))].append(pos)
+    half_jitter = CORNER_JITTER * 0.5
+    for positions in by_shape.values():
+        m = len(positions)
+        batch_u8 = torch.stack([frames_u8[indices[pos]] for pos in positions]).to(device, non_blocking=True)
+        src_f32 = batch_u8.to(dtype=torch.float32) * (1.0 / 255.0)
+        src_pair = torch.cat((src_f32, src_f32), dim=0)  # [2m, 3, H, W]
+        # corners are normalized in [0, 1] -> map to [-1, 1] via 2*c - 1; jitter +/- half_jitter -> +/- CORNER_JITTER in [-1, 1].
+        c_arr = torch.tensor([corners_list[indices[pos]] for pos in positions], device=device, dtype=torch.float32)
+        c_norm = c_arr * 2.0 - 1.0
+        c_pair = torch.cat((c_norm, c_norm), dim=0)
+        jitter = (torch.rand((2 * m, 4, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * (2.0 * half_jitter)
+        grids = _batched_homography_grids(c_pair + jitter, device)
+        warped = F.grid_sample(src_pair, grids, mode="bilinear", padding_mode="zeros", align_corners=True).clamp(0.0, 1.0)
+        dst_slots = torch.tensor(positions + [pos + k for pos in positions], device=device, dtype=torch.long)
+        out[dst_slots] = warped
+    return gpu_color_jitter(out, brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02, p=0.7)
+
+
+def _reference_u8_tensor(data_root: Path, face: PrintingFace, verified_cache: set[str] | None = None) -> Tensor:
+    """Fast uint8 [3, 492, 352] cached reference scan via torchvision.io.decode_jpeg (Windows Unicode safe)."""
+    cached = data_root / REFERENCE_CACHE / face.image_path
+    use_cached = verified_cache is not None and face.image_path in verified_cache
+    if not use_cached:
+        source_path = data_root / face.image_path
+        with contextlib.suppress(OSError):
+            if cached.stat().st_mtime >= source_path.stat().st_mtime:
+                use_cached = True
+                if verified_cache is not None:
+                    verified_cache.add(face.image_path)
+    if use_cached:
+        with contextlib.suppress(OSError, RuntimeError):
+            raw = cached.read_bytes()
+            buf = torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+            tensor = tv_io.decode_jpeg(buf, mode=tv_io.ImageReadMode.RGB)
+            if tensor.shape[1] == REFERENCE_SIZE[1] and tensor.shape[2] == REFERENCE_SIZE[0]:
+                return tensor
+    image = _reference(data_root, face)
+    if verified_cache is not None and cached.is_file():
+        verified_cache.add(face.image_path)
+    return TF.pil_to_tensor(image)
+
+
+class _RawScanDataset(Dataset[tuple[Tensor, int]]):
+    """Single uint8 [3, 492, 352] scan per face; perspective warps, ColorJitter, and CameraDegradation run on GPU."""
+
+    def __init__(self, data_root: Path, faces: Sequence[PrintingFace]) -> None:
+        self.data_root, self.faces = data_root, list(faces)
+        self._verified_cache: set[str] = set()
+
+    def __len__(self) -> int:
+        return len(self.faces)
+
+    def __getitem__(self, index: int) -> tuple[Tensor, int]:
+        return _reference_u8_tensor(self.data_root, self.faces[index], self._verified_cache), index
+
+
+def _preload_real_photo_frames(photos: Sequence[SetPhoto], workers: int) -> list[Tensor]:
+    """Decode all training real photos once into compact [3, H, W] uint8 VGA phone_frames in RAM."""
+    def decode_one(photo: SetPhoto) -> Tensor:
+        with Image.open(photo.image_path) as source:
+            frame = phone_frame(source)
+        return torch.from_numpy(np.ascontiguousarray(frame.transpose(2, 0, 1)))
+
+    if workers > 0 and len(photos) > 4:
+        with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
+            return list(pool.map(decode_one, photos))
+    return [decode_one(photo) for photo in photos]
+
+
+class _EndlessIndexBatches:
+    """Shuffle & yield index batches of size ``batch_size`` indefinitely (replaces 2-worker PhotoPairDataset)."""
+
+    def __init__(self, count: int, batch_size: int) -> None:
+        self.count = count
+        self.batch_size = batch_size
+        self._order: list[int] = []
+        self._pos = 0
+
+    def next_batch(self) -> list[int]:
+        if self._pos + self.batch_size > len(self._order):
+            self._order = list(range(self.count))
+            random.shuffle(self._order)
+            self._pos = 0
+        batch = self._order[self._pos : self._pos + self.batch_size]
+        self._pos += self.batch_size
+        return batch
+
+
 class ScanPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
     """Two uint8 views of each printing face's scan; CameraDegradation runs on the training device."""
 
@@ -425,14 +598,17 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         emit("set_checkpoint_resumed", completed_epoch=start_epoch)
     _write_json(output / "configuration.json", config)
 
-    loader = DataLoader(ScanPairDataset(data_root, faces),
+    loader = DataLoader(_RawScanDataset(data_root, faces),
                         batch_sampler=GroupBatchSampler(faces, max(2, batch_size // 2 - real_pairs)),
-                        num_workers=workers, pin_memory=device.type == "cuda", persistent_workers=workers > 0)
-    real_batches = None
-    if photos:
-        real_batches = _endless(DataLoader(PhotoPairDataset(photos), batch_size=real_pairs, shuffle=True,
-                                           num_workers=min(2, workers), pin_memory=device.type == "cuda",
-                                           drop_last=True, persistent_workers=workers > 0))
+                        num_workers=workers, pin_memory=device.type == "cuda",
+                        prefetch_factor=4 if workers else None, persistent_workers=workers > 0)
+    real_frames_ram: list[Tensor] | None = None
+    real_corners: list[tuple[tuple[float, float], ...]] = []
+    real_sampler: _EndlessIndexBatches | None = None
+    if photos and real_pairs > 0:
+        real_frames_ram = _preload_real_photo_frames(photos, workers)
+        real_corners = [photo.corners for photo in photos]
+        real_sampler = _EndlessIndexBatches(len(photos), real_pairs)
     degrade = CameraDegradation()
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
@@ -452,28 +628,29 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         reported = started
         model.train()
         head.train()
-        for first, second, labels_cpu in loader:
+        for scans_u8_cpu, labels_cpu in loader:
             max_k = max(face_art_len_cpu[idx] for idx in labels_cpu.tolist())
-            # Transfer pinned tensors before concatenating on GPU so pin_memory stays async.
-            scan_u8 = torch.cat((first.to(device, non_blocking=True), second.to(device, non_blocking=True)))
-            images = [(degrade(scan_u8) - norm_mean) / norm_std]
+            scans_u8 = scans_u8_cpu.to(device, non_blocking=True)
+            scan_views_f32 = _gpu_scan_pair_views(scans_u8)
+            images = [(degrade(scan_views_f32) - norm_mean) / norm_std]
             labels = labels_cpu.to(device, non_blocking=True)
             labels = torch.cat((labels, labels))
-            if real_batches is not None:
-                real_first, real_second, photo_indices = next(real_batches)
-                for p_idx in photo_indices.tolist():
+            photo_indices_list: list[int] | None = None
+            if real_sampler is not None and real_frames_ram is not None:
+                photo_indices_list = real_sampler.next_batch()
+                for p_idx in photo_indices_list:
                     p_len = photo_max_art_len_cpu[p_idx]
                     if p_len > max_k:
                         max_k = p_len
-                images.append(torch.cat((real_first.to(device, non_blocking=True),
-                                         real_second.to(device, non_blocking=True))))
+                real_f32 = _gpu_real_photo_views(real_frames_ram, real_corners, photo_indices_list, device)
+                images.append((real_f32 - norm_mean) / norm_std)
             batch_images = torch.cat(images) if len(images) > 1 else images[0]
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
                 embeddings = model(batch_images)
             embeddings_f32 = embeddings.float()
-            if real_batches is not None:
-                photo_indices_gpu = photo_indices.to(device, non_blocking=True)
+            if photo_indices_list is not None:
+                photo_indices_gpu = torch.tensor(photo_indices_list, dtype=torch.long, device=device)
                 labels = torch.cat((labels, _real_targets(embeddings_f32[labels.shape[0]:].detach(),
                                                           photo_candidates[photo_indices_gpu],
                                                           head.weight.detach())))

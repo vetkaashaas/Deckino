@@ -918,7 +918,8 @@ def letterbox(image: Image.Image, corners: Sequence[dict[str, float]] | None = N
               input_size: int = MODEL_INPUT_SIZE, mean: Sequence[float] = NORMALIZE_MEAN,
               std: Sequence[float] = NORMALIZE_STD,
               coordinate_transform: str = COORDINATE_TRANSFORM) -> tuple[Tensor, Tensor | None]:
-    image = image.convert("RGB")
+    if image.mode != "RGB":
+        image = image.convert("RGB")
     width, height = image.size
     resized_width, resized_height, left, top, scale_x, scale_y = _letterbox_geometry(
         width, height, input_size, coordinate_transform)
@@ -927,13 +928,18 @@ def letterbox(image: Image.Image, corners: Sequence[dict[str, float]] | None = N
     tensor = TF.normalize(TF.to_tensor(canvas), mean, std)
     if corners is None:
         return tensor, None
+    return tensor, _letterbox_corners(corners, width, height, input_size, left, top, scale_x, scale_y)
+
+
+def _letterbox_corners(corners: Sequence[dict[str, float]], width: int, height: int,
+                       input_size: int, left: int, top: int, scale_x: float, scale_y: float) -> Tensor:
     values: list[float] = []
     for point in corners:
         pixel_x = point["x"] * (width - 1)
         pixel_y = point["y"] * (height - 1)
         values.extend(((pixel_x * scale_x + left) / (input_size - 1),
                        (pixel_y * scale_y + top) / (input_size - 1)))
-    return tensor, torch.tensor(values, dtype=torch.float32)
+    return torch.tensor(values, dtype=torch.float32)
 
 
 def unletterbox(values: Sequence[float], width: int, height: int,
@@ -957,12 +963,17 @@ class ExtractionDataset(Dataset[tuple[Tensor, Tensor, Tensor, str]]):
     def __init__(self, image_root: Path, records: Sequence[ExtractionRecord], training: bool = False,
                  input_size: int = MODEL_INPUT_SIZE, mean: Sequence[float] = NORMALIZE_MEAN,
                  std: Sequence[float] = NORMALIZE_STD,
-                 coordinate_transform: str = COORDINATE_TRANSFORM) -> None:
+                 coordinate_transform: str = COORDINATE_TRANSFORM,
+                 memmap_spec: dict[str, Any] | None = None) -> None:
         self.image_root = image_root
         self.records = list(records)
         self.training = training
         self.input_size, self.mean, self.std = input_size, mean, std
         self.coordinate_transform = coordinate_transform
+        self.memmap_spec = memmap_spec
+        self._clean_mm: np.memmap | None = None
+        self._thumb_mm: np.memmap | None = None
+        self._id_to_index = {record.sample_id: idx for idx, record in enumerate(self.records)}
         real = [record for record in self.records if record.source_kind == "real"]
         self.card_donors = [record for record in real if record.card_present and record.corners]
         # Only imports with no card in any photo are surfaces: other "no card" photos can still show a card
@@ -971,9 +982,38 @@ class ExtractionDataset(Dataset[tuple[Tensor, Tensor, Tensor, str]]):
         self.background_donors = [record for record in real if not record.card_present
                                   and record.import_group not in imports_with_cards]
 
+    def _ensure_memmaps(self) -> None:
+        if self.memmap_spec is None or self._clean_mm is not None:
+            return
+        self._clean_mm = np.memmap(self.memmap_spec["clean_path"], mode="r", dtype=np.uint8,
+                                   shape=tuple(self.memmap_spec["clean_shape"]))
+        self._thumb_mm = np.memmap(self.memmap_spec["thumb_path"], mode="r", dtype=np.uint8,
+                                   shape=(int(self.memmap_spec["thumb_bytes"]),))
+
+    def close(self) -> None:
+        for attr in ("_clean_mm", "_thumb_mm"):
+            mm = getattr(self, attr, None)
+            if mm is not None:
+                try:
+                    mm._mmap.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
+    def _cached_thumb(self, index: int) -> Image.Image:
+        self._ensure_memmaps()
+        offset, width, height = self.memmap_spec["thumb_meta"][index]
+        raw = self._thumb_mm[offset : offset + width * height * 3]
+        return Image.frombuffer("RGB", (width, height), raw, "raw", "RGB", 0, 1).copy()
+
     def _donor_image(self, record: ExtractionRecord) -> Image.Image:
+        if self.memmap_spec is not None:
+            idx = self._id_to_index.get(record.sample_id)
+            if idx is not None:
+                return self._cached_thumb(idx)
         with Image.open(self.image_root / record.image_path) as source:
-            image = source.convert("RGB")
+            image = source if source.mode == "RGB" else source.convert("RGB")
+            image = image.copy()
         # Capped near the training photos' own size (640-1365px): a smaller donor would come out blurrier
         # than the target card, and the model could learn sharpness instead of the card.
         image.thumbnail((1536, 1536), Image.Resampling.BICUBIC)
@@ -995,9 +1035,31 @@ class ExtractionDataset(Dataset[tuple[Tensor, Tensor, Tensor, str]]):
         rng = random.Random(index[1]) if isinstance(index, tuple) else random
         index = index[0] if isinstance(index, tuple) else index
         record = self.records[index]
-        with Image.open(self.image_root / record.image_path) as source:
-            image = source.convert("RGB")
         points = record.corners
+        if self.memmap_spec is not None and self.training:
+            self._ensure_memmaps()
+            if rng.random() < 0.25:
+                # Exact bit-identical unaugmented letterbox canvas from shared read-only memmap (0 disk JPEG decode).
+                canvas_u8 = torch.from_numpy(np.array(self._clean_mm[index], copy=True))
+                tensor = TF.normalize(canvas_u8.to(dtype=torch.float32) * (1.0 / 255.0), self.mean, self.std)
+                if points is None:
+                    corners = torch.zeros(8, dtype=torch.float32)
+                else:
+                    orig_w, orig_h = self.memmap_spec["orig_sizes"][index]
+                    _, _, left, top, scale_x, scale_y = _letterbox_geometry(
+                        orig_w, orig_h, self.input_size, self.coordinate_transform)
+                    corners = _letterbox_corners(points, orig_w, orig_h, self.input_size, left, top, scale_x, scale_y)
+                return tensor, corners, torch.tensor(float(record.card_present)), record.sample_id
+            image = self._cached_thumb(index)
+            image, points = augment_photo(image, points, rng, self, pre_thumbnailed=True)
+            tensor, corners = letterbox(image, points, self.input_size, self.mean, self.std,
+                                        self.coordinate_transform)
+            if corners is None:
+                corners = torch.zeros(8, dtype=torch.float32)
+            return tensor, corners, torch.tensor(float(record.card_present)), record.sample_id
+
+        with Image.open(self.image_root / record.image_path) as source:
+            image = source.convert("RGB") if source.mode != "RGB" else source.copy()
         if self.training:
             image, points = augment_photo(image, points, rng, self)
         tensor, corners = letterbox(image, points, self.input_size, self.mean, self.std,

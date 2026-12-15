@@ -1,11 +1,14 @@
 """Real-first training and an inference-mode learning gate for the geometry extractor."""
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
 import random
 import copy
+import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -338,11 +341,144 @@ class _CachedPhoneValidationLoader:
             yield images, self.ids[start:end]
 
 
+class _MemmapPhoneLoader:
+    """Read-only memmap-backed static phone frames for hard-mining (zero DataLoader spawns, zero JPEG decodes)."""
+
+    def __init__(self, path: Path, shape: tuple[int, int, int, int], ids: Sequence[str],
+                 batch_size: int) -> None:
+        self.path = path
+        self.shape = shape
+        self.ids = list(ids)
+        self.batch_size = max(batch_size, 128)
+        self._mm: np.memmap | None = np.memmap(path, mode="r", dtype=np.uint8, shape=shape) if shape[0] > 0 else None
+
+    def close(self) -> None:
+        if self._mm is not None:
+            try:
+                self._mm._mmap.close()
+            except Exception:
+                pass
+            self._mm = None
+
+    def iter_gpu(self, device: torch.device, mean: torch.Tensor, std: torch.Tensor):
+        total = len(self.ids)
+        if self._mm is None or total == 0:
+            return
+        for start in range(0, total, self.batch_size):
+            end = min(start + self.batch_size, total)
+            chunk = torch.from_numpy(np.array(self._mm[start:end], copy=True))
+            if device.type == "cuda":
+                chunk = chunk.pin_memory()
+            batch_u8 = chunk.to(device, non_blocking=True)
+            images = (batch_u8.to(dtype=torch.float32) / 255.0 - mean) / std
+            yield images, self.ids[start:end]
+
+
+def _build_coarse_memmap_cache(
+    root: Path,
+    training: Sequence[ExtractionRecord],
+    real_records: Sequence[ExtractionRecord],
+    input_size: int,
+    coordinate_transform: str,
+    workers: int,
+    cache_dir: Path,
+) -> tuple[dict[str, Any], Path, tuple[int, int, int, int]]:
+    """Decode every training photo once into read-only memmap files shared across all workers & hard-mining passes."""
+    from .extraction import LEGACY_COORDINATE_TRANSFORM, _letterbox_geometry
+
+    real_pos_map = {rec.sample_id: pos for pos, rec in enumerate(real_records)}
+    clean_path = cache_dir / "clean_letterbox.u8"
+    thumb_path = cache_dir / "thumb_512.bin"
+    phone_path = cache_dir / "phone_320.u8"
+    clean_shape = (len(training), 3, input_size, input_size)
+    phone_shape = (len(real_records), 3, input_size, input_size)
+
+    clean_mm = np.memmap(clean_path, mode="w+", dtype=np.uint8, shape=clean_shape)
+    phone_mm = (np.memmap(phone_path, mode="w+", dtype=np.uint8, shape=phone_shape)
+                if len(real_records) > 0 else None)
+
+    def decode_record(item: tuple[int, ExtractionRecord]):
+        idx, rec = item
+        with Image.open(root / rec.image_path) as source:
+            rgb = source if source.mode == "RGB" else source.convert("RGB")
+            orig_w, orig_h = rgb.size
+            # 1. Exact clean letterbox canvas (for the 25% unaugmented training path).
+            rw, rh, left, top, _, _ = _letterbox_geometry(orig_w, orig_h, input_size, coordinate_transform)
+            canvas = Image.new("RGB", (input_size, input_size))
+            canvas.paste(rgb.resize((rw, rh), Image.Resampling.BICUBIC), (left, top))
+            clean_arr = np.asarray(canvas, dtype=np.uint8).transpose(2, 0, 1)
+            # 2. Exact phone_frame + nearest-neighbour letterbox (for real hard-mining passes).
+            phone_pos = real_pos_map.get(rec.sample_id)
+            phone_arr = None
+            if phone_pos is not None:
+                frame = phone_frame(rgb)
+                fh, fw = frame.shape[:2]
+                prw, prh, pleft, ptop, _, _ = _letterbox_geometry(fw, fh, input_size, LEGACY_COORDINATE_TRANSFORM)
+                xs = np.minimum(fw - 1, ((np.arange(prw) + .5) / prw * fw).astype(np.int64))
+                ys = np.minimum(fh - 1, ((np.arange(prh) + .5) / prh * fh).astype(np.int64))
+                phone_arr = np.zeros((3, input_size, input_size), dtype=np.uint8)
+                phone_arr[:, ptop:ptop + prh, pleft:pleft + prw] = frame[ys[:, None], xs[None, :]].transpose(2, 0, 1)
+            # 3. Exact 512px thumbnail RGB (for the 75% augmented path & donor images).
+            thumb = rgb.copy()
+            thumb.thumbnail((512, 512), Image.Resampling.BICUBIC)
+            tw, th = thumb.size
+            thumb_bytes = thumb.tobytes()
+        return idx, orig_w, orig_h, clean_arr, phone_pos, phone_arr, tw, th, thumb_bytes
+
+    orig_sizes: list[tuple[int, int]] = [(0, 0)] * len(training)
+    thumb_meta: list[tuple[int, int, int]] = [(0, 0, 0)] * len(training)
+    thumb_offset = 0
+    items = list(enumerate(training))
+    with thumb_path.open("wb") as thumb_handle:
+        if workers > 0 and len(items) > 4:
+            with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
+                stream = pool.map(decode_record, items)
+                for idx, ow, oh, clean_arr, phone_pos, phone_arr, tw, th, tbytes in stream:
+                    orig_sizes[idx] = (ow, oh)
+                    clean_mm[idx] = clean_arr
+                    if phone_mm is not None and phone_pos is not None and phone_arr is not None:
+                        phone_mm[phone_pos] = phone_arr
+                    thumb_handle.write(tbytes)
+                    thumb_meta[idx] = (thumb_offset, tw, th)
+                    thumb_offset += len(tbytes)
+        else:
+            for item in items:
+                idx, ow, oh, clean_arr, phone_pos, phone_arr, tw, th, tbytes = decode_record(item)
+                orig_sizes[idx] = (ow, oh)
+                clean_mm[idx] = clean_arr
+                if phone_mm is not None and phone_pos is not None and phone_arr is not None:
+                    phone_mm[phone_pos] = phone_arr
+                thumb_handle.write(tbytes)
+                thumb_meta[idx] = (thumb_offset, tw, th)
+                thumb_offset += len(tbytes)
+    clean_mm.flush()
+    try:
+        clean_mm._mmap.close()
+    except Exception:
+        pass
+    if phone_mm is not None:
+        phone_mm.flush()
+        try:
+            phone_mm._mmap.close()
+        except Exception:
+            pass
+    spec = {
+        "clean_path": str(clean_path),
+        "clean_shape": list(clean_shape),
+        "thumb_path": str(thumb_path),
+        "thumb_bytes": thumb_offset,
+        "thumb_meta": thumb_meta,
+        "orig_sizes": orig_sizes,
+    }
+    return spec, phone_path, phone_shape
+
+
 @torch.inference_mode()
-def _validate_cached_models(models: Sequence[CardExtractor], cache: _CachedPhoneValidationLoader,
+def _validate_cached_models(models: Sequence[CardExtractor], cache: _CachedPhoneValidationLoader | _MemmapPhoneLoader,
                             records: Sequence[ExtractionRecord], device: torch.device,
                             config: dict[str, Any],
-                            phases: Sequence[str] | None = None) -> list[list[dict[str, Any]]]:
+                            phases: Sequence[str] | None = None,
+                            compute_diagnostics: bool = True) -> list[list[dict[str, Any]]]:
     """Run phone validation for one or two models (raw + EMA) over cached frames with a single H2D transfer."""
     from dataclasses import replace
     from .extraction import LEGACY_COORDINATE_TRANSFORM, unletterbox
@@ -381,19 +517,25 @@ def _validate_cached_models(models: Sequence[CardExtractor], cache: _CachedPhone
                 sized = replace(record, image_width=width, image_height=height)
                 corners = unletterbox(values, sized.image_width, sized.image_height, config["input_size"], coordinate_transform)
                 quad_valid = bool(details["geometry_valid"])
-                measured = measure_corners(corners, sized, quad_valid)
-                peak_recall = None
-                if sized.card_present and details.get("peak_points"):
-                    peak_values = [value for point in details["peak_points"] for value in point]
-                    peak_corners = unletterbox(peak_values, sized.image_width, sized.image_height,
-                                               config["input_size"], coordinate_transform)
-                    actual = [(p["x"] * (sized.image_width - 1), p["y"] * (sized.image_height - 1))
-                              for p in sized.corners]
-                    peak_pixels = [(p["x"] * (sized.image_width - 1), p["y"] * (sized.image_height - 1))
-                                   for p in peak_corners]
-                    diagonal = max(1., math.dist(actual[0], actual[2]), math.dist(actual[1], actual[3]))
-                    peak_recall = sum(min(math.dist(point, peak) for peak in peak_pixels) / diagonal <= .04
-                                      for point in actual) / 4
+                if compute_diagnostics:
+                    measured = measure_corners(corners, sized, quad_valid)
+                    peak_recall = None
+                    if sized.card_present and details.get("peak_points"):
+                        peak_values = [value for point in details["peak_points"] for value in point]
+                        peak_corners = unletterbox(peak_values, sized.image_width, sized.image_height,
+                                                   config["input_size"], coordinate_transform)
+                        actual = [(p["x"] * (sized.image_width - 1), p["y"] * (sized.image_height - 1))
+                                  for p in sized.corners]
+                        peak_pixels = [(p["x"] * (sized.image_width - 1), p["y"] * (sized.image_height - 1))
+                                       for p in peak_corners]
+                        diagonal = max(1., math.dist(actual[0], actual[2]), math.dist(actual[1], actual[3]))
+                        peak_recall = sum(min(math.dist(point, peak) for peak in peak_pixels) / diagonal <= .04
+                                          for point in actual) / 4
+                else:
+                    corner_errors = _corner_errors(corners, sized) if sized.card_present else []
+                    measured = {"corner_errors": corner_errors, "mean_corner_error": None, "max_corner_error": None,
+                                "warp_error": None, "orientation_error_quadrants": None, "orientation_correct": None}
+                    peak_recall = None
                 preds.append({"sample_id": sample_id, "image_sha256": sized.image_sha256,
                               "actual_present": sized.card_present, "presence_probability": probability,
                               "corners": corners, "quad_valid": quad_valid,
@@ -535,156 +677,183 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
     steps = max(32, math.ceil(real_count / max(1, batch_size - (batch_size // 5 if any(item.source_kind != "real" for item in training) else 0))))
     if max_batches is not None:
         steps = min(steps, max_batches)
-    sampler = RealFirstBatches(training, batch_size, steps, generator)
-    loader = DataLoader(ExtractionDataset(root, training, training=True), batch_sampler=sampler,
-                        num_workers=workers, pin_memory=device.type == "cuda", persistent_workers=workers > 0)
-    # Static unaugmented validation photos: pre-decoded once into compact uint8 (~267 MB for 871 photos),
-    # eliminating 250k+ redundant JPEG decodes and freeing 2 persistent worker processes.
-    validation_cache = (_CachedPhoneValidationLoader(root, validation, config["input_size"], batch_size,
-                                                     workers, pin_memory=device.type == "cuda")
-                        if validation else None)
-    completed = start - 1
-    hard_refreshed = None
     real_positives = [item for item in training if item.source_kind == "real" and item.card_present]
     real_negatives = [item for item in training if item.source_kind == "real" and not item.card_present]
+    real_mining_records = real_positives + real_negatives
     real_ids = {item.sample_id for item in training if item.source_kind == "real"}
     loss_keys = ("loss", "corner_focal_loss", "semantic_corner_focal_loss", "semantic_role_loss", "offset_loss",
                  "mask_bce_loss", "mask_dice_loss", "orientation_loss", "presence_loss")
-    # Always the full schedule: the cosine decay does its best work in the last epochs, and an early stop on a
-    # noisy validation key ended a run at epoch 85 of 150 with half the learning rate left (2026-11-14).
-    while completed < epochs:
-        epoch = completed + 1
-        # Once the backbone trains, re-measure which training photos the model gets wrong (unaugmented, as
-        # served) and draw a share of each batch from them. Recomputed after a resume rather than checkpointed.
-        if epoch > 5 and (hard_refreshed is None or epoch - hard_refreshed >= SAMPLING_POLICY["hard_refresh_epochs"]):
-            measured = predict(model, real_positives + real_negatives, root, device, max(batch_size, 128), workers, config,
-                               "Finding hard training photos")
-            hard_ids = {item["sample_id"] for item in measured if item["actual_present"] and (
-                        not item["quad_valid"] or max(item["corner_errors"]) > SAMPLING_POLICY["hard_corner_error"])}
-            hard_negative_ids = {item["sample_id"] for item in measured if not item["actual_present"]
-                                 and item["quad_valid"]
-                                 and item["presence_probability"] >= SAMPLING_POLICY["hard_negative_presence"]}
-            sampler.hard = [index for index, item in enumerate(training) if item.sample_id in hard_ids]
-            sampler.hard_negatives = [index for index, item in enumerate(training) if item.sample_id in hard_negative_ids]
-            hard_refreshed = epoch
-            emit("extraction_hard_examples", epoch=epoch, hard=len(sampler.hard),
-                 hard_negatives=len(sampler.hard_negatives), measured=len(measured))
-        model.set_backbone_trainable(epoch > 5)
-        if epoch == 6 and ema is None:
-            ema = ModelEma(model)
-        model.train()
-        learning_rates = {"backbone": optimizer.param_groups[0]["lr"], "heads": optimizer.param_groups[1]["lr"]}
-        gpu_totals = {key: torch.zeros((), device=device) for key in loss_keys}
-        epoch_retries = 0
-        sampled_real = sampled_synthetic = sampled_positive = sampled_negative = 0
-        for batch, (images, corners, presence, sample_ids) in enumerate(loader, 1):
-            for sample_id, present in zip(sample_ids, presence.tolist()):
-                if sample_id in real_ids:
-                    sampled_real += 1
-                    sampled_positive += int(present > .5)
-                    sampled_negative += int(present <= .5)
-                else:
-                    sampled_synthetic += 1
-            images = images.to(device, non_blocking=True)
-            corners = corners.to(device, non_blocking=True)
-            presence = presence.to(device, non_blocking=True)
-            loss, parts, retries = _optimizer_update(model, optimizer, scaler, images, corners, presence,
-                                                     device, "Extraction geometry training", updates)
-            if ema is not None:
-                ema.update(model)
-            epoch_retries += retries
-            overflow_retries += retries
-            updates += 1
-            gpu_totals["loss"] = gpu_totals["loss"] + loss
-            for key, value in parts.items():
-                gpu_totals[key] = gpu_totals[key] + value
-            if batch == 1 or batch == steps or batch % 8 == 0:
-                host_vals = torch.stack([gpu_totals[key] for key in loss_keys]).cpu().tolist()
-                emit("extraction_training_progress", phase="main", phase_epoch=epoch, phase_epochs=epochs,
-                     epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
-                     amp_overflow_retries=overflow_retries, loss_scale=scaler.get_scale(),
-                     optimizer_updates=updates, sampled_real=sampled_real, sampled_synthetic=sampled_synthetic,
-                     sampled_real_positive=sampled_positive, sampled_real_negative=sampled_negative,
-                     **{key: value / batch for key, value in zip(loss_keys, host_vals)})
-        totals = dict(zip(loss_keys, torch.stack([gpu_totals[key] for key in loss_keys]).cpu().tolist()))
-        if validation_cache is not None:
-            models_to_eval = [model, ema.model] if ema is not None else [model]
-            eval_phases = (["Real validation raw checkpoint selection", "Real validation EMA checkpoint selection"]
-                           if ema is not None else ["Real validation raw checkpoint selection"])
-            eval_results = _validate_cached_models(models_to_eval, validation_cache, validation, device, config,
-                                                   phases=eval_phases)
-            raw_predictions = eval_results[0]
-            ema_predictions = eval_results[1] if len(eval_results) > 1 else None
-        else:
-            raw_predictions = []
-            ema_predictions = [] if ema is not None else None
-        raw_operating = selection_operating_point(raw_predictions) if has_validation else None
-        raw_key = selection_key(raw_predictions, operating=raw_operating) if has_validation else None
-        candidates = [("raw", model, raw_predictions, raw_key, raw_operating)]
-        if ema is not None and ema_predictions is not None:
-            ema_operating = selection_operating_point(ema_predictions) if has_validation else None
-            ema_key = selection_key(ema_predictions, operating=ema_operating) if has_validation else None
-            candidates.append(("ema", ema.model, ema_predictions, ema_key, ema_operating))
-        selected_source, selected_model, predictions, key, operating = max(
-            candidates, key=lambda item: item[3] or ())
-        raw_metrics = summarize(raw_predictions)
-        ema_metrics = summarize(candidates[1][2]) if len(candidates) > 1 else None
-        metrics = raw_metrics if selected_source == "raw" else ema_metrics
-        # Warm-up epochs (frozen backbone) never become best.pt: an untrained epoch can meet the selection
-        # constraints when trained epochs narrowly miss them, and win on that alone (17 Nov kept epoch 2).
-        selectable = epoch > 5 or epochs <= 5
-        # A later epoch takes over while its geometry error stays within SELECTION_TOLERANCE of the best seen: on
-        # ~130 validation photos single epochs bounce by about that much, so the strict best was a lucky mid-run dip
-        # (18 Nov kept epoch 89 at 0.0229 while the settled final epochs averaged 0.0244, better than its block's
-        # 0.0248). Measured against the best ever, not the last pick, so the choice can't drift worse step by step.
-        improved = False
-        if selectable and key is not None:
-            error = -key[1]
-            if best is None or key[0] > best[0]:
-                improved, best_error = True, error
-            elif key[0] == best[0] and error <= best_error + SELECTION_TOLERANCE:
-                improved, best_error = True, min(best_error, error)
-        if improved:
-            best = key
-        scheduler.step()
-        completed = epoch
-        row = {"epoch": epoch, "phase": "main", "phase_epoch": epoch, "phase_epochs": epochs,
-               "optimizer_updates": updates, **{key: value / steps for key, value in totals.items()},
-               "amp_overflow_retries": epoch_retries, "loss_scale": scaler.get_scale(),
-               "learning_rates": learning_rates, "backbone_frozen": epoch <= 5,
-               "validation_metrics": metrics, "selection_key": key, "selected": improved,
-               "selected_weight_source": selected_source,
-               "raw_validation_metrics": raw_metrics,
-               "ema_validation_metrics": ema_metrics,
-               "selection_operating_point": operating,
-               "raw_selection_operating_point": raw_operating,
-               "ema_selection_operating_point": candidates[1][4] if len(candidates) > 1 else None,
-               "selection_constraints_met": key[0] if key else None,
-               "development_only": not validation_has_both_classes,
-               "sampled_real": sampled_real, "sampled_synthetic": sampled_synthetic,
-               "sampled_real_positive": sampled_positive, "sampled_real_negative": sampled_negative}
-        history.append(row)
-        # Copy GPU states to CPU once so writing both last.pt and best.pt never duplicates GPU->CPU transfers.
-        model_state_cpu = _cpu(model.state_dict())
-        ema_state_cpu = _cpu(ema.model.state_dict()) if ema is not None else None
-        optimizer_state_cpu = _cpu(optimizer.state_dict())
-        saved = {**config, "epoch": epoch, "training_phase": "main", "phase_epoch": epoch,
-                 "main_completed_epochs": completed,
-                 "model_state": model_state_cpu, "optimizer_state": optimizer_state_cpu,
-                 "scheduler_state": scheduler.state_dict(), "scaler_state": scaler.state_dict(),
-                 "best_selection_key": best, "best_geometry_error": best_error, "optimizer_updates": updates,
-                 "amp_overflow_retries": overflow_retries,
-                 "ema_model_state": ema_state_cpu,
-                 "history": history, **_random_state(generator)}
-        _atomic_torch_save(saved, output / "last.pt")
-        if improved or not has_validation:
-            selected_state_cpu = ema_state_cpu if selected_source == "ema" else model_state_cpu
-            selected_saved = {**saved, "model_state": selected_state_cpu,
-                              "selected_weight_source": selected_source}
-            _atomic_torch_save(selected_saved, output / "best.pt")
-        _training_reports(output, history, best, not validation_has_both_classes,
-                          append_row=row if epoch > start else None)
-        emit("extraction_epoch_completed", **row)
+
+    cache_dir = Path(tempfile.mkdtemp(prefix="deckino-coarse-cache-"))
+    hard_mining_loader: _MemmapPhoneLoader | None = None
+    dataset: ExtractionDataset | None = None
+    loader: DataLoader | None = None
+    try:
+        memmap_spec, phone_path, phone_shape = _build_coarse_memmap_cache(
+            root, training, real_mining_records, config["input_size"],
+            config.get("coordinate_transform", COORDINATE_TRANSFORM), workers, cache_dir,
+        )
+        hard_mining_loader = _MemmapPhoneLoader(
+            phone_path, phone_shape, [item.sample_id for item in real_mining_records], batch_size
+        )
+        sampler = RealFirstBatches(training, batch_size, steps, generator)
+        dataset = ExtractionDataset(root, training, training=True, memmap_spec=memmap_spec)
+        loader = DataLoader(dataset,
+                            batch_sampler=sampler, num_workers=workers, pin_memory=device.type == "cuda",
+                            persistent_workers=workers > 0)
+        # Static unaugmented validation photos: pre-decoded once into compact uint8 (~267 MB for 871 photos),
+        # eliminating 250k+ redundant JPEG decodes and freeing 2 persistent worker processes.
+        validation_cache = (_CachedPhoneValidationLoader(root, validation, config["input_size"], batch_size,
+                                                         workers, pin_memory=device.type == "cuda")
+                            if validation else None)
+        completed = start - 1
+        hard_refreshed = None
+        # Always the full schedule: the cosine decay does its best work in the last epochs, and an early stop on a
+        # noisy validation key ended a run at epoch 85 of 150 with half the learning rate left (2026-11-14).
+        while completed < epochs:
+            epoch = completed + 1
+            # Once the backbone trains, re-measure which training photos the model gets wrong (unaugmented, as
+            # served) and draw a share of each batch from them. Recomputed after a resume rather than checkpointed.
+            if epoch > 5 and (hard_refreshed is None or epoch - hard_refreshed >= SAMPLING_POLICY["hard_refresh_epochs"]):
+                measured = _validate_cached_models(
+                    [model], hard_mining_loader, real_mining_records, device, config,
+                    phases=["Finding hard training photos"], compute_diagnostics=False,
+                )[0]
+                hard_ids = {item["sample_id"] for item in measured if item["actual_present"] and (
+                            not item["quad_valid"] or max(item["corner_errors"]) > SAMPLING_POLICY["hard_corner_error"])}
+                hard_negative_ids = {item["sample_id"] for item in measured if not item["actual_present"]
+                                     and item["quad_valid"]
+                                     and item["presence_probability"] >= SAMPLING_POLICY["hard_negative_presence"]}
+                sampler.hard = [index for index, item in enumerate(training) if item.sample_id in hard_ids]
+                sampler.hard_negatives = [index for index, item in enumerate(training) if item.sample_id in hard_negative_ids]
+                hard_refreshed = epoch
+                emit("extraction_hard_examples", epoch=epoch, hard=len(sampler.hard),
+                     hard_negatives=len(sampler.hard_negatives), measured=len(measured))
+            model.set_backbone_trainable(epoch > 5)
+            if epoch == 6 and ema is None:
+                ema = ModelEma(model)
+            model.train()
+            learning_rates = {"backbone": optimizer.param_groups[0]["lr"], "heads": optimizer.param_groups[1]["lr"]}
+            gpu_totals = {key: torch.zeros((), device=device) for key in loss_keys}
+            epoch_retries = 0
+            sampled_real = sampled_synthetic = sampled_positive = sampled_negative = 0
+            for batch, (images, corners, presence, sample_ids) in enumerate(loader, 1):
+                for sample_id, present in zip(sample_ids, presence.tolist()):
+                    if sample_id in real_ids:
+                        sampled_real += 1
+                        sampled_positive += int(present > .5)
+                        sampled_negative += int(present <= .5)
+                    else:
+                        sampled_synthetic += 1
+                images = images.to(device, non_blocking=True)
+                corners = corners.to(device, non_blocking=True)
+                presence = presence.to(device, non_blocking=True)
+                loss, parts, retries = _optimizer_update(model, optimizer, scaler, images, corners, presence,
+                                                         device, "Extraction geometry training", updates)
+                if ema is not None:
+                    ema.update(model)
+                epoch_retries += retries
+                overflow_retries += retries
+                updates += 1
+                gpu_totals["loss"] = gpu_totals["loss"] + loss
+                for key, value in parts.items():
+                    gpu_totals[key] = gpu_totals[key] + value
+                if batch == 1 or batch == steps or batch % 8 == 0:
+                    host_vals = torch.stack([gpu_totals[key] for key in loss_keys]).cpu().tolist()
+                    emit("extraction_training_progress", phase="main", phase_epoch=epoch, phase_epochs=epochs,
+                         epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
+                         amp_overflow_retries=overflow_retries, loss_scale=scaler.get_scale(),
+                         optimizer_updates=updates, sampled_real=sampled_real, sampled_synthetic=sampled_synthetic,
+                         sampled_real_positive=sampled_positive, sampled_real_negative=sampled_negative,
+                         **{key: value / batch for key, value in zip(loss_keys, host_vals)})
+            totals = dict(zip(loss_keys, torch.stack([gpu_totals[key] for key in loss_keys]).cpu().tolist()))
+            if validation_cache is not None:
+                models_to_eval = [model, ema.model] if ema is not None else [model]
+                eval_phases = (["Real validation raw checkpoint selection", "Real validation EMA checkpoint selection"]
+                               if ema is not None else ["Real validation raw checkpoint selection"])
+                eval_results = _validate_cached_models(models_to_eval, validation_cache, validation, device, config,
+                                                       phases=eval_phases)
+                raw_predictions = eval_results[0]
+                ema_predictions = eval_results[1] if len(eval_results) > 1 else None
+            else:
+                raw_predictions = []
+                ema_predictions = [] if ema is not None else None
+            raw_operating = selection_operating_point(raw_predictions) if has_validation else None
+            raw_key = selection_key(raw_predictions, operating=raw_operating) if has_validation else None
+            candidates = [("raw", model, raw_predictions, raw_key, raw_operating)]
+            if ema is not None and ema_predictions is not None:
+                ema_operating = selection_operating_point(ema_predictions) if has_validation else None
+                ema_key = selection_key(ema_predictions, operating=ema_operating) if has_validation else None
+                candidates.append(("ema", ema.model, ema_predictions, ema_key, ema_operating))
+            selected_source, selected_model, predictions, key, operating = max(
+                candidates, key=lambda item: item[3] or ())
+            raw_metrics = summarize(raw_predictions)
+            ema_metrics = summarize(candidates[1][2]) if len(candidates) > 1 else None
+            metrics = raw_metrics if selected_source == "raw" else ema_metrics
+            # Warm-up epochs (frozen backbone) never become best.pt: an untrained epoch can meet the selection
+            # constraints when trained epochs narrowly miss them, and win on that alone (17 Nov kept epoch 2).
+            selectable = epoch > 5 or epochs <= 5
+            # A later epoch takes over while its geometry error stays within SELECTION_TOLERANCE of the best seen: on
+            # ~130 validation photos single epochs bounce by about that much, so the strict best was a lucky mid-run dip
+            # (18 Nov kept epoch 89 at 0.0229 while the settled final epochs averaged 0.0244, better than its block's
+            # 0.0248). Measured against the best ever, not the last pick, so the choice can't drift worse step by step.
+            improved = False
+            if selectable and key is not None:
+                error = -key[1]
+                if best is None or key[0] > best[0]:
+                    improved, best_error = True, error
+                elif key[0] == best[0] and error <= best_error + SELECTION_TOLERANCE:
+                    improved, best_error = True, min(best_error, error)
+            if improved:
+                best = key
+            scheduler.step()
+            completed = epoch
+            row = {"epoch": epoch, "phase": "main", "phase_epoch": epoch, "phase_epochs": epochs,
+                   "optimizer_updates": updates, **{key: value / steps for key, value in totals.items()},
+                   "amp_overflow_retries": epoch_retries, "loss_scale": scaler.get_scale(),
+                   "learning_rates": learning_rates, "backbone_frozen": epoch <= 5,
+                   "validation_metrics": metrics, "selection_key": key, "selected": improved,
+                   "selected_weight_source": selected_source,
+                   "raw_validation_metrics": raw_metrics,
+                   "ema_validation_metrics": ema_metrics,
+                   "selection_operating_point": operating,
+                   "raw_selection_operating_point": raw_operating,
+                   "ema_selection_operating_point": candidates[1][4] if len(candidates) > 1 else None,
+                   "selection_constraints_met": key[0] if key else None,
+                   "development_only": not validation_has_both_classes,
+                   "sampled_real": sampled_real, "sampled_synthetic": sampled_synthetic,
+                   "sampled_real_positive": sampled_positive, "sampled_real_negative": sampled_negative}
+            history.append(row)
+            # Copy GPU states to CPU once so writing both last.pt and best.pt never duplicates GPU->CPU transfers.
+            model_state_cpu = _cpu(model.state_dict())
+            ema_state_cpu = _cpu(ema.model.state_dict()) if ema is not None else None
+            optimizer_state_cpu = _cpu(optimizer.state_dict())
+            saved = {**config, "epoch": epoch, "training_phase": "main", "phase_epoch": epoch,
+                     "main_completed_epochs": completed,
+                     "model_state": model_state_cpu, "optimizer_state": optimizer_state_cpu,
+                     "scheduler_state": scheduler.state_dict(), "scaler_state": scaler.state_dict(),
+                     "best_selection_key": best, "best_geometry_error": best_error, "optimizer_updates": updates,
+                     "amp_overflow_retries": overflow_retries,
+                     "ema_model_state": ema_state_cpu,
+                     "history": history, **_random_state(generator)}
+            _atomic_torch_save(saved, output / "last.pt")
+            if improved or not has_validation:
+                selected_state_cpu = ema_state_cpu if selected_source == "ema" else model_state_cpu
+                selected_saved = {**saved, "model_state": selected_state_cpu,
+                                  "selected_weight_source": selected_source}
+                _atomic_torch_save(selected_saved, output / "best.pt")
+            _training_reports(output, history, best, not validation_has_both_classes,
+                              append_row=row if epoch > start else None)
+            emit("extraction_epoch_completed", **row)
+    finally:
+        if hard_mining_loader is not None:
+            hard_mining_loader.close()
+        if dataset is not None:
+            dataset.close()
+        if loader is not None:
+            del loader
+            gc.collect()
+        shutil.rmtree(cache_dir, ignore_errors=True)
     result = {"model_version": model_version, "completed_epoch": completed,
               "best_selection_key": best, "training_phase": "main"}
     emit("extraction_training_completed", **result)

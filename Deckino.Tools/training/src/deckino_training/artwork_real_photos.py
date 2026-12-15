@@ -11,12 +11,16 @@ cards the model never saw photographed.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import os
 import random
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import torch
 from PIL import Image
 from torch import Tensor
@@ -25,7 +29,7 @@ from torchvision import transforms
 
 from .artwork_benchmark import LABEL_STATUSES
 from .artwork_camera_probe import CORNER_NAMES, _phone_frame
-from .artwork_mobile import phone_recognition_crop
+from .artwork_mobile import fast_phone_recognition_crops_u8, phone_recognition_crop
 from .model import NORMALIZE_MEAN, NORMALIZE_STD
 
 # Corner jitter, as a fraction of the frame: about the extractor's typical miss.
@@ -87,12 +91,53 @@ def load_real_photos(data_root: Path) -> list[RealPhoto]:
     return photos
 
 
+PHONE_FRAME_CACHE_DIR = "phone-frames-480"
+
+
+def _cached_phone_frame(image_path: Path, cache_root: Path | None, verified: set[Path] | None = None) -> np.ndarray:
+    """Return deterministic 480p VGA phone frame, caching lossless fast PNG under ``cache_root`` with mtime check."""
+    if cache_root is not None:
+        digest = hashlib.sha256(str(image_path).encode("utf-8")).hexdigest()[:24]
+        cached = cache_root / digest[:2] / f"{digest}.png"
+        if verified is not None and cached in verified:
+            try:
+                with Image.open(cached) as img:
+                    return np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+            except (OSError, ValueError):
+                verified.discard(cached)
+        with contextlib.suppress(OSError, ValueError):
+            if cached.stat().st_mtime >= image_path.stat().st_mtime:
+                with Image.open(cached) as img:
+                    frame = np.asarray(img if img.mode == "RGB" else img.convert("RGB"), dtype=np.uint8)
+                if verified is not None:
+                    verified.add(cached)
+                return frame
+        with Image.open(image_path) as source:
+            frame = _phone_frame(source if source.mode == "RGB" else source.convert("RGB"))
+        temporary = cached.with_name(f"{cached.name}.{os.getpid()}.tmp")
+        with contextlib.suppress(OSError):
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(frame).save(temporary, "PNG", compress_level=1)
+            temporary.replace(cached)
+            if verified is not None:
+                verified.add(cached)
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        return frame
+    with Image.open(image_path) as source:
+        return _phone_frame(source if source.mode == "RGB" else source.convert("RGB"))
+
+
 class RealPhotoPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
     """Two views of each photo. The photo is already a real camera frame, so only light extra damage."""
 
-    def __init__(self, photos: list[RealPhoto]) -> None:
+    def __init__(self, photos: list[RealPhoto], data_root: Path | None = None,
+                 gpu_augment: bool = False) -> None:
         self.photos = photos
-        self.transform = transforms.Compose([
+        self.cache_root = (data_root / "training" / "camera" / PHONE_FRAME_CACHE_DIR) if data_root is not None else None
+        self.gpu_augment = gpu_augment
+        self._verified: set[Path] = set()
+        self.transform = None if gpu_augment else transforms.Compose([
             transforms.RandomApply([transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02)], p=0.7),
             transforms.RandomErasing(p=0.1, scale=(0.01, 0.06), ratio=(0.2, 4.0), value="random"),
             transforms.Normalize(NORMALIZE_MEAN, NORMALIZE_STD),
@@ -103,9 +148,17 @@ class RealPhotoPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
 
     def __getitem__(self, index: int) -> tuple[Tensor, Tensor, int]:
         photo = self.photos[index]
-        # Decode and shrink once; the two views differ only in where the jittered corners land.
-        with Image.open(photo.image_path) as source:
-            frame = _phone_frame(source.convert("RGB"))
+        # Decode and shrink once (disk-cached lossless 480p PNG when data_root is supplied);
+        # the two views differ only in where the jittered corners land.
+        frame = _cached_phone_frame(photo.image_path, self.cache_root, self._verified)
+        if self.gpu_augment:
+            jittered = [
+                [{"x": x + random.uniform(-CORNER_JITTER, CORNER_JITTER),
+                  "y": y + random.uniform(-CORNER_JITTER, CORNER_JITTER)} for x, y in photo.corners]
+                for _ in range(2)
+            ]
+            first, second = fast_phone_recognition_crops_u8(frame, jittered)
+            return first, second, index
 
         def view() -> Tensor:
             corners = [{"x": x + random.uniform(-CORNER_JITTER, CORNER_JITTER),

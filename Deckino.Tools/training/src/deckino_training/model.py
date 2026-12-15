@@ -50,20 +50,23 @@ class RandomGlare:
         return result
 
 
-def camera_framing() -> Callable[[Image.Image], Tensor]:
+def camera_framing(include_color_jitter: bool = True) -> Callable[[Image.Image], Tensor]:
     """The DataLoader half of the camera recipes: framing and colour jitter, as a uint8 [3, H, W] tensor.
 
-    CameraDegradation does the rest on the training device.
+    CameraDegradation does the rest on the training device. When ``include_color_jitter=False``,
+    colour jitter is applied on the GPU right before CameraDegradation instead of CPU PIL.
     """
-    return transforms.Compose([
+    ops: list[Any] = [
         # Same framing jitter as legacy (the phone's crop is never exactly Scryfall's art box); photometric damage
         # comes from CameraDegradation instead of the legacy colour jitter, Gaussian blur and flat glare band.
         transforms.RandomResizedCrop(IMAGE_SIZE, scale=(0.72, 1.0), ratio=(0.78, 1.28)),
         transforms.RandomPerspective(distortion_scale=0.28, p=0.65),
         transforms.RandomRotation(7),
-        transforms.RandomApply([transforms.ColorJitter(contrast=0.15, saturation=0.15, hue=0.03)], p=0.5),
-        transforms.PILToTensor(),
-    ])
+    ]
+    if include_color_jitter:
+        ops.append(transforms.RandomApply([transforms.ColorJitter(contrast=0.15, saturation=0.15, hue=0.03)], p=0.5))
+    ops.append(transforms.PILToTensor())
+    return transforms.Compose(ops)
 
 
 def build_train_transform(recipe: str = "legacy", normalize: bool = True) -> Callable[[Image.Image], Tensor]:

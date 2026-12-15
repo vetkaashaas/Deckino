@@ -17,8 +17,11 @@ as the annotator, including card context when the physical edge is faint.
 """
 from __future__ import annotations
 
+import gc
 import math
 import random
+import shutil
+import tempfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -36,7 +39,7 @@ from torchvision.transforms import functional as TF
 from .events import emit
 from .extraction import (NORMALIZE_MEAN, NORMALIZE_STD, ExtractionRecord, _atomic_torch_save, _cpu, _device,
                          _sha256, _validate_quad, _write_json, read_manifest)
-from .extraction_augmentation import _apply_camera_artifacts
+from .extraction_augmentation import _apply_camera_artifacts, apply_camera_artifacts_gpu
 from .extraction_network import SpatialRefinement
 from .model import enable_cuda_tf32
 
@@ -177,7 +180,8 @@ class WorkingImage:
     """Photograph box-reduced so a crop pixel spans at most ~2 source pixels (no aliasing)."""
 
     def __init__(self, image: Image.Image, diagonal: float) -> None:
-        image = image.convert("RGB")
+        if image.mode != "RGB":
+            image = image.convert("RGB")
         step = 2 * CROP_HALF_EXTENT * diagonal / CROP_SIZE
         self.factor = max(1, int(step))
         self.source_size = image.size
@@ -192,6 +196,69 @@ class WorkingImage:
 
     def to_source(self, points: np.ndarray) -> np.ndarray:
         return (points + .5) / self.scale - .5
+
+
+_CROP_CORNER_GRID = np.array([[0.0, 0.0], [CROP_SIZE - 1.0, 0.0],
+                              [CROP_SIZE - 1.0, CROP_SIZE - 1.0], [0.0, CROP_SIZE - 1.0]], dtype=np.float64)
+
+
+def _crop_source_box(origin: np.ndarray, matrix: np.ndarray, factor: int,
+                     orig_w: int, orig_h: int) -> tuple[int, int, int, int, int, int]:
+    """Return exact factor-aligned source box (sx0, sy0, sx1, sy1) and working origin (wx0, wy0).
+
+    Because PIL's image.reduce(k) averages exact k x k source blocks starting at (0, 0), cropping to
+    multiples of k before reduce(k) is 100% bit-identical to reducing the full image first.
+    """
+    sampled = origin[None, :] + _CROP_CORNER_GRID @ matrix.T
+    max_w = math.ceil(orig_w / factor)
+    max_h = math.ceil(orig_h / factor)
+    # 4 working pixels of padding exceeds bicubic's +/-2 halo so interior edges never hit the ROI border.
+    wx0 = max(0, int(math.floor(float(sampled[:, 0].min()))) - 4)
+    wy0 = max(0, int(math.floor(float(sampled[:, 1].min()))) - 4)
+    wx1 = min(max_w, int(math.ceil(float(sampled[:, 0].max()))) + 5)
+    wy1 = min(max_h, int(math.ceil(float(sampled[:, 1].max()))) + 5)
+    sx0 = wx0 * factor
+    sy0 = wy0 * factor
+    sx1 = min(orig_w, wx1 * factor)
+    sy1 = min(orig_h, wy1 * factor)
+    return sx0, sy0, sx1, sy1, wx0, wy0
+
+
+def corner_crops_from_roi_exact(
+    source_image: Image.Image,
+    coarse: np.ndarray,
+    diagonal: float,
+    roi_origin: tuple[int, int] = (0, 0),
+    orig_size: tuple[int, int] | None = None,
+) -> tuple[list[Image.Image], list[tuple[np.ndarray, np.ndarray]], int]:
+    """Bit-exact factor-aligned ROI equivalent of WorkingImage(image, diagonal) + corner_crops().
+
+    ``source_image`` may be either the full source image (roi_origin=(0, 0)) or a pre-cropped RGB ROI
+    whose top-left sits at ``roi_origin`` in the full ``orig_size`` photograph.
+    """
+    if source_image.mode != "RGB":
+        source_image = source_image.convert("RGB")
+    orig_w, orig_h = orig_size if orig_size is not None else source_image.size
+    rx0, ry0 = roi_origin
+    step = 2 * CROP_HALF_EXTENT * diagonal / CROP_SIZE
+    factor = max(1, int(step))
+    scale = 1.0 / factor
+    working = (coarse + .5) * scale - .5
+    working_diagonal = diagonal * scale
+    crops: list[Image.Image] = []
+    frames: list[tuple[np.ndarray, np.ndarray]] = []
+    for index in range(4):
+        origin, matrix = crop_frame(working, index, working_diagonal)
+        sx0, sy0, sx1, sy1, wx0, wy0 = _crop_source_box(origin, matrix, factor, orig_w, orig_h)
+        if sx1 <= sx0 or sy1 <= sy0:
+            crops.append(Image.new("RGB", (CROP_SIZE, CROP_SIZE), FILL_RGB))
+        else:
+            patch = source_image.crop((sx0 - rx0, sy0 - ry0, sx1 - rx0, sy1 - ry0))
+            reduced = patch.reduce(factor) if factor > 1 else patch
+            local_origin = origin - np.array([wx0, wy0], dtype=np.float64)
+            crops.append(_crop(reduced, local_origin, matrix))
+        frames.append((origin, matrix))
+    return crops, frames, factor
 
 
 def crop_frame(points: np.ndarray, index: int, diagonal: float) -> tuple[np.ndarray, np.ndarray]:
@@ -253,16 +320,87 @@ def simulate_coarse(points: np.ndarray, rng: random.Random) -> np.ndarray:
     return points + displacement * np.minimum(1, limit / np.maximum(lengths, 1e-9))
 
 
+_MAX_REFINER_ROI_BYTES = 3_000_000
+
+
+def _build_refiner_memmap_cache(
+    root: Path,
+    records: Sequence[ExtractionRecord],
+    workers: int,
+    cache_dir: Path,
+) -> dict[str, Any]:
+    """Decode each positive training photo once and pack bounded card ROIs into a shared read-only memmap."""
+    roi_path = cache_dir / "refiner_rois.bin"
+
+    def extract_one(item: tuple[int, ExtractionRecord]):
+        idx, rec = item
+        with Image.open(root / rec.image_path) as source:
+            rgb = source if source.mode == "RGB" else source.convert("RGB")
+            orig_w, orig_h = rgb.size
+            truth = _pixels(rec.corners, orig_w, orig_h)
+            pad = int(math.ceil(0.65 * _diagonal(truth))) + 32
+            rx0 = max(0, int(math.floor(float(truth[:, 0].min()))) - pad)
+            ry0 = max(0, int(math.floor(float(truth[:, 1].min()))) - pad)
+            rx1 = min(orig_w, int(math.ceil(float(truth[:, 0].max()))) + pad)
+            ry1 = min(orig_h, int(math.ceil(float(truth[:, 1].max()))) + pad)
+            rw, rh = rx1 - rx0, ry1 - ry0
+            if rw <= 0 or rh <= 0 or rw * rh * 3 > _MAX_REFINER_ROI_BYTES:
+                return idx, orig_w, orig_h, None
+            roi_img = rgb.crop((rx0, ry0, rx1, ry1)) if (rx0 > 0 or ry0 > 0 or rx1 < orig_w or ry1 < orig_h) else rgb
+            return idx, orig_w, orig_h, (rx0, ry0, rw, rh, roi_img.tobytes())
+
+    meta: list[tuple[int, int, int, int, int, int, int] | None] = [None] * len(records)
+    offset = 0
+    items = list(enumerate(records))
+    with roi_path.open("wb") as handle:
+        if workers > 0 and len(items) > 4:
+            with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
+                for idx, ow, oh, payload in pool.map(extract_one, items):
+                    if payload is not None:
+                        rx0, ry0, rw, rh, raw = payload
+                        handle.write(raw)
+                        meta[idx] = (offset, rx0, ry0, rw, rh, ow, oh)
+                        offset += len(raw)
+        else:
+            for item in items:
+                idx, ow, oh, payload = extract_one(item)
+                if payload is not None:
+                    rx0, ry0, rw, rh, raw = payload
+                    handle.write(raw)
+                    meta[idx] = (offset, rx0, ry0, rw, rh, ow, oh)
+                    offset += len(raw)
+    return {"roi_path": str(roi_path), "roi_bytes": offset, "meta": meta}
+
+
 class RefinerDataset(Dataset[tuple[Tensor, Tensor, Tensor, Tensor]]):
     """Four canonical corner crops per annotated positive photograph."""
 
     def __init__(self, image_root: Path, records: Sequence[ExtractionRecord], training: bool, seed: int,
-                 repeats: int = 1) -> None:
+                 repeats: int = 1, memmap_spec: dict[str, Any] | None = None,
+                 gpu_augment: bool = False) -> None:
         self.image_root = image_root
         self.records = [record for record in records if record.card_present and record.corners]
         self.training, self.seed, self.repeats = training, seed, repeats
+        self.memmap_spec = memmap_spec
+        self.gpu_augment = gpu_augment
+        self._roi_mm: np.memmap | None = None
         # In shared memory, so persistent DataLoader workers see each new epoch's noise key.
         self._epoch = torch.zeros((), dtype=torch.long).share_memory_()
+
+    def _ensure_memmap(self) -> None:
+        if self.memmap_spec is None or self._roi_mm is not None:
+            return
+        total = int(self.memmap_spec["roi_bytes"])
+        if total > 0:
+            self._roi_mm = np.memmap(self.memmap_spec["roi_path"], mode="r", dtype=np.uint8, shape=(total,))
+
+    def close(self) -> None:
+        if self._roi_mm is not None:
+            try:
+                self._roi_mm._mmap.close()
+            except Exception:
+                pass
+            self._roi_mm = None
 
     @property
     def epoch(self) -> int:
@@ -276,36 +414,84 @@ class RefinerDataset(Dataset[tuple[Tensor, Tensor, Tensor, Tensor]]):
         return len(self.records) * self.repeats
 
     def __getitem__(self, index: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        record = self.records[index % len(self.records)]
+        rec_idx = index % len(self.records)
+        record = self.records[rec_idx]
         # Validation noise is fixed per photograph; training noise changes every epoch.
         key = f"{self.seed}:{index}:{self.epoch}" if self.training else f"{self.seed}:{record.sample_id}"
         rng = random.Random(zlib.crc32(key.encode()))
-        with Image.open(self.image_root / record.image_path) as source:
-            image = source.convert("RGB")
-        truth = _pixels(record.corners, image.width, image.height)
-        coarse = simulate_coarse(truth, rng)
-        diagonal = _diagonal(coarse)
-        if self.training:
-            diagonal *= 1 + rng.uniform(-.15, .15)  # crop-scale jitter
-        working = WorkingImage(image, diagonal)
-        crops, frames = corner_crops(working, coarse, diagonal)
+
+        cached_meta = self.memmap_spec["meta"][rec_idx] if self.memmap_spec is not None else None
+        crops: list[Image.Image] | None = None
+        frames: list[tuple[np.ndarray, np.ndarray]] | None = None
+        factor = 1
+        truth: np.ndarray | None = None
+
+        if cached_meta is not None:
+            self._ensure_memmap()
+            offset, rx0, ry0, rw, rh, orig_w, orig_h = cached_meta
+            truth = _pixels(record.corners, orig_w, orig_h)
+            coarse = simulate_coarse(truth, rng)
+            diagonal = _diagonal(coarse)
+            if self.training:
+                diagonal *= 1 + rng.uniform(-.15, .15)  # crop-scale jitter
+            step = 2 * CROP_HALF_EXTENT * diagonal / CROP_SIZE
+            factor = max(1, int(step))
+            scale = 1.0 / factor
+            working = (coarse + .5) * scale - .5
+            working_diagonal = diagonal * scale
+            boxes = []
+            covers = True
+            for corner_idx in range(4):
+                origin, matrix = crop_frame(working, corner_idx, working_diagonal)
+                sx0, sy0, sx1, sy1, wx0, wy0 = _crop_source_box(origin, matrix, factor, orig_w, orig_h)
+                if sx1 > sx0 and sy1 > sy0 and (sx0 < rx0 or sy0 < ry0 or sx1 > rx0 + rw or sy1 > ry0 + rh):
+                    covers = False
+                    break
+                boxes.append((origin, matrix, sx0, sy0, sx1, sy1, wx0, wy0))
+            if covers and self._roi_mm is not None:
+                raw = self._roi_mm[offset : offset + rw * rh * 3]
+                roi_img = Image.frombuffer("RGB", (rw, rh), raw, "raw", "RGB", 0, 1)
+                crops, frames = [], []
+                for origin, matrix, sx0, sy0, sx1, sy1, wx0, wy0 in boxes:
+                    if sx1 <= sx0 or sy1 <= sy0:
+                        crops.append(Image.new("RGB", (CROP_SIZE, CROP_SIZE), FILL_RGB))
+                    else:
+                        patch = roi_img.crop((sx0 - rx0, sy0 - ry0, sx1 - rx0, sy1 - ry0))
+                        reduced = patch.reduce(factor) if factor > 1 else patch
+                        crops.append(_crop(reduced, origin - np.array([wx0, wy0], dtype=np.float64), matrix))
+                    frames.append((origin, matrix))
+            else:
+                with Image.open(self.image_root / record.image_path) as source:
+                    crops, frames, factor = corner_crops_from_roi_exact(source, coarse, diagonal)
+        else:
+            with Image.open(self.image_root / record.image_path) as source:
+                image = source if source.mode == "RGB" else source.convert("RGB")
+                truth = _pixels(record.corners, image.width, image.height)
+                coarse = simulate_coarse(truth, rng)
+                diagonal = _diagonal(coarse)
+                if self.training:
+                    diagonal *= 1 + rng.uniform(-.15, .15)  # crop-scale jitter
+                crops, frames, factor = corner_crops_from_roi_exact(image, coarse, diagonal)
+
+        scale_val = 1.0 / factor
+        truth_working = (truth + .5) * scale_val - .5
         tensors, targets, valid = [], [], []
-        truth_working = working.to_working(truth)
         for crop, (origin, matrix), target_point in zip(crops, frames, truth_working):
             target = np.linalg.solve(matrix, target_point - origin)
             inside = bool(np.all(target >= 2) and np.all(target <= CROP_SIZE - 3))
             if self.training:
-                crop = _apply_camera_artifacts(crop, rng)
+                if not self.gpu_augment:
+                    crop = _apply_camera_artifacts(crop, rng)
                 if rng.random() < .5:
                     # Swapping the two edge axes is a mirrored corner: still a valid card corner.
                     crop = crop.transpose(Image.Transpose.TRANSPOSE)
                     target = target[::-1].copy()
-            tensors.append(_to_tensor(crop))
+            tensors.append(TF.pil_to_tensor(crop) if (self.training and self.gpu_augment) else _to_tensor(crop))
             targets.append(torch.tensor(target, dtype=torch.float32))
             valid.append(inside)
         # Converts a crop-pixel error to a fraction of the true card diagonal.
         step = float(np.linalg.norm(frames[0][1][:, 0]))
-        fraction = step / (float(np.mean(working.scale)) * _diagonal(truth))
+        fraction = step / (scale_val * _diagonal(truth))
         return torch.stack(tensors), torch.stack(targets), torch.tensor(valid), torch.full((4,), fraction)
 
 
@@ -463,65 +649,82 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
         if best_predictions is not None and not (output / "refiner.pt").is_file():
             raise ValueError("The selected corner refiner is missing; restore refiner.pt before resuming")
     # Real photos are few; several noisy views per photo per epoch give the refiner many corner examples.
-    dataset = RefinerDataset(root, training, True, seed, repeats=4)
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=workers, collate_fn=_collate,
-                        pin_memory=device.type == "cuda", persistent_workers=workers > 0,
-                        drop_last=len(dataset) > batch_size,
-                        generator=torch.Generator().manual_seed(seed))
-    _write_json(output / "refiner-config.json", config)
-    refiner_loss_keys = ("loss", "point_l1", "heatmap_kl", "uncertainty_nll")
-    for epoch in range(start, epochs + 1):
-        dataset.epoch = epoch
-        model.train()
-        gpu_totals = {key: torch.zeros((), device=device) for key in refiner_loss_keys}
-        steps = len(loader) if max_batches is None else min(len(loader), max_batches)
-        for batch, (crops, targets, valid, _) in enumerate(loader, 1):
-            if batch > steps:
-                break
-            crops = crops.to(device, non_blocking=True)
-            targets = targets.to(device, non_blocking=True)
-            valid = valid.to(device, non_blocking=True)
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                outputs = model(crops)
-            loss, parts = refiner_loss(outputs, targets, valid)
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.)
-            scaler.step(optimizer)
-            scaler.update()
-            gpu_totals["loss"] = gpu_totals["loss"] + loss.detach()
-            for key, value in parts.items():
-                gpu_totals[key] = gpu_totals[key] + value.detach()
-            if batch == 1 or batch == steps or batch % 10 == 0:
-                host_vals = torch.stack([gpu_totals[key] for key in refiner_loss_keys]).cpu().tolist()
-                if not math.isfinite(host_vals[0]):
-                    raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}, batch {batch}")
-                emit("extraction_refiner_progress", epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
-                     **{key: value / batch for key, value in zip(refiner_loss_keys, host_vals)})
-        totals = dict(zip(refiner_loss_keys, torch.stack([gpu_totals[key] for key in refiner_loss_keys]).cpu().tolist()))
-        if not math.isfinite(totals["loss"]):
-            raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}")
-        scheduler.step()
-        predictions = refine_predictions(model, coarse_validation, validation, root, device, frame_cache=val_frame_cache)
-        metrics = summarize(predictions, 0., 0.)
-        decision = refiner_selection(predictions, best_predictions if best_predictions is not None else coarse_validation)
-        improved = decision["eligible"] and (best_key is None or tuple(decision["key"]) > tuple(best_key))
-        if improved:
-            best, best_key, best_predictions = metrics["mean_corner_error"], decision["key"], predictions
-        row = {"epoch": epoch, **{key: value / max(1, steps) for key, value in totals.items()},
-               "validation": metrics, "selection": decision, "selected": improved}
-        history.append(row)
-        model_state_cpu = _cpu(model.state_dict())
-        saved = {**config, "epoch": epoch, "model_state": model_state_cpu, "history": history,
-                 "best_mean_corner_error": best, "validation_metrics": metrics,
-                 "best_selection_key": best_key, "best_validation_predictions": best_predictions}
-        _atomic_torch_save({**saved, "optimizer_state": _cpu(optimizer.state_dict()),
-                            "scheduler_state": scheduler.state_dict(), "scaler_state": scaler.state_dict()},
-                           output / "refiner-last.pt")
-        if improved:
-            _atomic_torch_save(saved, output / "refiner.pt")
-        emit("extraction_refiner_epoch_completed", **row)
+    # Pre-pack bounded card ROIs into a temp memmap (cuts 960k JPEG decodes -> 4k) and run camera artifacts on GPU.
+    cache_dir = Path(tempfile.mkdtemp(prefix="deckino-refiner-cache-"))
+    dataset: RefinerDataset | None = None
+    loader: DataLoader | None = None
+    norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
+    try:
+        memmap_spec = _build_refiner_memmap_cache(root, training, workers, cache_dir)
+        dataset = RefinerDataset(root, training, True, seed, repeats=4, memmap_spec=memmap_spec, gpu_augment=True)
+        loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, num_workers=workers, collate_fn=_collate,
+                            pin_memory=device.type == "cuda", persistent_workers=workers > 0,
+                            prefetch_factor=4 if workers else None,
+                            drop_last=len(dataset) > batch_size,
+                            generator=torch.Generator().manual_seed(seed))
+        _write_json(output / "refiner-config.json", config)
+        refiner_loss_keys = ("loss", "point_l1", "heatmap_kl", "uncertainty_nll")
+        for epoch in range(start, epochs + 1):
+            dataset.epoch = epoch
+            model.train()
+            gpu_totals = {key: torch.zeros((), device=device) for key in refiner_loss_keys}
+            steps = len(loader) if max_batches is None else min(len(loader), max_batches)
+            for batch, (crops_u8, targets, valid, _) in enumerate(loader, 1):
+                if batch > steps:
+                    break
+                crops_u8 = crops_u8.to(device, non_blocking=True)
+                crops = (apply_camera_artifacts_gpu(crops_u8) - norm_mean) / norm_std
+                targets = targets.to(device, non_blocking=True)
+                valid = valid.to(device, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+                    outputs = model(crops)
+                loss, parts = refiner_loss(outputs, targets, valid)
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 5.)
+                scaler.step(optimizer)
+                scaler.update()
+                gpu_totals["loss"] = gpu_totals["loss"] + loss.detach()
+                for key, value in parts.items():
+                    gpu_totals[key] = gpu_totals[key] + value.detach()
+                if batch == 1 or batch == steps or batch % 10 == 0:
+                    host_vals = torch.stack([gpu_totals[key] for key in refiner_loss_keys]).cpu().tolist()
+                    if not math.isfinite(host_vals[0]):
+                        raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}, batch {batch}")
+                    emit("extraction_refiner_progress", epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
+                         **{key: value / batch for key, value in zip(refiner_loss_keys, host_vals)})
+            totals = dict(zip(refiner_loss_keys, torch.stack([gpu_totals[key] for key in refiner_loss_keys]).cpu().tolist()))
+            if not math.isfinite(totals["loss"]):
+                raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}")
+            scheduler.step()
+            predictions = refine_predictions(model, coarse_validation, validation, root, device, frame_cache=val_frame_cache)
+            metrics = summarize(predictions, 0., 0.)
+            decision = refiner_selection(predictions, best_predictions if best_predictions is not None else coarse_validation)
+            improved = decision["eligible"] and (best_key is None or tuple(decision["key"]) > tuple(best_key))
+            if improved:
+                best, best_key, best_predictions = metrics["mean_corner_error"], decision["key"], predictions
+            row = {"epoch": epoch, **{key: value / max(1, steps) for key, value in totals.items()},
+                   "validation": metrics, "selection": decision, "selected": improved}
+            history.append(row)
+            model_state_cpu = _cpu(model.state_dict())
+            saved = {**config, "epoch": epoch, "model_state": model_state_cpu, "history": history,
+                     "best_mean_corner_error": best, "validation_metrics": metrics,
+                     "best_selection_key": best_key, "best_validation_predictions": best_predictions}
+            _atomic_torch_save({**saved, "optimizer_state": _cpu(optimizer.state_dict()),
+                                "scheduler_state": scheduler.state_dict(), "scaler_state": scaler.state_dict()},
+                               output / "refiner-last.pt")
+            if improved:
+                _atomic_torch_save(saved, output / "refiner.pt")
+            emit("extraction_refiner_epoch_completed", **row)
+    finally:
+        if dataset is not None:
+            dataset.close()
+        if loader is not None:
+            del loader
+            gc.collect()
+        shutil.rmtree(cache_dir, ignore_errors=True)
     _write_json(output / "refiner-history.json", history)
     if best_predictions is None:
         raise RuntimeError("No corner refiner passed phone validation regression guards; keep the previous model")

@@ -462,7 +462,6 @@ def _apply_eval_views_gpu(
     blur_idx = torch.tensor([i for i, row in enumerate(params) if row[3] > 0.0], dtype=torch.long)
     if len(blur_idx):
         blur_idx = blur_idx.to(device, non_blocking=True)
-        x = x.clone()
         x[blur_idx] = _convolve_separable_gaussian(x[blur_idx], blur_sigma[blur_idx].view(-1, 1, 1, 1), kernel_size=9)
 
     rot_idx = torch.tensor([i for i, row in enumerate(params) if row[4] != 0.0], dtype=torch.long)
@@ -479,11 +478,9 @@ def _apply_eval_views_gpu(
             torch.stack((sin_a, cos_a, zeros), dim=-1),
         ), dim=1)
         grid = nn.functional.affine_grid(theta, x[rot_idx].size(), align_corners=False)
-        rotated = nn.functional.grid_sample(
+        x[rot_idx] = nn.functional.grid_sample(
             x[rot_idx], grid, mode="bicubic", padding_mode="zeros", align_corners=False
         ).clamp(0.0, 1.0)
-        x = x.clone()
-        x[rot_idx] = rotated
 
     glare_idx = torch.tensor([i for i, row in enumerate(params) if row[7] > 0.0], dtype=torch.long)
     if len(glare_idx):
@@ -491,7 +488,6 @@ def _apply_eval_views_gpu(
         cols = torch.arange(width, device=device, dtype=torch.float32).view(1, 1, 1, width)
         mask = (cols >= x0[glare_idx]) & (cols < x1[glare_idx])
         alpha_sub = torch.where(mask, glare_alpha[glare_idx], torch.zeros((), device=device))
-        x = x.clone()
         x[glare_idx] = x[glare_idx] * (1.0 - alpha_sub) + alpha_sub
 
     return x
@@ -934,7 +930,7 @@ def train_artwork(
                     torch.cuda.synchronize(device)
                     t_backbone_end = time.perf_counter()
                     prof_backbone += t_backbone_end - t_degrade_end
-                if real_batches is not None:
+                if real_batch is not None:
                     photo_indices_gpu = photo_indices.to(device, non_blocking=True)
                     labels = torch.cat((labels, _real_targets(
                         embeddings_f32[labels.shape[0]:].detach(), real_candidates[photo_indices_gpu],
@@ -1038,12 +1034,12 @@ def build_index(
     norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
     norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
     # Workers send 1 uint8 base image per artwork (20x less IPC than 5 FP32 views); mild views run on GPU.
-    index_batch = max(batch_size, 128)
-    loader = DataLoader(PrototypeViewsDataset(root, prototypes), batch_size=index_batch, num_workers=workers,
+    # Each artwork expands to 5 views (batch_size=64 -> 320 views/forward on 8 GB, 32 -> 160 on 6 GB).
+    loader = DataLoader(PrototypeViewsDataset(root, prototypes), batch_size=batch_size, num_workers=workers,
                         prefetch_factor=4 if workers else None, pin_memory=device.type == "cuda")
     for batch_index, base_u8 in enumerate(loader):
-        start = batch_index * index_batch
-        batch_records = prototypes[start : start + index_batch]
+        start = batch_index * batch_size
+        batch_records = prototypes[start : start + batch_size]
         count = len(batch_records)
         base_f32 = base_u8.to(device, non_blocking=True).to(dtype=torch.float32) * (1.0 / 255.0)
         mild_params = [_eval_view_params("mild", item.view_seed + offset)
@@ -1074,7 +1070,7 @@ def build_index(
             }
             for offset, item in enumerate(batch_records)
         )
-        emit("index_progress", completed=min(start + index_batch, len(prototypes)), total=len(prototypes))
+        emit("index_progress", completed=min(start + batch_size, len(prototypes)), total=len(prototypes))
     matrix = all_vectors.cpu().numpy().astype(np.float32, copy=False)
     output_root.mkdir(parents=True, exist_ok=True)
     vector_path = output_root / "index.f32"

@@ -140,11 +140,15 @@ def _apply_camera_artifacts(image: Image.Image, rng: random.Random) -> Image.Ima
     return image
 
 
-def apply_camera_artifacts_gpu(crops_u8: "torch.Tensor") -> "torch.Tensor":
-    """GPU-batched equivalent of _apply_camera_artifacts for refiner [N, 3, H, W] uint8 batches.
+def apply_camera_artifacts_gpu(
+    crops_u8: "torch.Tensor",
+    valid_mask: "torch.Tensor | None" = None,
+) -> "torch.Tensor":
+    """GPU-batched equivalent of _apply_camera_artifacts for [N, 3, H, W] uint8 batches.
 
     Preserves the exact parameter bounds and probabilities of _apply_camera_artifacts while running
-    in ~0.2 ms per 128-crop GPU batch instead of ~250 ms across CPU PIL workers.
+    in ~0.2 ms per GPU batch instead of ~250 ms across CPU PIL workers. When ``valid_mask`` ([N, 1, H, W]
+    bool) is supplied for letterboxed frames, contrast mean luminance is computed only over valid pixels.
     """
     import torch
     from torch.nn import functional as F
@@ -164,7 +168,11 @@ def apply_camera_artifacts_gpu(crops_u8: "torch.Tensor") -> "torch.Tensor":
     # Brightness, contrast, saturation, gamma, RGB white-balance gains, Gaussian sensor noise.
     x = (x * u(0.7, 1.3)).clamp(0.0, 1.0)
     luma = (x * luma_w).sum(dim=1, keepdim=True)
-    mean_luma = luma.mean(dim=(2, 3), keepdim=True)
+    if valid_mask is not None:
+        mask_f = valid_mask.to(dtype=torch.float32)
+        mean_luma = (luma * mask_f).sum(dim=(2, 3), keepdim=True) / mask_f.sum(dim=(2, 3), keepdim=True).clamp_min(1.0)
+    else:
+        mean_luma = luma.mean(dim=(2, 3), keepdim=True)
     x = (mean_luma + (x - mean_luma) * u(0.78, 1.28)).clamp(0.0, 1.0)
     luma = (x * luma_w).sum(dim=1, keepdim=True)
     x = (luma + (x - luma) * u(0.78, 1.22)).clamp(1e-5, 1.0)

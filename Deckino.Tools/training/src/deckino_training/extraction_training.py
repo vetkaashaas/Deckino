@@ -759,12 +759,12 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                 aug_idx = augment_flags.nonzero().view(-1)
                 if len(aug_idx):
                     aug_idx = aug_idx.to(device, non_blocking=True)
-                    aug_f32 = apply_camera_artifacts_gpu(images_u8[aug_idx])
                     boxes = valid_boxes.to(device, non_blocking=True)[aug_idx]
                     inside = ((grid_cols >= boxes[:, 0].view(-1, 1, 1, 1))
                               & (grid_rows >= boxes[:, 1].view(-1, 1, 1, 1))
                               & (grid_cols < boxes[:, 2].view(-1, 1, 1, 1))
                               & (grid_rows < boxes[:, 3].view(-1, 1, 1, 1)))
+                    aug_f32 = apply_camera_artifacts_gpu(images_u8[aug_idx], valid_mask=inside)
                     images_f32[aug_idx] = torch.where(inside, aug_f32, torch.zeros_like(aug_f32))
                 images = (images_f32 - norm_mean) / norm_std
                 corners = corners.to(device, non_blocking=True)

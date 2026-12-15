@@ -975,7 +975,6 @@ class ExtractionDataset(Dataset[tuple[Any, ...]]):
         self.gpu_augment = gpu_augment
         self._clean_mm: np.memmap | None = None
         self._thumb_mm: np.memmap | None = None
-        self._id_to_index = {record.sample_id: idx for idx, record in enumerate(self.records)}
         real = [record for record in self.records if record.source_kind == "real"]
         self.card_donors = [record for record in real if record.card_present and record.corners]
         # Only imports with no card in any photo are surfaces: other "no card" photos can still show a card
@@ -1009,10 +1008,6 @@ class ExtractionDataset(Dataset[tuple[Any, ...]]):
         return Image.frombuffer("RGB", (width, height), raw, "raw", "RGB", 0, 1).copy()
 
     def _donor_image(self, record: ExtractionRecord) -> Image.Image:
-        if self.memmap_spec is not None:
-            idx = self._id_to_index.get(record.sample_id)
-            if idx is not None:
-                return self._cached_thumb(idx)
         with Image.open(self.image_root / record.image_path) as source:
             image = source if source.mode == "RGB" else source.convert("RGB")
             image = image.copy()

@@ -404,32 +404,133 @@ class ArtworkViewDataset(Dataset[tuple[Tensor, int]]):
         return tensor, self.oracle_indices[record.oracle_id]
 
 
-class _GroupedArtworkViewDataset(Dataset[tuple[Tensor, list[int]]]):
-    """Group evaluation views by source image so each artwork is opened and resized once instead of 4x,
-    returning compact uint8 tensors (4x less IPC)."""
+def _eval_view_params(profile: str, seed: int) -> tuple[float, float, float, float, float, int, int, float]:
+    """Deterministic view parameters matching _view_image_from_resized's exact RNG draw sequence."""
+    if profile == "clean":
+        return 1.0, 1.0, 1.0, 0.0, 0.0, 0, 0, 0.0
+    rng = random.Random(seed)
+    strength = {"mild": 0.45, "medium": 0.8, "severe": 1.25}[profile]
+    brightness = 1.0 + rng.uniform(-0.18, 0.18) * strength
+    contrast = 1.0 + rng.uniform(-0.16, 0.16) * strength
+    color = 1.0 + rng.uniform(-0.12, 0.12) * strength
+    blur_sigma = (rng.uniform(0.15, 0.8) * strength) if rng.random() < 0.65 else 0.0
+    angle = rng.uniform(-3.0, 3.0) * strength
+    x0, x1, alpha = 0, 0, 0.0
+    if rng.random() < 0.55:
+        band = max(2, int(IMAGE_SIZE * rng.uniform(0.03, 0.10) * strength))
+        left = rng.randrange(-band, IMAGE_SIZE)
+        opacity = int(255 * rng.uniform(0.08, 0.25))
+        x0, x1 = max(0, left), min(IMAGE_SIZE, left + band)
+        if x1 > x0:
+            alpha = opacity / 255.0
+    return brightness, contrast, color, blur_sigma, angle, x0, x1, alpha
+
+
+def _apply_eval_views_gpu(
+    base_f32: Tensor,
+    params: Sequence[tuple[float, float, float, float, float, int, int, float]],
+) -> Tensor:
+    """Apply deterministic eval/index views (brightness, contrast, color, blur, bicubic rotate, glare) on GPU.
+
+    ``base_f32`` is [N, 3, H, W] float32 in [0, 1] matching one view per entry in ``params``.
+    """
+    from .camera_augmentation import _convolve_separable_gaussian, _get_luma_vec
+
+    count, _, height, width = base_f32.shape
+    if count == 0:
+        return base_f32
+    device = base_f32.device
+    p = torch.tensor(params, dtype=torch.float32, device=device)
+    brightness = p[:, 0].view(count, 1, 1, 1)
+    contrast = p[:, 1].view(count, 1, 1, 1)
+    color = p[:, 2].view(count, 1, 1, 1)
+    blur_sigma = p[:, 3]
+    angle_deg = p[:, 4]
+    x0 = p[:, 5].view(count, 1, 1, 1)
+    x1 = p[:, 6].view(count, 1, 1, 1)
+    glare_alpha = p[:, 7].view(count, 1, 1, 1)
+
+    luma_w = _get_luma_vec(device, torch.float32)
+    x = (base_f32 * brightness).clamp(0.0, 1.0)
+    luma = (x * luma_w).sum(dim=1, keepdim=True)
+    mean_luma = luma.mean(dim=(2, 3), keepdim=True)
+    x = (mean_luma + (x - mean_luma) * contrast).clamp(0.0, 1.0)
+    luma = (x * luma_w).sum(dim=1, keepdim=True)
+    x = (luma + (x - luma) * color).clamp(0.0, 1.0)
+
+    # Max blur_sigma across mild/medium/severe is 0.8 * 1.25 = 1.0 (3*sigma = 3.0 -> kernel_size=9 is exact).
+    blur_idx = torch.tensor([i for i, row in enumerate(params) if row[3] > 0.0], dtype=torch.long)
+    if len(blur_idx):
+        blur_idx = blur_idx.to(device, non_blocking=True)
+        x = x.clone()
+        x[blur_idx] = _convolve_separable_gaussian(x[blur_idx], blur_sigma[blur_idx].view(-1, 1, 1, 1), kernel_size=9)
+
+    rot_idx = torch.tensor([i for i, row in enumerate(params) if row[4] != 0.0], dtype=torch.long)
+    if len(rot_idx):
+        rot_idx = rot_idx.to(device, non_blocking=True)
+        # PIL.Image.rotate(+angle) rotates counter-clockwise in screen coords (y down).
+        # Output pixel (x', y') samples input (x'*cos - y'*sin, x'*sin + y'*cos).
+        rad = angle_deg[rot_idx] * (math.pi / 180.0)
+        cos_a = rad.cos()
+        sin_a = rad.sin()
+        zeros = torch.zeros_like(cos_a)
+        theta = torch.stack((
+            torch.stack((cos_a, -sin_a, zeros), dim=-1),
+            torch.stack((sin_a, cos_a, zeros), dim=-1),
+        ), dim=1)
+        grid = nn.functional.affine_grid(theta, x[rot_idx].size(), align_corners=False)
+        rotated = nn.functional.grid_sample(
+            x[rot_idx], grid, mode="bicubic", padding_mode="zeros", align_corners=False
+        ).clamp(0.0, 1.0)
+        x = x.clone()
+        x[rot_idx] = rotated
+
+    glare_idx = torch.tensor([i for i, row in enumerate(params) if row[7] > 0.0], dtype=torch.long)
+    if len(glare_idx):
+        glare_idx = glare_idx.to(device, non_blocking=True)
+        cols = torch.arange(width, device=device, dtype=torch.float32).view(1, 1, 1, width)
+        mask = (cols >= x0[glare_idx]) & (cols < x1[glare_idx])
+        alpha_sub = torch.where(mask, glare_alpha[glare_idx], torch.zeros((), device=device))
+        x = x.clone()
+        x[glare_idx] = x[glare_idx] * (1.0 - alpha_sub) + alpha_sub
+
+    return x
+
+
+class _GroupedArtworkViewDataset(Dataset[tuple[Tensor, list[tuple[int, str, int]]]]):
+    """Group evaluation views by source image so each artwork is opened and resized once,
+    returning ONE compact uint8 base image per artwork (view synthesis runs batched on GPU)."""
 
     def __init__(self, root: Path, groups: Sequence[list[tuple[int, ArtworkRecord]]]) -> None:
         self.root = root
         self.groups = list(groups)
+        self._verified_cache: set[str] = set()
 
     def __len__(self) -> int:
         return len(self.groups)
 
-    def __getitem__(self, index: int) -> tuple[Tensor, list[int]]:
+    def __getitem__(self, index: int) -> tuple[Tensor, list[tuple[int, str, int]]]:
         group = self.groups[index]
-        source = _reference(self.root, group[0][1])
+        source = _reference(self.root, group[0][1], self._verified_cache)
         resized = (source if source.mode == "RGB" else source.convert("RGB")).resize(
             (IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC
         )
-        views = [TF.pil_to_tensor(_view_image_from_resized(resized, rec.view_profile, rec.view_seed))
-                 for _, rec in group]
-        return torch.stack(views), [orig_idx for orig_idx, _ in group]
+        return TF.pil_to_tensor(resized), [(orig_idx, rec.view_profile, rec.view_seed) for orig_idx, rec in group]
 
 
-def _collate_grouped_views(batch: list[tuple[Tensor, list[int]]]) -> tuple[Tensor, list[int]]:
-    tensors = torch.cat([item[0] for item in batch], dim=0)
-    indices = [idx for item in batch for idx in item[1]]
-    return tensors, indices
+def _collate_grouped_views(
+    batch: list[tuple[Tensor, list[tuple[int, str, int]]]],
+) -> tuple[Tensor, list[int], list[int], list[tuple[float, float, float, float, float, int, int, float]]]:
+    bases = torch.stack([item[0] for item in batch], dim=0)
+    base_indices: list[int] = []
+    orig_indices: list[int] = []
+    params: list[tuple[float, float, float, float, float, int, int, float]] = []
+    for base_pos, (_, specs) in enumerate(batch):
+        for orig_idx, profile, seed in specs:
+            base_indices.append(base_pos)
+            orig_indices.append(orig_idx)
+            params.append(_eval_view_params(profile, seed))
+    return bases, base_indices, orig_indices, params
 
 
 def _load_embedding(checkpoint_path: Path, device: torch.device) -> tuple[dict[str, Any], EmbeddingNetwork]:
@@ -457,26 +558,23 @@ def _device(name: str, cuda_index: int | None) -> torch.device:
 
 
 class PrototypeViewsDataset(Dataset[Tensor]):
-    """A prototype's clean view and four mild ones, which its index vector averages (uint8 for 4x less IPC)."""
+    """A prototype's resized base uint8 image; its 4 mild views are synthesized batched on GPU."""
 
     def __init__(self, root: Path, records: Sequence[ArtworkRecord]) -> None:
         self.root = root
         self.records = list(records)
+        self._verified_cache: set[str] = set()
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, index: int) -> Tensor:
         record = self.records[index]
-        image = _reference(self.root, record)
-        # Resize once per artwork instead of 5x (saves 211k bicubic resizes on 52.8k artworks).
+        image = _reference(self.root, record, self._verified_cache)
         resized = (image if image.mode == "RGB" else image.convert("RGB")).resize(
             (IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BICUBIC
         )
-        views = [TF.pil_to_tensor(resized)]
-        views.extend(TF.pil_to_tensor(_view_image_from_resized(resized, "mild", record.view_seed + offset))
-                     for offset in range(1, 5))
-        return torch.stack(views)
+        return TF.pil_to_tensor(resized)
 
 
 class PairedArtworkDataset(Dataset[tuple[Tensor, Tensor, int]]):
@@ -578,6 +676,53 @@ def _supervised_contrastive_loss(embeddings: Tensor, labels: Tensor, temperature
     return -(log_probabilities.masked_fill(~positives, 0).sum(dim=1) / positives.sum(dim=1)).mean()
 
 
+def _build_artwork_checkpoint_payload(
+    model: EmbeddingNetwork,
+    head: ArcMarginProduct,
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    config: dict[str, Any],
+    epoch: int,
+    best_loss: float,
+    best_epoch: int,
+    epochs_without_improvement: int,
+) -> dict[str, Any]:
+    def cpu_backed(value: Any) -> Any:
+        if isinstance(value, Tensor):
+            return value.detach().cpu().clone()
+        if isinstance(value, dict):
+            return {key: cpu_backed(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [cpu_backed(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(cpu_backed(item) for item in value)
+        return value
+
+    return {
+        "artifact_schema_version": ARTWORK_ARTIFACT_SCHEMA_VERSION,
+        "identity_key": "artwork_id",
+        "dataset_version": config["dataset_version"],
+        "model_version": config["model_version"],
+        "completed_epoch": epoch,
+        "best_loss": best_loss,
+        "best_epoch": best_epoch,
+        "epochs_without_improvement": epochs_without_improvement,
+        "model_state": {key: value.detach().cpu().clone() for key, value in model.state_dict().items()},
+        "head_state": {key: value.detach().cpu().clone() for key, value in head.state_dict().items()},
+        "optimizer_state": cpu_backed(optimizer.state_dict()),
+        "scheduler_state": scheduler.state_dict(),
+        "config": config,
+    }
+
+
+def _write_artwork_checkpoint_payload(payload: dict[str, Any], path: Path, best_path: Path | None = None) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
+    if best_path is not None:
+        hardlink_or_copy(path, best_path)
+
+
 def _save_artwork_checkpoint(
     path: Path,
     model: EmbeddingNetwork,
@@ -590,35 +735,10 @@ def _save_artwork_checkpoint(
     best_epoch: int,
     epochs_without_improvement: int,
 ) -> None:
-    def cpu_backed(value: Any) -> Any:
-        if isinstance(value, Tensor):
-            return value.detach().cpu()
-        if isinstance(value, dict):
-            return {key: cpu_backed(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [cpu_backed(item) for item in value]
-        if isinstance(value, tuple):
-            return tuple(cpu_backed(item) for item in value)
-        return value
-
-    payload = {
-        "artifact_schema_version": ARTWORK_ARTIFACT_SCHEMA_VERSION,
-        "identity_key": "artwork_id",
-        "dataset_version": config["dataset_version"],
-        "model_version": config["model_version"],
-        "completed_epoch": epoch,
-        "best_loss": best_loss,
-        "best_epoch": best_epoch,
-        "epochs_without_improvement": epochs_without_improvement,
-        "model_state": {key: value.detach().cpu() for key, value in model.state_dict().items()},
-        "head_state": {key: value.detach().cpu() for key, value in head.state_dict().items()},
-        "optimizer_state": cpu_backed(optimizer.state_dict()),
-        "scheduler_state": scheduler.state_dict(),
-        "config": config,
-    }
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    torch.save(payload, temporary)
-    temporary.replace(path)
+    payload = _build_artwork_checkpoint_payload(
+        model, head, optimizer, scheduler, config, epoch, best_loss, best_epoch, epochs_without_improvement
+    )
+    _write_artwork_checkpoint_payload(payload, path)
 
 
 def train_artwork(
@@ -761,81 +881,139 @@ def train_artwork(
     if real_candidates is not None:
         real_candidates = real_candidates.to(device)
     completed_epoch = start_epoch
-    for epoch in range(start_epoch + 1, epochs + 1):
-        started = time.monotonic()
-        model.train()
-        head.train()
-        total_loss = torch.zeros((), device=device)
-        batches = 0
-        for first, second, artwork_labels in loader:
-            # Transfer pinned tensors before concatenating on GPU so pin_memory stays async.
-            scan_views = torch.cat((first.to(device, non_blocking=True), second.to(device, non_blocking=True)))
-            if degrade is not None:
-                scan_f32 = scan_views.to(dtype=torch.float32) * (1.0 / 255.0)
-                scan_f32 = gpu_color_jitter(scan_f32, contrast=0.15, saturation=0.15, hue=0.03, p=0.5)
-                scan_views = (degrade(scan_f32) - norm_mean) / norm_std
-            views = [scan_views]
-            if real_batches is not None:
-                real_first, real_second, photo_indices = next(real_batches)
-                real_u8 = torch.cat((real_first.to(device, non_blocking=True),
-                                     real_second.to(device, non_blocking=True)))
-                real_f32 = real_u8.to(dtype=torch.float32) * (1.0 / 255.0)
-                real_f32 = gpu_color_jitter(real_f32, brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02, p=0.7)
-                real_f32 = gpu_random_erasing(real_f32, p=0.1, scale=(0.01, 0.06), ratio=(0.2, 4.0))
-                views.append((real_f32 - norm_mean) / norm_std)
-            images = torch.cat(views) if len(views) > 1 else views[0]
-            artwork_labels = artwork_labels.to(device, non_blocking=True)
-            labels = torch.cat((artwork_labels, artwork_labels))
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
-                embeddings = model(images)
-            embeddings_f32 = embeddings.float()
-            if real_batches is not None:
-                photo_indices_gpu = photo_indices.to(device, non_blocking=True)
-                labels = torch.cat((labels, _real_targets(
-                    embeddings_f32[labels.shape[0]:].detach(), real_candidates[photo_indices_gpu],
-                    head.weight.detach())))
-            logits = head(embeddings_f32, labels)
-            arcface_loss = nn.functional.cross_entropy(logits, labels)
-            contrastive_loss = _supervised_contrastive_loss(embeddings_f32, labels, 0.07)
-            loss = arcface_loss + 0.2 * contrastive_loss
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-            total_loss = total_loss + loss.detach()
-            batches += 1
-        scheduler.step()
-        epoch_loss = float(total_loss.item()) / max(1, batches)
-        improved = epoch_loss < best_loss - 1e-5
-        if improved:
-            best_loss = epoch_loss
-            best_epoch = epoch
-            epochs_without_improvement = 0
-        else:
-            epochs_without_improvement += 1
-        last_path = output / "last.pt"
-        _save_artwork_checkpoint(
-            last_path, model, head, optimizer, scheduler, config, epoch, best_loss,
-            best_epoch, epochs_without_improvement,
-        )
-        if improved:
-            hardlink_or_copy(last_path, output / "best.pt")
-        emit(
-            "artwork_epoch_completed",
-            epoch=epoch,
-            epochs=epochs,
-            loss=epoch_loss,
-            elapsed_seconds=time.monotonic() - started,
-        )
-        completed_epoch = epoch
-        if epoch >= 10 and epochs_without_improvement >= 5:
-            emit(
-                "artwork_early_stopped",
-                completed_epoch=epoch,
-                best_epoch=best_epoch,
-                patience=5,
+    # Offload 343 MB last.pt writes to a single background thread so disk I/O overlaps with the next epoch.
+    save_pool = ThreadPoolExecutor(max_workers=1)
+    pending_save = None
+    try:
+        for epoch in range(start_epoch + 1, epochs + 1):
+            started = time.monotonic()
+            model.train()
+            head.train()
+            total_loss = torch.zeros((), device=device)
+            batches = 0
+            # Sample 50 steps on epochs 1, 2, and 16 to emit exact GPU/CPU step timing diagnostics (<0.1s overhead).
+            profile_epoch = device.type == "cuda" and epoch in (1, 2, 16)
+            prof_counts = 0
+            prof_data = prof_degrade = prof_backbone = prof_head_bwd = prof_opt = 0.0
+            step_iter_end = time.perf_counter()
+            for first, second, artwork_labels in loader:
+                step_num = batches + 1
+                do_prof = profile_epoch and 10 < step_num <= 60
+                real_batch = next(real_batches) if real_batches is not None else None
+                if do_prof:
+                    torch.cuda.synchronize(device)
+                    t_data_end = time.perf_counter()
+                    prof_data += t_data_end - step_iter_end
+                # Transfer pinned tensors before concatenating on GPU so pin_memory stays async.
+                scan_views = torch.cat((first.to(device, non_blocking=True), second.to(device, non_blocking=True)))
+                if degrade is not None:
+                    scan_f32 = scan_views.to(dtype=torch.float32) * (1.0 / 255.0)
+                    scan_f32 = gpu_color_jitter(scan_f32, contrast=0.15, saturation=0.15, hue=0.03, p=0.5)
+                    scan_views = (degrade(scan_f32) - norm_mean) / norm_std
+                views = [scan_views]
+                if real_batch is not None:
+                    real_first, real_second, photo_indices = real_batch
+                    real_u8 = torch.cat((real_first.to(device, non_blocking=True),
+                                         real_second.to(device, non_blocking=True)))
+                    real_f32 = real_u8.to(dtype=torch.float32) * (1.0 / 255.0)
+                    real_f32 = gpu_color_jitter(real_f32, brightness=0.2, contrast=0.2, saturation=0.15, hue=0.02, p=0.7)
+                    real_f32 = gpu_random_erasing(real_f32, p=0.1, scale=(0.01, 0.06), ratio=(0.2, 4.0))
+                    views.append((real_f32 - norm_mean) / norm_std)
+                images = torch.cat(views) if len(views) > 1 else views[0]
+                artwork_labels = artwork_labels.to(device, non_blocking=True)
+                labels = torch.cat((artwork_labels, artwork_labels))
+                if do_prof:
+                    torch.cuda.synchronize(device)
+                    t_degrade_end = time.perf_counter()
+                    prof_degrade += t_degrade_end - t_data_end
+                optimizer.zero_grad(set_to_none=True)
+                with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
+                    embeddings = model(images)
+                embeddings_f32 = embeddings.float()
+                if do_prof:
+                    torch.cuda.synchronize(device)
+                    t_backbone_end = time.perf_counter()
+                    prof_backbone += t_backbone_end - t_degrade_end
+                if real_batches is not None:
+                    photo_indices_gpu = photo_indices.to(device, non_blocking=True)
+                    labels = torch.cat((labels, _real_targets(
+                        embeddings_f32[labels.shape[0]:].detach(), real_candidates[photo_indices_gpu],
+                        head.weight.detach())))
+                logits = head(embeddings_f32, labels)
+                arcface_loss = nn.functional.cross_entropy(logits, labels)
+                contrastive_loss = _supervised_contrastive_loss(embeddings_f32, labels, 0.07)
+                loss = arcface_loss + 0.2 * contrastive_loss
+                scaler.scale(loss).backward()
+                if do_prof:
+                    torch.cuda.synchronize(device)
+                    t_head_bwd_end = time.perf_counter()
+                    prof_head_bwd += t_head_bwd_end - t_backbone_end
+                scaler.step(optimizer)
+                scaler.update()
+                if do_prof:
+                    torch.cuda.synchronize(device)
+                    t_opt_end = time.perf_counter()
+                    prof_opt += t_opt_end - t_head_bwd_end
+                    prof_counts += 1
+                    if prof_counts == 50:
+                        emit(
+                            "artwork_step_timing",
+                            epoch=epoch,
+                            steps=prof_counts,
+                            data_ms=round(prof_data / prof_counts * 1000.0, 2),
+                            degrade_ms=round(prof_degrade / prof_counts * 1000.0, 2),
+                            backbone_ms=round(prof_backbone / prof_counts * 1000.0, 2),
+                            head_bwd_ms=round(prof_head_bwd / prof_counts * 1000.0, 2),
+                            opt_ms=round(prof_opt / prof_counts * 1000.0, 2),
+                            total_ms=round((prof_data + prof_degrade + prof_backbone + prof_head_bwd + prof_opt)
+                                           / prof_counts * 1000.0, 2),
+                        )
+                total_loss = total_loss + loss.detach()
+                batches += 1
+                if profile_epoch and 10 <= step_num < 60:
+                    torch.cuda.synchronize(device)
+                    step_iter_end = time.perf_counter()
+            scheduler.step()
+            epoch_loss = float(total_loss.item()) / max(1, batches)
+            improved = epoch_loss < best_loss - 1e-5
+            if improved:
+                best_loss = epoch_loss
+                best_epoch = epoch
+                epochs_without_improvement = 0
+            else:
+                epochs_without_improvement += 1
+            if pending_save is not None:
+                pending_save.result()
+            payload = _build_artwork_checkpoint_payload(
+                model, head, optimizer, scheduler, config, epoch, best_loss,
+                best_epoch, epochs_without_improvement,
             )
-            break
+            last_path = output / "last.pt"
+            pending_save = save_pool.submit(
+                _write_artwork_checkpoint_payload, payload, last_path, (output / "best.pt") if improved else None
+            )
+            emit(
+                "artwork_epoch_completed",
+                epoch=epoch,
+                epochs=epochs,
+                loss=epoch_loss,
+                elapsed_seconds=time.monotonic() - started,
+            )
+            completed_epoch = epoch
+            if epoch >= 10 and epochs_without_improvement >= 5:
+                emit(
+                    "artwork_early_stopped",
+                    completed_epoch=epoch,
+                    best_epoch=best_epoch,
+                    patience=5,
+                )
+                break
+    finally:
+        try:
+            if pending_save is not None:
+                pending_save.result()
+        finally:
+            save_pool.shutdown(wait=True)
     return {"model_version": model_version, "completed_epoch": completed_epoch, "best_loss": best_loss}
 
 
@@ -859,16 +1037,27 @@ def build_index(
     labels: list[dict[str, Any]] = []
     norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
     norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
-    # Workers send compact uint8 views (~48 MB at batch 64 instead of 192 MB FP32), so prefetch_factor=2 fits easily.
-    loader = DataLoader(PrototypeViewsDataset(root, prototypes), batch_size=batch_size, num_workers=workers,
-                        prefetch_factor=2 if workers else None, pin_memory=device.type == "cuda")
-    for batch_index, views in enumerate(loader):
-        start = batch_index * batch_size
-        batch_records = prototypes[start : start + batch_size]
+    # Workers send 1 uint8 base image per artwork (20x less IPC than 5 FP32 views); mild views run on GPU.
+    index_batch = max(batch_size, 128)
+    loader = DataLoader(PrototypeViewsDataset(root, prototypes), batch_size=index_batch, num_workers=workers,
+                        prefetch_factor=4 if workers else None, pin_memory=device.type == "cuda")
+    for batch_index, base_u8 in enumerate(loader):
+        start = batch_index * index_batch
+        batch_records = prototypes[start : start + index_batch]
         count = len(batch_records)
-        images = views.flatten(0, 1).to(device, non_blocking=True)
-        images = (images.to(dtype=torch.float32) / 255.0 - norm_mean) / norm_std
-        embedded = model(images).reshape(count, 5, -1).mean(dim=1)
+        base_f32 = base_u8.to(device, non_blocking=True).to(dtype=torch.float32) * (1.0 / 255.0)
+        mild_params = [_eval_view_params("mild", item.view_seed + offset)
+                       for item in batch_records for offset in range(1, 5)]
+        mild_base = base_f32.unsqueeze(1).expand(count, 4, 3, IMAGE_SIZE, IMAGE_SIZE).reshape(
+            count * 4, 3, IMAGE_SIZE, IMAGE_SIZE
+        )
+        mild_views = _apply_eval_views_gpu(mild_base, mild_params).reshape(count, 4, 3, IMAGE_SIZE, IMAGE_SIZE)
+        all_views = torch.cat((base_f32.unsqueeze(1), mild_views), dim=1).reshape(
+            count * 5, 3, IMAGE_SIZE, IMAGE_SIZE
+        )
+        images = (all_views - norm_mean) / norm_std
+        with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
+            embedded = model(images).float().reshape(count, 5, -1).mean(dim=1)
         all_vectors[start : start + count] = torch.nn.functional.normalize(embedded, dim=1)
         labels.extend(
             {
@@ -885,7 +1074,7 @@ def build_index(
             }
             for offset, item in enumerate(batch_records)
         )
-        emit("index_progress", completed=min(start + batch_size, len(prototypes)), total=len(prototypes))
+        emit("index_progress", completed=min(start + index_batch, len(prototypes)), total=len(prototypes))
     matrix = all_vectors.cpu().numpy().astype(np.float32, copy=False)
     output_root.mkdir(parents=True, exist_ok=True)
     vector_path = output_root / "index.f32"
@@ -1060,15 +1249,19 @@ def _predict(
         num_workers=num_workers,
         collate_fn=_collate_grouped_views,
         pin_memory=device.type == "cuda",
-        prefetch_factor=2 if num_workers else None,
+        prefetch_factor=4 if num_workers else None,
     )
     results: list[dict[str, Any] | None] = [None] * len(records)
     completed = 0
     k_top = min(5, len(oracle_ids))
-    for images_u8, orig_indices in loader:
-        count = images_u8.shape[0]
-        images = (images_u8.to(device, non_blocking=True).to(dtype=torch.float32) / 255.0 - norm_mean) / norm_std
-        query = model(images)
+    for base_u8, base_indices, orig_indices, view_params in loader:
+        count = len(orig_indices)
+        base_f32 = base_u8.to(device, non_blocking=True).to(dtype=torch.float32) * (1.0 / 255.0)
+        base_idx_gpu = torch.tensor(base_indices, dtype=torch.long, device=device)
+        views_f32 = _apply_eval_views_gpu(base_f32[base_idx_gpu], view_params)
+        images = (views_f32 - norm_mean) / norm_std
+        with torch.autocast(device_type=device.type, enabled=device.type == "cuda"):
+            query = model(images).float()
         similarities = query @ prototypes.T
         expanded_similarities = similarities[:, expanded_prototype_indices]
         collapsed = torch.full((count, len(oracle_ids)), -math.inf, device=device)

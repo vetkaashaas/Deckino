@@ -389,7 +389,7 @@ impl TrainingResultExporter {
             TrainingResultExporter::EXTRACTION_HANDOFF_KIND,
             Some(&self.paths.handoff_root),
             Some(Self::handoff_zip_file_name(model_version)),
-            false,
+            true,
         )?;
         std::fs::copy(&zip_path, self.paths.handoff_root.join(TrainingResultExporter::LATEST_HANDOFF_ZIP_FILE_NAME))?;
         self.write_current_extraction_pointer(
@@ -433,6 +433,7 @@ impl TrainingResultExporter {
         let artifact_root = self.paths.artifact_root(&model_version);
         std::fs::create_dir_all(&artifact_root)?;
         let extracted = extract_artifacts(&mut archive, &artifact_root, "Extraction", cancel)?;
+        extract_logs(&mut archive, &artifact_root.join("logs"), "Extraction", cancel)?;
         for required in ["extractor.pt", "config.json", "preprocessing.json", "thresholds.json"] {
             if !artifact_root.join(required).is_file() {
                 bail!("Imported extraction bundle is missing {required}.");
@@ -499,6 +500,7 @@ impl TrainingResultExporter {
             self.paths.artifacts_root.join(format!(".import-{model_version}-{}", uuid::Uuid::new_v4().simple()));
         let result = (|| {
             let extracted = extract_artifacts(&mut archive, &staging, "Artwork", cancel)?;
+            extract_logs(&mut archive, &staging.join("logs"), "Artwork", cancel)?;
             let index = validate_artwork_index(&staging, &model_version, cancel)?;
 
             // Swap in the new model only after it validated; keep the previous one recoverable.
@@ -643,6 +645,7 @@ impl TrainingResultExporter {
                 this.paths.artifacts_root.join(format!(".import-{model_version}-{}", uuid::Uuid::new_v4().simple()));
             let result = (|| {
                 extract_artifacts(&mut archive, &staging, "Set", cancel)?;
+                extract_logs(&mut archive, &staging.join("logs"), "Set", cancel)?;
                 if artifact_root.is_dir() {
                     let replaced = this
                         .paths
@@ -766,13 +769,52 @@ impl TrainingResultExporter {
                 Utc::now().format("%Y%m%dT%H%M%S%3fZ")
             )
         }));
-        if include_logs && self.paths.logs_root.is_dir() {
-            let version = model_version.to_lowercase();
-            for entry in std::fs::read_dir(&self.paths.logs_root)? {
-                let path = entry?.path();
-                let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-                if path.is_file() && name.to_lowercase().ends_with(".log") && name.to_lowercase().contains(&version) {
+        if include_logs {
+            let report_paths: Vec<PathBuf> = sources
+                .iter()
+                .filter(|(_, entry)| {
+                    entry == "artifacts/identity-report.json" || entry == "artifacts/extraction-report.json"
+                })
+                .map(|(path, _)| path.clone())
+                .collect();
+            let mut seen_logs = HashSet::new();
+            let mut add_log = |path: PathBuf, name: String| {
+                if path.is_file()
+                    && !name.contains(['/', '\\'])
+                    && !name.contains("..")
+                    && name.to_lowercase().ends_with(".log")
+                    && seen_logs.insert(name.to_lowercase())
+                {
                     sources.push((path, format!("logs/{name}")));
+                }
+            };
+            if self.paths.logs_root.is_dir() {
+                let version = model_version.to_lowercase();
+                for entry in std::fs::read_dir(&self.paths.logs_root)? {
+                    let path = entry?.path();
+                    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    if name.to_lowercase().contains(&version) {
+                        add_log(path, name);
+                    }
+                }
+                // Reports can also reference stage logs whose filename omits model_version (e.g. prepare-paper-art-current.log).
+                for report_path in report_paths {
+                    if let Ok(report) = read_json(&report_path)
+                        && let Some(log_names) = report.get("logs").and_then(Value::as_array)
+                    {
+                        for name in log_names.iter().filter_map(Value::as_str) {
+                            add_log(self.paths.logs_root.join(name), name.to_string());
+                        }
+                    }
+                }
+            }
+            // Preserve previously imported logs when re-packing a run from another PC.
+            let imported_logs = self.paths.artifact_root(model_version).join("logs");
+            if imported_logs.is_dir() {
+                for entry in std::fs::read_dir(&imported_logs)? {
+                    let path = entry?.path();
+                    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    add_log(path, name);
                 }
             }
         }
@@ -1057,12 +1099,34 @@ fn validate_artwork_index(root: &Path, model_version: &str, cancel: &Cancellatio
     })
 }
 
-/// Extracts every artifacts/ entry below `destination_root`, refusing any path that would leave it. `label` names the
-/// bundle in the messages ("Extraction", "Artwork").
+/// Extracts every `artifacts/` entry below `destination_root`, refusing any path that would leave it. `label` names the
+/// bundle in the messages ("Extraction", "Artwork", "Set").
 fn extract_artifacts(
     archive: &mut ZipArchive<File>,
     destination_root: &Path,
     label: &str,
+    cancel: &CancellationToken,
+) -> Result<usize> {
+    extract_prefixed_entries(archive, "artifacts/", destination_root, label, "artifact", cancel)
+}
+
+/// Extracts every `logs/` entry from a bundle into `destination_root` (typically `<artifact_root>/logs`), returning 0
+/// for older bundles that did not include logs.
+fn extract_logs(
+    archive: &mut ZipArchive<File>,
+    destination_root: &Path,
+    label: &str,
+    cancel: &CancellationToken,
+) -> Result<usize> {
+    extract_prefixed_entries(archive, "logs/", destination_root, label, "log", cancel)
+}
+
+fn extract_prefixed_entries(
+    archive: &mut ZipArchive<File>,
+    prefix: &str,
+    destination_root: &Path,
+    label: &str,
+    folder_kind: &str,
     cancel: &CancellationToken,
 ) -> Result<usize> {
     let root_text = std::path::absolute(destination_root)?.to_string_lossy().to_lowercase();
@@ -1071,17 +1135,17 @@ fn extract_artifacts(
         check(cancel)?;
         let mut entry = archive.by_index(index)?;
         let full_name = entry.name()?.into_owned();
-        if entry_file_name(&full_name).is_empty() || !full_name.starts_with("artifacts/") {
+        if entry_file_name(&full_name).is_empty() || !full_name.starts_with(prefix) {
             continue;
         }
-        let relative = full_name["artifacts/".len()..].replace('/', "\\");
+        let relative = full_name[prefix.len()..].replace('/', "\\");
         if relative.trim().is_empty() || relative.contains("..") || is_path_rooted(&relative) {
             bail!("{label} bundle contains an unsafe path: {full_name}.");
         }
         let destination = std::path::absolute(destination_root.join(&relative))?;
         let destination_text = destination.to_string_lossy().to_lowercase();
         if !destination_text.starts_with(&format!("{root_text}\\")) && destination_text != root_text {
-            bail!("{label} bundle would write outside the artifact folder: {full_name}.");
+            bail!("{label} bundle would write outside the {folder_kind} folder: {full_name}.");
         }
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)?;

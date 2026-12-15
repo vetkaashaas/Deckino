@@ -70,24 +70,33 @@ def load_real_photos(data_root: Path) -> list[RealPhoto]:
                 faces[printing].append(artwork)
     finally:
         connection.close()
-    for identity_path in sorted((data_root / "training" / "camera" / "imports").rglob("*._identity.json")):
+    identity_paths = sorted((data_root / "training" / "camera" / "imports").rglob("*._identity.json"))
+
+    def _load_one(identity_path: Path) -> RealPhoto | None:
         identity = json.loads(identity_path.read_text(encoding="utf-8"))
         if identity.get("Status") not in LABEL_STATUSES or not identity.get("OracleId"):
-            continue
+            return None
         printing = (identity.get("PrintingId") or "").lower()
         if printing not in faces:
-            continue
+            return None
         annotation_path = identity_path.with_name(identity_path.name.replace("._identity.json", "._annotations.json"))
         if not annotation_path.is_file():
-            continue
+            return None
         annotation = json.loads(annotation_path.read_text(encoding="utf-8"))
         if not annotation.get("CardPresent") or any(not annotation.get(name) for name in CORNER_NAMES):
-            continue
+            return None
         image_path = identity_path.parent / identity["ImageFile"]
         if not image_path.is_file():
-            continue
-        photos.append(RealPhoto(image_path, tuple((annotation[name]["X"], annotation[name]["Y"]) for name in CORNER_NAMES),
-                                identity["OracleId"].lower(), tuple(faces[printing])))
+            return None
+        return RealPhoto(image_path, tuple((annotation[name]["X"], annotation[name]["Y"]) for name in CORNER_NAMES),
+                         identity["OracleId"].lower(), tuple(faces[printing]))
+
+    if len(identity_paths) > 16:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            photos = [photo for photo in pool.map(_load_one, identity_paths) if photo is not None]
+    else:
+        photos = [photo for photo in (_load_one(p) for p in identity_paths) if photo is not None]
     return photos
 
 

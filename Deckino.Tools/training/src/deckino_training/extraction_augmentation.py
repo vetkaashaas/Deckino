@@ -410,6 +410,7 @@ def _overlay_positive(image: Image.Image, corners: Sequence[dict[str, float]], r
 def augment_photo(image: Image.Image, corners: Sequence[dict[str, float]] | None,
                   rng: random.Random, donors: Donors | None = None,
                   pre_thumbnailed: bool = False,
+                  apply_artifacts: bool = True,
                   ) -> tuple[Image.Image, Sequence[dict[str, float]] | None]:
     if not pre_thumbnailed:
         if rng.random() < 0.25:
@@ -452,4 +453,4 @@ def augment_photo(image: Image.Image, corners: Sequence[dict[str, float]] | None
                 break
             except (ValueError, np.linalg.LinAlgError):
                 continue
-    return _apply_camera_artifacts(image, rng), corners
+    return (_apply_camera_artifacts(image, rng) if apply_artifacts else image), corners

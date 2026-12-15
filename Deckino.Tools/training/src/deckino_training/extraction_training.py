@@ -696,11 +696,20 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
         hard_mining_loader = _MemmapPhoneLoader(
             phone_path, phone_shape, [item.sample_id for item in real_mining_records], batch_size
         )
+        from .extraction_augmentation import apply_camera_artifacts_gpu
         sampler = RealFirstBatches(training, batch_size, steps, generator)
-        dataset = ExtractionDataset(root, training, training=True, memmap_spec=memmap_spec)
+        dataset = ExtractionDataset(root, training, training=True, memmap_spec=memmap_spec, gpu_augment=True)
         loader = DataLoader(dataset,
                             batch_sampler=sampler, num_workers=workers, pin_memory=device.type == "cuda",
+                            prefetch_factor=4 if workers else None,
                             persistent_workers=workers > 0)
+        norm_mean = torch.tensor(config.get("normalization_mean", NORMALIZE_MEAN),
+                                 dtype=torch.float32, device=device).view(1, 3, 1, 1)
+        norm_std = torch.tensor(config.get("normalization_std", NORMALIZE_STD),
+                                dtype=torch.float32, device=device).view(1, 3, 1, 1)
+        grid_size = int(config["input_size"])
+        grid_rows = torch.arange(grid_size, device=device).view(1, 1, grid_size, 1)
+        grid_cols = torch.arange(grid_size, device=device).view(1, 1, 1, grid_size)
         # Static unaugmented validation photos: pre-decoded once into compact uint8 (~267 MB for 871 photos),
         # eliminating 250k+ redundant JPEG decodes and freeing 2 persistent worker processes.
         validation_cache = (_CachedPhoneValidationLoader(root, validation, config["input_size"], batch_size,
@@ -737,7 +746,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
             gpu_totals = {key: torch.zeros((), device=device) for key in loss_keys}
             epoch_retries = 0
             sampled_real = sampled_synthetic = sampled_positive = sampled_negative = 0
-            for batch, (images, corners, presence, sample_ids) in enumerate(loader, 1):
+            for batch, (images_u8, corners, presence, sample_ids, augment_flags, valid_boxes) in enumerate(loader, 1):
                 for sample_id, present in zip(sample_ids, presence.tolist()):
                     if sample_id in real_ids:
                         sampled_real += 1
@@ -745,7 +754,19 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                         sampled_negative += int(present <= .5)
                     else:
                         sampled_synthetic += 1
-                images = images.to(device, non_blocking=True)
+                images_u8 = images_u8.to(device, non_blocking=True)
+                images_f32 = images_u8.to(dtype=torch.float32) * (1.0 / 255.0)
+                aug_idx = augment_flags.nonzero().view(-1)
+                if len(aug_idx):
+                    aug_idx = aug_idx.to(device, non_blocking=True)
+                    aug_f32 = apply_camera_artifacts_gpu(images_u8[aug_idx])
+                    boxes = valid_boxes.to(device, non_blocking=True)[aug_idx]
+                    inside = ((grid_cols >= boxes[:, 0].view(-1, 1, 1, 1))
+                              & (grid_rows >= boxes[:, 1].view(-1, 1, 1, 1))
+                              & (grid_cols < boxes[:, 2].view(-1, 1, 1, 1))
+                              & (grid_rows < boxes[:, 3].view(-1, 1, 1, 1)))
+                    images_f32[aug_idx] = torch.where(inside, aug_f32, torch.zeros_like(aug_f32))
+                images = (images_f32 - norm_mean) / norm_std
                 corners = corners.to(device, non_blocking=True)
                 presence = presence.to(device, non_blocking=True)
                 loss, parts, retries = _optimizer_update(model, optimizer, scaler, images, corners, presence,

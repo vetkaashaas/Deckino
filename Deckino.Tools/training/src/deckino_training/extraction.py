@@ -959,18 +959,20 @@ def unletterbox(values: Sequence[float], width: int, height: int,
     return result
 
 
-class ExtractionDataset(Dataset[tuple[Tensor, Tensor, Tensor, str]]):
+class ExtractionDataset(Dataset[tuple[Any, ...]]):
     def __init__(self, image_root: Path, records: Sequence[ExtractionRecord], training: bool = False,
                  input_size: int = MODEL_INPUT_SIZE, mean: Sequence[float] = NORMALIZE_MEAN,
                  std: Sequence[float] = NORMALIZE_STD,
                  coordinate_transform: str = COORDINATE_TRANSFORM,
-                 memmap_spec: dict[str, Any] | None = None) -> None:
+                 memmap_spec: dict[str, Any] | None = None,
+                 gpu_augment: bool = False) -> None:
         self.image_root = image_root
         self.records = list(records)
         self.training = training
         self.input_size, self.mean, self.std = input_size, mean, std
         self.coordinate_transform = coordinate_transform
         self.memmap_spec = memmap_spec
+        self.gpu_augment = gpu_augment
         self._clean_mm: np.memmap | None = None
         self._thumb_mm: np.memmap | None = None
         self._id_to_index = {record.sample_id: idx for idx, record in enumerate(self.records)}
@@ -1031,7 +1033,7 @@ class ExtractionDataset(Dataset[tuple[Tensor, Tensor, Tensor, str]]):
     def __len__(self) -> int:
         return len(self.records)
 
-    def __getitem__(self, index: int | tuple[int, int]) -> tuple[Tensor, Tensor, Tensor, str]:
+    def __getitem__(self, index: int | tuple[int, int]) -> tuple[Any, ...]:
         rng = random.Random(index[1]) if isinstance(index, tuple) else random
         index = index[0] if isinstance(index, tuple) else index
         record = self.records[index]
@@ -1041,17 +1043,33 @@ class ExtractionDataset(Dataset[tuple[Tensor, Tensor, Tensor, str]]):
             if rng.random() < 0.25:
                 # Exact bit-identical unaugmented letterbox canvas from shared read-only memmap (0 disk JPEG decode).
                 canvas_u8 = torch.from_numpy(np.array(self._clean_mm[index], copy=True))
-                tensor = TF.normalize(canvas_u8.to(dtype=torch.float32) * (1.0 / 255.0), self.mean, self.std)
+                orig_w, orig_h = self.memmap_spec["orig_sizes"][index]
+                resized_w, resized_h, left, top, scale_x, scale_y = _letterbox_geometry(
+                    orig_w, orig_h, self.input_size, self.coordinate_transform)
                 if points is None:
                     corners = torch.zeros(8, dtype=torch.float32)
                 else:
-                    orig_w, orig_h = self.memmap_spec["orig_sizes"][index]
-                    _, _, left, top, scale_x, scale_y = _letterbox_geometry(
-                        orig_w, orig_h, self.input_size, self.coordinate_transform)
                     corners = _letterbox_corners(points, orig_w, orig_h, self.input_size, left, top, scale_x, scale_y)
+                if self.gpu_augment:
+                    valid_box = torch.tensor((left, top, left + resized_w, top + resized_h), dtype=torch.int64)
+                    return canvas_u8, corners, torch.tensor(float(record.card_present)), record.sample_id, False, valid_box
+                tensor = TF.normalize(canvas_u8.to(dtype=torch.float32) * (1.0 / 255.0), self.mean, self.std)
                 return tensor, corners, torch.tensor(float(record.card_present)), record.sample_id
             image = self._cached_thumb(index)
-            image, points = augment_photo(image, points, rng, self, pre_thumbnailed=True)
+            image, points = augment_photo(image, points, rng, self, pre_thumbnailed=True,
+                                          apply_artifacts=not self.gpu_augment)
+            if self.gpu_augment:
+                rgb = image if image.mode == "RGB" else image.convert("RGB")
+                width, height = rgb.size
+                resized_w, resized_h, left, top, scale_x, scale_y = _letterbox_geometry(
+                    width, height, self.input_size, self.coordinate_transform)
+                canvas = Image.new("RGB", (self.input_size, self.input_size))
+                canvas.paste(rgb.resize((resized_w, resized_h), Image.Resampling.BICUBIC), (left, top))
+                canvas_u8 = TF.pil_to_tensor(canvas)
+                corners = (torch.zeros(8, dtype=torch.float32) if points is None
+                           else _letterbox_corners(points, width, height, self.input_size, left, top, scale_x, scale_y))
+                valid_box = torch.tensor((left, top, left + resized_w, top + resized_h), dtype=torch.int64)
+                return canvas_u8, corners, torch.tensor(float(record.card_present)), record.sample_id, True, valid_box
             tensor, corners = letterbox(image, points, self.input_size, self.mean, self.std,
                                         self.coordinate_transform)
             if corners is None:

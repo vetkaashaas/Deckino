@@ -90,10 +90,14 @@
         "expo-build-properties",
         {
           "android": {
-            "minSdkVersion": 26
+            "minSdkVersion": 26,
+            "enableMinifyInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true,
+            "extraProguardRules": "-keep class ai.onnxruntime.reactnative.** { *; }"
           }
         }
       ],
+      "./plugins/with-android-play-fixes",
       [
         "expo-sharing",
         {

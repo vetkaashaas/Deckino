@@ -303,10 +303,8 @@ function ModelRow({ kind, title, icon }: { kind: ModelKind; title: string; icon:
   // A download takes over at the next start: show it already, so a check after the download doesn't look like nothing.
   const note = model.next
     ? 'Downloaded · restart Deckino to use it'
-    : model.updated
-      ? kind === 'set'
-        ? 'Downloaded'
-        : 'Updated'
+    : model.updated && kind !== 'set'
+      ? 'Updated'
       : !installed
         ? 'Not downloaded'
         : null;

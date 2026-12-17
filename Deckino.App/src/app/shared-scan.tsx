@@ -97,7 +97,11 @@ export default function SharedScanScreen() {
   }, [sharedUri]);
 
   const identified = scan?.identification ?? null;
-  const printing = useScannedPrinting(identified?.oracleId ?? null, identified?.illustrationId ?? null);
+  const setFrame =
+    scan !== null && scan.extraction.corners !== null
+      ? { image: scan.image, corners: scan.extraction.corners }
+      : undefined;
+  const printing = useScannedPrinting(identified?.oracleId ?? null, identified?.illustrationId ?? null, setFrame);
   const result: {
     tone: ScanTone;
     title: string;

@@ -37,7 +37,17 @@ fn kind_spec(kind: &str) -> Option<(&'static str, &'static str, &'static [&'stat
             "mobile_export_schema_version",
             &["extractor.onnx", "refiner.onnx", "mobile-manifest.json", "thresholds.json"],
         )),
+        "set" => Some(("current-set.json", "set_schema_version", &["printing.onnx"])),
         _ => None,
+    }
+}
+
+/// Extra files uploaded beside the phone files in `models/<kind>/<version>/` for the API (never listed in `latest.json`
+/// and never downloaded by the phone).
+fn server_files(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "set" => &["printing-embeddings.npy", "printing-embeddings.json"],
+        _ => &[],
     }
 }
 
@@ -85,57 +95,84 @@ impl ModelPublishService {
             kind_spec(kind).ok_or_else(|| anyhow!("Unknown model kind '{kind}'. (Parameter 'kind')"))?;
         let version = read_string(&self.paths.training_root.join(pointer), "model_version")?
             .ok_or_else(|| anyhow!("No current {kind} model ({pointer}). Import one first."))?;
-        let folder = self.paths.training_root.join("mobile").join(kind).join(&version);
-        let script = if kind == "artwork" { "ensure-artwork-mobile.ps1" } else { "ensure-extraction-mobile.ps1" };
+        let (folder, schema) = if kind == "set" {
+            // Set runs already export printing.onnx and printing-embeddings.* beside the checkpoint: no mobile export
+            // script is needed, and publishing works from any PC with the run.
+            let folder = self.paths.training_root.join("artifacts").join(&version);
+            let meta = read_node(&folder.join("printing-embeddings.json"))?;
+            let schema = meta
+                .as_ref()
+                .and_then(|node| node.get(schema_field).and_then(Value::as_i64))
+                .map(|schema| schema as i32)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "{version} is missing {schema_field} in printing-embeddings.json ({}).",
+                        folder.display()
+                    )
+                })?;
+            (folder, schema)
+        } else {
+            let folder = self.paths.training_root.join("mobile").join(kind).join(&version);
+            let script = if kind == "artwork" { "ensure-artwork-mobile.ps1" } else { "ensure-extraction-mobile.ps1" };
 
-        let verification = folder.join("app-verification.json");
-        let verified = || -> Result<bool> {
-            Ok(read_string(&verification, "model_version")?.as_deref() == Some(version.as_str())
-                && read_node(&verification)?.and_then(|node| node.get("passed").and_then(Value::as_bool)) == Some(true))
+            let verification = folder.join("app-verification.json");
+            let verified = || -> Result<bool> {
+                Ok(read_string(&verification, "model_version")?.as_deref() == Some(version.as_str())
+                    && read_node(&verification)?.and_then(|node| node.get("passed").and_then(Value::as_bool))
+                        == Some(true))
+            };
+            if !verified()? {
+                self.make_phone_files(script, &version, false, false, progress, cancel).await?;
+                // The script leaves alone a model the app already ships; one without a passed check is made again.
+                if !verified()? {
+                    self.make_phone_files(script, &version, true, false, progress, cancel).await?;
+                }
+                if !verified()? {
+                    bail!(
+                        "scripts/{script} finished, but {version} has no passed app check ({}).",
+                        verification.display()
+                    );
+                }
+            }
+            let manifest = read_node(&folder.join("mobile-manifest.json"))?;
+            let schema = manifest
+                .as_ref()
+                .filter(|manifest| manifest.get("model_version").and_then(Value::as_str) == Some(version.as_str()))
+                .and_then(|manifest| manifest.get(schema_field).and_then(Value::as_i64))
+                .map(|schema| schema as i32)
+                .ok_or_else(|| {
+                    anyhow!("The mobile export of {version} has no {schema_field}. Run scripts/{script} again.")
+                })?;
+            (folder, schema)
         };
-        if !verified()? {
-            self.make_phone_files(script, &version, false, false, progress, cancel).await?;
-            // The script leaves alone a model the app already ships; one without a passed check is made again.
-            if !verified()? {
-                self.make_phone_files(script, &version, true, false, progress, cancel).await?;
-            }
-            if !verified()? {
-                bail!("scripts/{script} finished, but {version} has no passed app check ({}).", verification.display());
-            }
-        }
-        let manifest = read_node(&folder.join("mobile-manifest.json"))?;
-        let schema = manifest
-            .as_ref()
-            .filter(|manifest| manifest.get("model_version").and_then(Value::as_str) == Some(version.as_str()))
-            .and_then(|manifest| manifest.get(schema_field).and_then(Value::as_i64))
-            .map(|schema| schema as i32)
-            .ok_or_else(|| {
-                anyhow!("The mobile export of {version} has no {schema_field}. Run scripts/{script} again.")
-            })?;
 
-        let mut files = Vec::new();
-        for name in file_names {
-            let path = folder.join(name);
-            if !path.is_file() {
-                bail!("{name} is missing from {}. Run scripts/{script} again.", folder.display());
+        let mut phone_files = Vec::new();
+        let mut extra_files = Vec::new();
+        for (is_phone, names) in [(true, file_names), (false, server_files(kind))] {
+            for name in names {
+                let path = folder.join(name);
+                if !path.is_file() {
+                    bail!("{name} is missing from {}.", folder.display());
+                }
+                // Off the async thread: the phone files run to tens of megabytes.
+                let (hashed, token) = (path.clone(), cancel.clone());
+                let (sha256, md5) = tokio::task::spawn_blocking(move || hash_file(&hashed, &token)).await??;
+                let entry = PhoneFile {
+                    name: name.to_string(),
+                    bytes: std::fs::metadata(&path)?.len() as i64,
+                    path,
+                    sha256,
+                    md5,
+                };
+                if is_phone { phone_files.push(entry) } else { extra_files.push(entry) }
             }
-            // Off the async thread: the phone files run to tens of megabytes.
-            let (hashed, token) = (path.clone(), cancel.clone());
-            let (sha256, md5) = tokio::task::spawn_blocking(move || hash_file(&hashed, &token)).await??;
-            files.push(PhoneFile {
-                name: name.to_string(),
-                bytes: std::fs::metadata(&path)?.len() as i64,
-                path,
-                sha256,
-                md5,
-            });
         }
 
         let store = RailwayS3ObjectStore::connect(&self.credentials)?;
-        let total_bytes: i64 = files.iter().map(|file| file.bytes).sum();
+        let total_bytes: i64 = phone_files.iter().chain(&extra_files).map(|file| file.bytes).sum();
         let total = total_bytes.max(1);
         let mut sent = 0i64;
-        for file in &files {
+        for file in phone_files.iter().chain(&extra_files) {
             check(cancel)?;
             let base = sent;
             let report = |bytes: i64| {
@@ -173,7 +210,7 @@ impl ModelPublishService {
             model_version: &version,
             schema,
             published_utc: Utc::now(),
-            files: files
+            files: phone_files
                 .iter()
                 .map(|file| PointerFile { name: &file.name, bytes: file.bytes, sha256: &file.sha256, md5: &file.md5 })
                 .collect(),
@@ -182,7 +219,8 @@ impl ModelPublishService {
         store
             .upload_bytes(&format!("models/{kind}/schema-{schema}/latest.json"), pointer, &pointer_sha, cancel)
             .await?;
-        Ok(PublishedModel { kind: kind.to_string(), model_version: version, schema, bytes: total_bytes })
+        let phone_bytes: i64 = phone_files.iter().map(|file| file.bytes).sum();
+        Ok(PublishedModel { kind: kind.to_string(), model_version: version, schema, bytes: phone_bytes })
     }
 
     /// Whether this Toolbox can make phone files: only one started from the repository has the scripts (and the

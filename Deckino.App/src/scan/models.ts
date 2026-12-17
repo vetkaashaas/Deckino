@@ -21,13 +21,20 @@ import type { ArtworkMobileManifest } from '@/recognition/artwork/types';
 import type { TitleFallback } from '@/recognition/identify';
 import { createTitleMatcher } from '@/recognition/title/title-core';
 import { loadTitleReader, type TitleReaderManifest } from '@/recognition/title/title-reader';
+import { loadSetIdentifier, type SetIdentifier } from '@/recognition/set/set-identifier';
 import manifestJson from '../../assets/models/extractor/mobile-manifest.json';
 import thresholdsJson from '../../assets/models/extractor/thresholds.json';
 import artworkManifestJson from '../../assets/models/artwork/mobile-manifest.json';
 import artworkLabelsJson from '../../assets/models/artwork/app-labels.json';
 import titleManifestJson from '../../assets/models/title/title-manifest.json';
 import titleCharactersJson from '../../assets/models/title/characters.json';
-import { downloadedModel, readModelJson, rejectDownloadedModel, type ModelKind } from './model-store';
+import {
+  downloadedModel,
+  downloadedModelEntry,
+  readModelJson,
+  rejectDownloadedModel,
+  type ModelKind,
+} from './model-store';
 
 export const EXTRACTOR_INPUT_SIZE = 320;
 
@@ -209,4 +216,23 @@ export function getTitleFallback(): Promise<TitleFallback> {
     titleFallback = null;
   });
   return titleFallback;
+}
+
+let setIdentifier: Promise<SetIdentifier | null> | null = null;
+
+/**
+ * The on-demand beta set identifier (printing.onnx). Returns null when not downloaded yet (or if a downloaded
+ * version failed to load, in which case it is rejected so the next update can replace it).
+ */
+export function getSetIdentifier(): Promise<SetIdentifier | null> {
+  if (setIdentifier !== null) return setIdentifier;
+  const entry = downloadedModelEntry('set');
+  if (entry === null) return Promise.resolve(null);
+  setIdentifier = loadSetIdentifier(entry.version, new File(entry.files, 'printing.onnx').uri).catch((error) => {
+    console.warn('downloaded set model failed to load', error);
+    rejectDownloadedModel('set');
+    setIdentifier = null;
+    return null;
+  });
+  return setIdentifier;
 }

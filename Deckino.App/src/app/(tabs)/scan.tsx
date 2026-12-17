@@ -74,7 +74,7 @@ import type { RgbImage } from '@/recognition/artwork/recognition-crop';
 import { identify, type TitleFallback } from '@/recognition/identify';
 import { useTrainingUploadSettings } from '@/api/app-config';
 import { useSignedIn } from '@/api/session';
-import { debugTools, setPreferences, usePreferences } from '@/preferences';
+import { debugTools, getPreferences, setPreferences, usePreferences } from '@/preferences';
 import { downloadedModel, useModelUpdateStatus } from '@/scan/model-store';
 import {
   captureFailingFrameInfo,
@@ -390,13 +390,16 @@ export default function ScanScreen() {
   const [named, setNamed] = useState<{ oracleId: string; name: string } | null>(null);
   // The visit tracker hears every analysed frame and lock straight from the scan loops (drainJobs, drainRecognition);
   // only a card to add comes through state, so frames that change nothing don't re-render the screen.
-  const [addition, setAddition] = useState<Parameters<typeof scanToTray>[0] | null>(null);
+  const [addition, setAddition] = useState<{
+    card: Parameters<typeof scanToTray>[0];
+    frame?: Parameters<typeof scanToTray>[1];
+  } | null>(null);
   useEffect(() => {
     if (addition === null) return;
-    setNamed({ oracleId: addition.oracleId, name: addition.name });
+    setNamed({ oracleId: addition.card.oracleId, name: addition.card.name });
     announce();
     if (timeline) timeline.named ??= Date.now();
-    void scanToTray(addition);
+    void scanToTray(addition.card, addition.frame);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addition]);
   // A card joining the tray (from the camera, or deckino://e2e-scan) flies into it. Only a new card: + and an undone
@@ -868,7 +871,15 @@ export default function ScanScreen() {
         setLock((current) => (sameLock(current, lockState) ? current : lockState));
         if (lockState.status === 'locked') {
           const { oracleId, cardName: name, illustrationId } = lockState.guess;
-          if (visit.locked(oracleId, Date.now())) setAddition({ oracleId, name, illustrationId });
+          if (visit.locked(oracleId, Date.now())) {
+            setAddition({
+              card: { oracleId, name, illustrationId },
+              frame:
+                getPreferences().setIdentification && guess !== null && guess.oracleId === oracleId
+                  ? { image, corners }
+                  : undefined,
+            });
+          }
           setVisitNote(visit.note);
         }
         pace.settled = lockState.status === 'locked' && guess !== null && guess.oracleId === lockState.guess.oracleId;

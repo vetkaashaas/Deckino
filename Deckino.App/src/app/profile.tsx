@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ActivityIndicator, Linking, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Image } from 'expo-image';
 import { useRouter } from 'expo-router';
 
@@ -103,6 +103,7 @@ export default function ProfileScreen() {
         {showStyleGuide ? (
           <ListRow title="Server" trailing={<Value text={API_URL.replace(/^https?:\/\//, '')} />} />
         ) : null}
+        <ListRow title="Rate Deckino" trailing={<Chevron />} onPress={() => void openStoreReview()} />
         <ListRow title="Deckino on the web" trailing={<Chevron />} onPress={() => void Linking.openURL('https://deckino.com')} />
         <ListRow title="Privacy policy" trailing={<Chevron />} onPress={() => void Linking.openURL('https://deckino.com/privacy')} />
         <ListRow
@@ -217,7 +218,7 @@ function AccountRows() {
       ) : (
         <ListRow title="Change password" trailing={<Chevron />} onPress={() => router.push('/account/password')} />
       )}
-      <ListRow title="Sign out" onPress={signOut} />
+      <ListRow title="Sign out" onPress={confirmSignOut} />
       <ListRow
         title="Delete account"
         danger
@@ -226,6 +227,30 @@ function AccountRows() {
       />
     </>
   );
+}
+
+function confirmSignOut() {
+  showDialog('Sign out?', "You'll need to sign in again to see your binders and decks.", [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Sign out', style: 'destructive', onPress: signOut },
+  ]);
+}
+
+async function openStoreReview() {
+  const open = (url: string) => Linking.openURL(url);
+  try {
+    if (Platform.OS === 'ios') {
+      await open('https://apps.apple.com/app/id6844508816?action=write-review');
+      return;
+    }
+    try {
+      await open('market://details?id=com.deckino.app');
+    } catch {
+      await open('https://play.google.com/store/apps/details?id=com.deckino.app');
+    }
+  } catch {
+    showToast({ message: "Couldn't open the store." });
+  }
 }
 
 function Stat({ label, value }: { label: string; value: string | undefined }) {

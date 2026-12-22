@@ -115,7 +115,9 @@ env:
     element: "Sign out"
     direction: UP
 
-# Sign out: the welcome screen again. Sign back in from it, back to Profile
+# Sign out: confirm the dialog, then the welcome screen again. Sign back in from it, back to Profile
+- tapOn: "Sign out"
+- assertVisible: "Sign out?"
 - tapOn: "Sign out"
 - extendedWaitUntil:
     visible: "Every card, one scan away"

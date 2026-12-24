@@ -53,6 +53,8 @@ pub struct TrainingRunSyncService {
 }
 
 impl TrainingRunSyncService {
+    /// An overnight sequence can finish several models while the laptop is offline.
+    pub(crate) const SET_UPLOAD_PENDING: &str = "set-upload.pending";
     pub const PREFIX: &str = "training-runs/";
     pub const DELETED_PREFIX: &str = "training-runs/deleted/";
     pub const ARTWORK_KIND: &str = "artwork";
@@ -85,11 +87,16 @@ impl TrainingRunSyncService {
         let path = zip_path.to_path_buf();
         let token = cancel.clone();
         let sha256 = tokio::task::spawn_blocking(move || sha256_file(&path, &token)).await??;
-        store.upload(&run.key(), zip_path, &sha256, cancel).await
+        store.upload(&run.key(), zip_path, &sha256, cancel).await?;
+        if kind == Self::SET_KIND && is_safe_model_version(model_version) {
+            // A leftover marker is harmless. The next sync also checks the bucket and deletion markers.
+            let _ = std::fs::remove_file(self.paths.artifact_root(model_version).join(Self::SET_UPLOAD_PENDING));
+        }
+        Ok(())
     }
 
     /// Uploads the newest finished run of each kind when the bucket doesn't have it: its upload failed, it finished
-    /// before the bucket was connected, or it was trained before runs went through the bucket. Older runs stay local.
+    /// before the bucket was connected, or it was trained before runs went through the bucket. Also retry pending set runs.
     pub async fn upload_missing(&self, cancel: &CancellationToken) -> Result<Vec<String>> {
         if !self.is_configured() {
             return Ok(Vec::new());
@@ -120,15 +127,21 @@ impl TrainingRunSyncService {
             self.upload(Self::EXTRACTION_KIND, &extraction, &zip_path, cancel).await?;
             uploaded.push(extraction);
         }
-        if let Some(set) = self.exporter.resolve_packable_set_model()
-            && !in_bucket.contains(&BucketTrainingRun::new(Self::SET_KIND, set.as_str(), 0).key())
-        {
+        let newest_set = self.exporter.resolve_packable_set_model();
+        for run in self.local_runs().into_iter().filter(|run| run.kind == Self::SET_KIND) {
+            let set = run.model_version.as_str();
+            if in_bucket.contains(&run.key())
+                || (newest_set.as_deref() != Some(set)
+                    && !self.paths.artifact_root(set).join(Self::SET_UPLOAD_PENDING).is_file())
+            {
+                continue;
+            }
             let zip_path = {
                 let _lease = self.coordinator.acquire("pack a training run")?;
-                self.exporter.export_set_identity(&set, cancel).await?
+                self.exporter.export_set_identity(set, cancel).await?
             };
-            self.upload(Self::SET_KIND, &set, &zip_path, cancel).await?;
-            uploaded.push(set);
+            self.upload(Self::SET_KIND, set, &zip_path, cancel).await?;
+            uploaded.push(run.model_version);
         }
         Ok(uploaded)
     }

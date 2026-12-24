@@ -18,7 +18,7 @@ import torch
 from PIL import Image
 from torch.utils.data import DataLoader, Sampler
 
-from .events import emit
+from .events import TrainingTimer, emit
 from .extraction_phone import PhoneExtractionDataset, PHONE_PIPELINE_POLICY, phone_frame
 from .extraction import (COORDINATE_TRANSFORM, CORNER_ORDER, NORMALIZE_MEAN, NORMALIZE_STD,
                          ExtractionDataset, ExtractionRecord,
@@ -719,8 +719,10 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
         hard_refreshed = None
         # Always the full schedule: the cosine decay does its best work in the last epochs, and an early stop on a
         # noisy validation key ended a run at epoch 85 of 150 with half the learning rate left (2026-11-14).
+        timer = TrainingTimer(epochs)
         while completed < epochs:
             epoch = completed + 1
+            timer.begin(epoch)
             # Once the backbone trains, re-measure which training photos the model gets wrong (unaugmented, as
             # served) and draw a share of each batch from them. Recomputed after a resume rather than checkpointed.
             if epoch > 5 and (hard_refreshed is None or epoch - hard_refreshed >= SAMPLING_POLICY["hard_refresh_epochs"]):
@@ -783,6 +785,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                     host_vals = torch.stack([gpu_totals[key] for key in loss_keys]).cpu().tolist()
                     emit("extraction_training_progress", phase="main", phase_epoch=epoch, phase_epochs=epochs,
                          epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
+                         **timer.progress(batch, steps),
                          amp_overflow_retries=overflow_retries, loss_scale=scaler.get_scale(),
                          optimizer_updates=updates, sampled_real=sampled_real, sampled_synthetic=sampled_synthetic,
                          sampled_real_positive=sampled_positive, sampled_real_negative=sampled_negative,
@@ -865,7 +868,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                 _atomic_torch_save(selected_saved, output / "best.pt")
             _training_reports(output, history, best, not validation_has_both_classes,
                               append_row=row if epoch > start else None)
-            emit("extraction_epoch_completed", **row)
+            emit("extraction_epoch_completed", **row, **timer.finish())
     finally:
         if hard_mining_loader is not None:
             hard_mining_loader.close()
@@ -943,6 +946,8 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
     batches = list(loader)
     predictions = []
     passed = False
+    timer = TrainingTimer(1)
+    timer.begin(1)
     for step in range(start, max_updates + 1):
         if step == start or step % 50 == 0 or step == max_updates:
             predictions = predict(model, selected, root, device, batch_size, 0, config, loader=batches, phone=False)
@@ -956,6 +961,7 @@ def learning_check(manifest: Path, artifacts_root: Path, model_version: str, dev
                      **_random_state(generator)}
             _atomic_torch_save(saved, last)
             emit("extraction_learning_progress", updates=step, maximum_updates=max_updates, passed=passed,
+                 **timer.progress(step - start + 1, max_updates - start + 1),
                  amp_overflow_retries=overflow_retries, loss_scale=scaler.get_scale(), **metrics)
             if passed or step == max_updates:
                 break

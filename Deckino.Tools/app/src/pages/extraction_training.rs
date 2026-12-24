@@ -500,8 +500,10 @@ impl ExtractionTrainingPage {
         match update {
             Update::Line(line, parsed) => {
                 self.log.update(cx, |log, cx| log.push(display_line(&line, parsed.as_ref()), cx));
-                if let Some(status) = parsed.as_ref().and_then(extraction_status) {
-                    self.status = status.into();
+                if let Some(progress) = parsed.as_ref()
+                    && let Some(status) = extraction_status(progress)
+                {
+                    self.status = super::with_training_eta(progress, status).into();
                 }
             }
             Update::Status(status) => self.status = status.into(),
@@ -887,6 +889,14 @@ fn extraction_status(progress: &Value) -> Option<String> {
             int("batch"),
             int("total_batches")
         ),
+        "extraction_refiner_progress" => format!(
+            "Refiner epoch {} / {} · batch {} / {}",
+            int("epoch"),
+            int("epochs"),
+            int("batch"),
+            int("total_batches")
+        ),
+        "extraction_refiner_epoch_completed" => format!("Completed refiner epoch {}", int("epoch")),
         "extraction_validation_progress" => format!(
             "Validating epoch {} / {} · batch {} / {}",
             int("epoch"),

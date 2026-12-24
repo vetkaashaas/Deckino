@@ -582,8 +582,10 @@ impl RunnerPage {
         match update {
             Update::Line(line, parsed) => {
                 self.log.update(cx, |log, cx| log.push(display_line(&line, parsed.as_ref()), cx));
-                if let Some(status) = parsed.as_ref().and_then(runner_status) {
-                    self.status = status.into();
+                if let Some(progress) = parsed.as_ref()
+                    && let Some(status) = runner_status(progress)
+                {
+                    self.status = super::with_training_eta(progress, status).into();
                 }
             }
             Update::Status(status) => self.status = status.into(),
@@ -1053,7 +1055,15 @@ fn runner_status(progress: &Value) -> Option<String> {
     let int = |key: &str| progress[key].as_i64().unwrap_or(0);
     Some(match progress.get("event")?.as_str()? {
         "prepare_progress" => format!("Scanning images {} / {}…", n0(int("scanned")), n0(int("total"))),
-        "training_progress" => format!("Epoch {} · batch {} / {}", int("epoch"), int("batch"), int("batches")),
+        "training_progress" | "artwork_training_progress" => format!(
+            "Embedding epoch {} / {} · batch {} / {}",
+            int("epoch"),
+            int("epochs"),
+            int("batch"),
+            int("batches")
+        ),
+        "epoch_completed" | "artwork_epoch_completed" => format!("Completed embedding epoch {}", int("epoch")),
+        "artwork_early_stopped" => format!("Stopped early at epoch {}", int("completed_epoch")),
         "recognition" => {
             if progress["rejected"].as_bool().unwrap_or(false) {
                 "Recognition rejected: confidence was below threshold.".into()

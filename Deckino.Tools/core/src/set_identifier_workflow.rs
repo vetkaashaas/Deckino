@@ -24,6 +24,7 @@ use crate::paths::TrainingPaths;
 use crate::python::PythonProcessRunner;
 use crate::training_environment::CudaTrainingProfile;
 use crate::training_result_exporter::TrainingResultExporter;
+use crate::training_run_sync::TrainingRunSyncService;
 
 const STAGES: &[(&str, &str)] = &[
     ("catalogue", "Sync every paper printing"),
@@ -47,6 +48,18 @@ pub enum SetRecipe {
 }
 
 impl SetRecipe {
+    pub const ALL: [Self; 5] = [Self::Baseline, Self::Balanced, Self::Details, Self::Hard, Self::Combined];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "Baseline",
+            Self::Balanced => "Balanced",
+            Self::Details => "Details",
+            Self::Hard => "Hard pairs",
+            Self::Combined => "Combined",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Baseline => "baseline",
@@ -61,6 +74,7 @@ impl SetRecipe {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetIdentifierSnapshot {
     pub recipe: SetRecipe,
+    pub early_stop: bool,
     pub outcome: ProductionWorkflowOutcome,
     pub summary: String,
     pub model_version: Option<String>,
@@ -85,6 +99,8 @@ struct StageState {
 struct SetState {
     #[serde(default)]
     recipe: SetRecipe,
+    #[serde(default)]
+    early_stop: bool,
     model_version: String,
     stages: Vec<StageState>,
     batch_size: i32,
@@ -96,9 +112,10 @@ struct SetState {
 }
 
 impl SetState {
-    fn new(recipe: SetRecipe) -> Self {
+    fn new(recipe: SetRecipe, early_stop: bool) -> Self {
         Self {
             recipe,
+            early_stop,
             model_version: format!("set-run-{}", Utc::now().format("%Y%m%dT%H%M%SZ")),
             stages: STAGES
                 .iter()
@@ -115,6 +132,13 @@ impl SetState {
     fn stage(&mut self, id: &str) -> &mut StageState {
         self.stages.iter_mut().find(|stage| stage.id == id).expect("a known stage")
     }
+}
+
+pub struct SetRunOptions {
+    pub recipe: SetRecipe,
+    pub early_stop: bool,
+    /// Only for consecutive runs under the same workspace lease.
+    pub reuse_catalogue: bool,
 }
 
 pub struct SetIdentifierWorkflowService {
@@ -145,6 +169,7 @@ impl SetIdentifierWorkflowService {
             Some(state) => snapshot(&state),
             None => SetIdentifierSnapshot {
                 recipe: SetRecipe::default(),
+                early_stop: false,
                 outcome: ProductionWorkflowOutcome::Ready,
                 summary: "Ready to train the set identifier.".into(),
                 model_version: None,
@@ -175,11 +200,12 @@ impl SetIdentifierWorkflowService {
     pub async fn run(
         &self,
         profile: &CudaTrainingProfile,
-        recipe: SetRecipe,
+        options: SetRunOptions,
         on_line: &OnLine,
         on_progress: OnProgress<'_>,
         cancel: &CancellationToken,
     ) -> Result<SetIdentifierSnapshot> {
+        crate::error::check(cancel)?;
         let mut state = match self.load()? {
             // A trained run whose checkpoint was deleted (Model Sync) can't resume: start over.
             Some(state)
@@ -189,10 +215,18 @@ impl SetIdentifierWorkflowService {
                             && matches!(stage.status, ProductionStageStatus::Passed | ProductionStageStatus::Warning)
                     }) || self.paths.artifact_root(&state.model_version).join("best.pt").is_file()) =>
             {
+                ensure!(state.recipe == options.recipe, "Another set recipe is unfinished. Resume it or start fresh.");
                 state
             }
             _ => {
-                let mut fresh = SetState::new(recipe);
+                let mut fresh = SetState::new(options.recipe, options.early_stop);
+                if options.reuse_catalogue {
+                    for id in ["catalogue", "images"] {
+                        let stage = fresh.stage(id);
+                        stage.status = ProductionStageStatus::Passed;
+                        stage.detail = "Using the same printings and images as the preceding recipe.".into();
+                    }
+                }
                 // Versions have second precision. Never pick up an existing last.pt on a fresh start.
                 if self.paths.artifact_root(&fresh.model_version).try_exists()? {
                     fresh.model_version.push_str(&format!("-{}", uuid::Uuid::new_v4().simple()));
@@ -245,6 +279,9 @@ impl SetIdentifierWorkflowService {
                         "--cuda-device-index",
                         profile.device_index,
                     ];
+                    if state.early_stop {
+                        command.push("--early-stop".into());
+                    }
                     if last.is_file() {
                         command.extend(cli!["--resume", last]);
                     }
@@ -275,9 +312,17 @@ impl SetIdentifierWorkflowService {
                     .await?;
                 }
                 ensure_success(&result)?;
-                state.completed_epoch = last_event(&result.events, "set_epoch_completed")
-                    .and_then(|event| event.get("epoch")?.as_i64())
+                let stopped = last_event(&result.events, "set_early_stopped");
+                state.completed_epoch = stopped
+                    .and_then(|event| event["completed_epoch"].as_i64())
+                    .or_else(|| last_event(&result.events, "set_epoch_completed")?["epoch"].as_i64())
                     .map_or(EPOCHS, |epoch| epoch as i32);
+                if let Some(event) = stopped {
+                    return Ok(StageCompletion::passed(format!(
+                        "Stopped at epoch {} after five without improvement. Best epoch {}.",
+                        state.completed_epoch, event["best_epoch"]
+                    )));
+                }
                 Ok(StageCompletion::passed(format!(
                     "Trained through epoch {} at batch {}.",
                     state.completed_epoch, state.batch_size
@@ -339,6 +384,7 @@ impl SetIdentifierWorkflowService {
                 let zip_path = self.exporter.export_set_identity(&version, cancel).await?;
                 self.exporter.verify(&zip_path, cancel).await?;
                 self.exporter.write_current_set_pointer(&version, Some(&zip_path))?;
+                std::fs::write(root.join(TrainingRunSyncService::SET_UPLOAD_PENDING), [])?;
                 state.export_path = Some(zip_path);
                 Ok(StageCompletion::passed("Exported, verified, and made this PC's current set model."))
             })
@@ -488,6 +534,7 @@ fn snapshot(state: &SetState) -> SetIdentifierSnapshot {
     };
     SetIdentifierSnapshot {
         recipe: state.recipe,
+        early_stop: state.early_stop,
         outcome,
         summary,
         model_version: Some(state.model_version.clone()),

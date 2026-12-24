@@ -373,6 +373,8 @@ def build_parser() -> argparse.ArgumentParser:
     set_train_parser.add_argument("--cuda-device-index", type=int)
     set_train_parser.add_argument("--seed", type=int, default=20261129)
     set_train_parser.add_argument("--resume", type=Path)
+    set_train_parser.add_argument("--early-stop", action="store_true",
+                                  help="Stop after five epochs without validation improvement, from epoch 12")
 
     set_evaluate_parser = subparsers.add_parser(
         "evaluate-set", help="Embed every printing and score the set identifier on scans, held-out and benchmark photos")
@@ -476,7 +478,7 @@ def run(arguments: argparse.Namespace) -> int:
         from .set_identifier import train_set
         train_set(arguments.data_root, arguments.artifacts_root, arguments.model_version, arguments.epochs,
                   arguments.batch_size, arguments.learning_rate, arguments.workers, arguments.device,
-                  arguments.cuda_device_index, arguments.seed, arguments.resume, arguments.recipe)
+                  arguments.cuda_device_index, arguments.seed, arguments.resume, arguments.recipe, arguments.early_stop)
         return 0
     if arguments.command == "evaluate-set":
         from .set_identifier import evaluate_set

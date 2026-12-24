@@ -24,7 +24,7 @@ from torchvision.transforms import functional as TF
 
 from .camera_augmentation import (AUGMENTATION_RECIPES, CAMERA_REAL_RECIPE, DEFAULT_RECIPE, LEGACY_RECIPE,
                                   CameraDegradation, gpu_color_jitter, gpu_random_erasing)
-from .events import emit
+from .events import TrainingTimer, emit
 from .model import (
     CARD_ART_BOX,
     IMAGE_SIZE,
@@ -880,9 +880,11 @@ def train_artwork(
     # Offload 343 MB last.pt writes to a single background thread so disk I/O overlaps with the next epoch.
     save_pool = ThreadPoolExecutor(max_workers=1)
     pending_save = None
+    timer = TrainingTimer(epochs)
     try:
         for epoch in range(start_epoch + 1, epochs + 1):
-            started = time.monotonic()
+            timer.begin(epoch)
+            started = reported = time.monotonic()
             model.train()
             head.train()
             total_loss = torch.zeros((), device=device)
@@ -966,6 +968,10 @@ def train_artwork(
                         )
                 total_loss = total_loss + loss.detach()
                 batches += 1
+                if batches == 1 or time.monotonic() - reported >= 10:
+                    reported = time.monotonic()
+                    emit("artwork_training_progress", epoch=epoch, epochs=epochs, batch=batches, batches=len(loader),
+                         **timer.progress(batches, len(loader)))
                 if profile_epoch and 10 <= step_num < 60:
                     torch.cuda.synchronize(device)
                     step_iter_end = time.perf_counter()
@@ -994,6 +1000,7 @@ def train_artwork(
                 epochs=epochs,
                 loss=epoch_loss,
                 elapsed_seconds=time.monotonic() - started,
+                **timer.finish(),
             )
             completed_epoch = epoch
             if epoch >= 10 and epochs_without_improvement >= 5:

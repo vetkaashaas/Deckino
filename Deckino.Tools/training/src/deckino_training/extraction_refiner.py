@@ -36,7 +36,7 @@ from torch.utils.data import DataLoader, Dataset
 from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
 from torchvision.transforms import functional as TF
 
-from .events import emit
+from .events import TrainingTimer, emit
 from .extraction import (NORMALIZE_MEAN, NORMALIZE_STD, ExtractionRecord, _atomic_torch_save, _cpu, _device,
                          _sha256, _validate_quad, _write_json, read_manifest)
 from .extraction_augmentation import _apply_camera_artifacts, apply_camera_artifacts_gpu
@@ -665,7 +665,9 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
                             generator=torch.Generator().manual_seed(seed))
         _write_json(output / "refiner-config.json", config)
         refiner_loss_keys = ("loss", "point_l1", "heatmap_kl", "uncertainty_nll")
+        timer = TrainingTimer(epochs)
         for epoch in range(start, epochs + 1):
+            timer.begin(epoch)
             dataset.epoch = epoch
             model.train()
             gpu_totals = {key: torch.zeros((), device=device) for key in refiner_loss_keys}
@@ -694,6 +696,7 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
                     if not math.isfinite(host_vals[0]):
                         raise RuntimeError(f"Refiner training produced a non-finite loss at epoch {epoch}, batch {batch}")
                     emit("extraction_refiner_progress", epoch=epoch, epochs=epochs, batch=batch, total_batches=steps,
+                         **timer.progress(batch, steps),
                          **{key: value / batch for key, value in zip(refiner_loss_keys, host_vals)})
             totals = dict(zip(refiner_loss_keys, torch.stack([gpu_totals[key] for key in refiner_loss_keys]).cpu().tolist()))
             if not math.isfinite(totals["loss"]):
@@ -717,7 +720,7 @@ def train_refiner(manifest: Path, artifacts_root: Path, model_version: str, epoc
                                output / "refiner-last.pt")
             if improved:
                 _atomic_torch_save(saved, output / "refiner.pt")
-            emit("extraction_refiner_epoch_completed", **row)
+            emit("extraction_refiner_epoch_completed", **row, **timer.finish())
     finally:
         if dataset is not None:
             dataset.close()

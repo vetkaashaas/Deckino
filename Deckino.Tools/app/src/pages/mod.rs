@@ -20,6 +20,22 @@ mod set_annotation;
 mod set_training;
 mod sync;
 
+/// The estimate covers this trainer's epochs. Evaluation, export and any later trainers run separately.
+fn with_training_eta(progress: &serde_json::Value, status: String) -> String {
+    let Some(seconds) = progress["eta_seconds"].as_u64().filter(|s| *s > 0) else {
+        return status;
+    };
+    let minutes = seconds.div_ceil(60);
+    let remaining = if seconds < 60 {
+        format!("{seconds}s")
+    } else if minutes < 60 {
+        format!("{minutes}m")
+    } else {
+        format!("{}h {:02}m", minutes / 60, minutes % 60)
+    };
+    format!("~{remaining} left in stage · {status}")
+}
+
 /// The sidebar's order (grouped in shell.rs).
 pub fn build(services: Arc<Services>, window: &mut Window, cx: &mut App) -> Vec<PageEntry> {
     vec![

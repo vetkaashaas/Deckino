@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 
 from . import __version__
 from .camera_manifest import prepare_camera_manifest
-from .events import emit
+from .events import TrainingTimer, emit
 from .manifest import (
     HELD_OUT_ARTWORK,
     SYNTHETIC_VIEW,
@@ -536,7 +536,10 @@ def train(
     if start_epoch >= epochs:
         raise ValueError(f"Checkpoint already completed epoch {start_epoch}; increase --epochs")
     index_to_oracle = [item["oracle_id"] for item in labels]
+    timer = TrainingTimer(epochs)
+    steps = len(training_loader) if max_batches is None else min(len(training_loader), max_batches)
     for epoch in range(start_epoch, epochs):
+        timer.begin(epoch + 1)
         model.train()
         head.train()
         running_loss = 0.0
@@ -566,11 +569,8 @@ def train(
                 epoch=epoch + 1,
                 epochs=epochs,
                 batch=batch_index + 1,
-                batches=(
-                    len(training_loader)
-                    if max_batches is None
-                    else min(len(training_loader), max_batches)
-                ),
+                batches=steps,
+                **timer.progress(batch_index + 1, steps),
                 loss=float(loss.detach().cpu().item()),
             )
         if batches == 0:
@@ -607,7 +607,7 @@ def train(
             **asdict(evaluation),
         }
         write_json(artifact_root / "evaluation.json", report)
-        emit("epoch_completed", **report)
+        emit("epoch_completed", **report, **timer.finish())
     emit("training_completed", artifact_root=str(artifact_root), best_top1=best_top1)
     return 0
 

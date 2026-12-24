@@ -6,16 +6,17 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use deckino_core::coordinator::KeepAwake;
-use deckino_core::error::is_cancelled;
+use deckino_core::error::{check, is_cancelled};
 use deckino_core::identity_production_workflow::ProductionWorkflowOutcome;
 use deckino_core::n0;
 use deckino_core::services::Services;
-use deckino_core::set_identifier_workflow::{EPOCHS, SetIdentifierSnapshot, SetRecipe};
+use deckino_core::set_identifier_workflow::{EPOCHS, SetIdentifierSnapshot, SetRecipe, SetRunOptions};
 use deckino_core::training_environment::{CudaTrainingProfile, TrainingEnvironmentService};
 use deckino_core::training_run_sync::TrainingRunSyncService;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
-use gpui_kit::component::{Disableable, v_flex};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
@@ -48,6 +49,7 @@ enum Update {
     Status(String),
     Profile(Option<CudaTrainingProfile>, bool),
     Snapshot(SetIdentifierSnapshot),
+    Recipe(SetRecipe, usize, usize),
 }
 
 #[derive(Clone)]
@@ -76,6 +78,8 @@ struct SetTrainingPage {
     checked: bool,
     snapshot: Option<SetIdentifierSnapshot>,
     recipe: SetRecipe,
+    early_stop: bool,
+    sequence: Option<(usize, usize)>,
     /// current-set.json, read with the snapshot: never from render.
     current_model: Option<String>,
     is_busy: bool,
@@ -94,6 +98,8 @@ impl SetTrainingPage {
             checked: false,
             snapshot: None,
             recipe: SetRecipe::default(),
+            early_stop: false,
+            sequence: None,
             current_model: None,
             is_busy: false,
             cancel: None,
@@ -146,35 +152,86 @@ impl SetTrainingPage {
     }
 
     fn train(&mut self, cx: &mut Context<Self>) {
+        let recipe = self.snapshot.as_ref().filter(|s| s.unfinished).map_or(self.recipe, |s| s.recipe);
+        self.train_recipes(vec![recipe], cx);
+    }
+
+    fn confirm_sequence(&mut self, recipes: &[SetRecipe], cx: &mut Context<Self>) {
+        let recipes = recipes.to_vec();
+        let order = recipes.iter().map(|r| r.label()).collect::<Vec<_>>().join(" → ");
+        let limit = if self.early_stop_enabled() { "Up to " } else { "" };
+        let answer = events::ask(
+            cx,
+            "Train recipes in sequence?",
+            format!(
+                "{order}\n\n{limit}{EPOCHS} epochs per recipe. Each model becomes current on this PC and uploads when connected. \
+                 Nothing is published to the app. Keep Toolbox open. Cancel stops the entire sequence."
+            ),
+            "Start sequence",
+            Some("Cancel"),
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.unwrap_or(false) {
+                let _ = this.update(cx, |page, cx| page.train_recipes(recipes, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn early_stop_enabled(&self) -> bool {
+        self.snapshot.as_ref().filter(|s| s.unfinished).map_or(self.early_stop, |s| s.early_stop)
+    }
+
+    fn train_recipes(&mut self, recipes: Vec<SetRecipe>, cx: &mut Context<Self>) {
         let profile = self.profile.clone();
-        let recipe = self.recipe;
+        let early_stop = self.early_stop_enabled();
         self.start("Training the set identifier…", cx, move |services, feed, cancel| async move {
             let profile = profile.ok_or_else(|| anyhow!("Check requirements to select a compatible NVIDIA GPU."))?;
             let _awake = KeepAwake::new();
             let lease = services.coordinator.wait(&cancel, || feed.send(Update::Status(QUEUED_STATUS.into()))).await?;
-            feed.send(Update::Status("Training the set identifier…".into()));
+            let mut lease = Some(lease);
             let line_feed = feed.clone();
             let on_line = move |line: &str, parsed: Option<&Value>| line_feed.line(line, parsed);
             let on_progress = |snapshot: SetIdentifierSnapshot| feed.send(Update::Snapshot(snapshot));
-            let snapshot = services.set_workflow.run(&profile, recipe, &on_line, Some(&on_progress), &cancel).await?;
-            feed.send(Update::Snapshot(snapshot.clone()));
-            drop(lease);
-            let shared = match (snapshot.outcome, &snapshot.export_path, &snapshot.model_version) {
-                (ProductionWorkflowOutcome::Passed | ProductionWorkflowOutcome::Warning, Some(path), Some(version)) => {
-                    share_run(
-                        &services,
-                        TrainingRunSyncService::SET_KIND,
-                        version,
-                        path,
-                        &|status| feed.send(Update::Status(status)),
-                        &|line| feed.line(line, None),
-                        &cancel,
-                    )
-                    .await
+            let mut summary = String::new();
+            for (index, &recipe) in recipes.iter().enumerate() {
+                check(&cancel)?;
+                feed.send(Update::Recipe(recipe, index + 1, recipes.len()));
+                let status = format!("Training {} ({}/{})", recipe.label(), index + 1, recipes.len());
+                feed.line(&status, None);
+                feed.send(Update::Status(status));
+                let options = SetRunOptions { recipe, early_stop, reuse_catalogue: index > 0 };
+                let snapshot =
+                    services.set_workflow.run(&profile, options, &on_line, Some(&on_progress), &cancel).await?;
+                feed.send(Update::Snapshot(snapshot.clone()));
+                let (ProductionWorkflowOutcome::Passed | ProductionWorkflowOutcome::Warning, Some(path), Some(version)) =
+                    (snapshot.outcome, &snapshot.export_path, &snapshot.model_version)
+                else {
+                    return Err(anyhow!("{} did not complete. {}", recipe.label(), snapshot.summary));
+                };
+                // The final upload only reads the ZIP. Let the next workspace operation start.
+                if index + 1 == recipes.len() {
+                    drop(lease.take());
                 }
-                _ => String::new(),
-            };
-            Ok(format!("{}{shared}", snapshot.summary))
+                let shared = share_run(
+                    &services,
+                    TrainingRunSyncService::SET_KIND,
+                    version,
+                    path,
+                    &|status| feed.send(Update::Status(status)),
+                    &|line| feed.line(line, None),
+                    &cancel,
+                )
+                .await;
+                summary = format!("{}{shared}", snapshot.summary);
+                feed.line(&format!("{} · {summary}", recipe.label()), None);
+                check(&cancel)?;
+            }
+            if recipes.len() > 1 {
+                Ok(format!("Completed {} recipes. See the log for each result and upload.", recipes.len()))
+            } else {
+                Ok(summary)
+            }
         });
     }
 
@@ -247,6 +304,7 @@ impl SetTrainingPage {
                     }
                 }
                 page.is_busy = false;
+                page.sequence = None;
                 page.cancel = None;
                 page.refresh_snapshot(cx);
                 cx.notify();
@@ -258,8 +316,10 @@ impl SetTrainingPage {
     fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
             Update::Line(line, parsed) => {
-                if let Some(status) = parsed.as_ref().and_then(training_status) {
-                    self.status = status.into();
+                if let Some(progress) = parsed.as_ref()
+                    && let Some(status) = training_status(progress)
+                {
+                    self.status = super::with_training_eta(progress, status).into();
                 }
                 self.log.update(cx, |log, cx| log.push(display_line(&line, parsed.as_ref()), cx));
             }
@@ -268,7 +328,16 @@ impl SetTrainingPage {
                 self.profile = profile;
                 self.environment_ready = ready;
             }
-            Update::Snapshot(snapshot) => self.snapshot = Some(snapshot),
+            Update::Recipe(recipe, position, count) => {
+                self.recipe = recipe;
+                self.sequence = Some((position, count));
+            }
+            Update::Snapshot(snapshot) => {
+                if !snapshot.unfinished && snapshot.export_path.is_some() {
+                    self.current_model = snapshot.model_version.clone();
+                }
+                self.snapshot = Some(snapshot);
+            }
         }
         cx.notify();
     }
@@ -295,6 +364,9 @@ fn training_status(event: &Value) -> Option<String> {
             n0(int("batches")),
             event["loss"].as_f64().unwrap_or(0.)
         ),
+        "set_early_stopped" => {
+            format!("Stopped at epoch {} · best epoch {}", int("completed_epoch"), int("best_epoch"))
+        }
         "set_references_embedded" => format!("Embedded {} printing faces", n0(int("faces"))),
         _ => return None,
     })
@@ -318,7 +390,7 @@ impl Render for SetTrainingPage {
         let status = self.status.clone();
         self.log.update(cx, |log, _| log.title = status);
         let queue = !self.is_busy && self.services.coordinator.is_busy();
-        let can_train = !self.is_busy && self.environment_ready && self.profile.is_some();
+        let can_train = !self.is_busy && self.environment_ready && self.profile.is_some() && self.snapshot.is_some();
         let unfinished = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.unfinished);
         let mut actions = vec![
             ui::icon_button("set-open-folder", IconName::FolderOpen, "Open the training folder")
@@ -399,28 +471,28 @@ impl Render for SetTrainingPage {
         let recipe = snapshot.filter(|s| s.unfinished).map_or(self.recipe, |s| s.recipe);
         let mut recipes = ui::section(Some("Training recipe"), None, vec![]);
         if unfinished || self.is_busy {
-            recipes = recipes.child(ui::muted(format!("This run uses the {} recipe.", recipe.name())));
+            let prefix = match self.sequence {
+                Some((index, count)) if count > 1 => format!("Recipe {index} of {count} · "),
+                _ => String::new(),
+            };
+            recipes = recipes.child(ui::muted(format!("{prefix}{}", recipe.label())));
         } else {
             recipes = recipes.child(ui::segmented(
-                [
-                    ("Baseline", SetRecipe::Baseline),
-                    ("Balanced", SetRecipe::Balanced),
-                    ("Details", SetRecipe::Details),
-                    ("Hard pairs", SetRecipe::Hard),
-                    ("Combined", SetRecipe::Combined),
-                ]
-                .into_iter()
-                .map(|(label, option)| {
-                    (
-                        label,
-                        recipe == option,
-                        cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                            page.recipe = option;
-                            cx.notify();
-                        }),
-                    )
-                })
-                .collect(),
+                SetRecipe::ALL
+                    .into_iter()
+                    .map(|option| {
+                        (
+                            option.label(),
+                            recipe == option,
+                            cx.listener(
+                                move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                    page.recipe = option;
+                                    cx.notify();
+                                },
+                            ),
+                        )
+                    })
+                    .collect(),
             ));
         }
         let recipes = recipes.gap(px(6.)).child(ui::dim(match recipe {
@@ -430,6 +502,46 @@ impl Render for SetTrainingPage {
             SetRecipe::Hard => "Focus on similar reprints and simulate small cards in camera frames.",
             SetRecipe::Combined => "Combine printing balance, detail crops and hard pairs.",
         }));
+        let mut recipes = recipes.child(
+            Switch::new("set-early-stop")
+                .label("Early stopping")
+                .checked(self.early_stop_enabled())
+                .disabled(self.is_busy || unfinished)
+                .on_click(cx.listener(|page, enabled: &bool, _, cx| {
+                    page.early_stop = *enabled;
+                    cx.notify();
+                })),
+        );
+        if self.early_stop_enabled() {
+            recipes = recipes.child(ui::dim("From epoch 12, stop after 5 epochs without validation improvement."));
+        }
+        if !self.is_busy {
+            let mut buttons = h_flex().flex_wrap().gap(px(6.));
+            if !unfinished {
+                buttons = buttons.child(
+                    ui::secondary_button("set-train-all", "Train All Recipes", Some(IconName::ListPlus))
+                        .disabled(!can_train)
+                        .on_click(cx.listener(|page, _, _, cx| page.confirm_sequence(&SetRecipe::ALL, cx))),
+                );
+            }
+            if let Some(last) = snapshot.filter(|s| s.model_version.is_some())
+                && let Some(index) = SetRecipe::ALL.iter().position(|r| *r == last.recipe)
+            {
+                let start = index + usize::from(!unfinished);
+                let count = SetRecipe::ALL.len() - start;
+                if count > 0 && (!unfinished || count > 1) {
+                    let label = if unfinished { "Resume Sequence" } else { "Train Remaining" };
+                    buttons = buttons.child(
+                        ui::secondary_button("set-train-next", format!("{label} ({count})"), None)
+                            .disabled(!can_train)
+                            .on_click(
+                                cx.listener(move |page, _, _, cx| page.confirm_sequence(&SetRecipe::ALL[start..], cx)),
+                            ),
+                    );
+                }
+            }
+            recipes = recipes.child(buttons);
+        }
         let scores = scores.when_some(evaluation.filter(|e| e["recipe"].is_string()), |el, report| {
             el.child(ui::dim(format!(
                 "Scored recipe {} · {} calibration photos · confidence scale {:.1}",

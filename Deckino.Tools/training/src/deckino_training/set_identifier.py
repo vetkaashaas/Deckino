@@ -19,6 +19,7 @@ import math
 import os
 import random
 import sqlite3
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -42,7 +43,7 @@ from .artwork_benchmark import LABEL_STATUSES
 from .artwork_camera_probe import CORNER_NAMES
 from .artwork_mobile import _homography
 from .camera_augmentation import CameraDegradation, _convolve_separable_gaussian, _haze, _occlude, gpu_color_jitter
-from .events import emit
+from .events import TrainingTimer, emit
 from .extraction_phone import phone_frame, phone_frame_size
 from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork, enable_cuda_tf32, hardlink_or_copy
 from .set_splits import PhotoSplit, SetPhoto, benchmark_cohort, split_photos
@@ -318,7 +319,7 @@ def _card_warp_constants(device: torch.device) -> tuple[Tensor, Tensor, Tensor, 
     return cached
 
 
-def _batched_homography_grids(src_norm_corners: Tensor, device: torch.device) -> Tensor:
+def _batched_homography_grids(src_norm_corners: Tensor, device: torch.device, *, scan: bool = False) -> Tensor:
     """Solve [B, 4, 2] normalized [-1, 1] source corners -> [B, H_card, W_card, 2] grid_sample sampling grids.
 
     Destination corners are [(-1, -1), (1, -1), (1, 1), (-1, 1)], keeping the 8x8 system well-conditioned in FP32.
@@ -336,7 +337,9 @@ def _batched_homography_grids(src_norm_corners: Tensor, device: torch.device) ->
     row_v = torch.stack((zeros, zeros, zeros, dx, dy, ones, -v * dx, -v * dy), dim=-1)  # [B, 4, 8]
     A = torch.cat((row_u, row_v), dim=1)  # [B, 8, 8]
     b = torch.cat((u, v), dim=1)  # [B, 8]
-    h_vec = torch.linalg.solve(A, b)  # [B, 8]
+    # Scan jitter is bounded to 4% of the unit square, so the quad cannot collapse. Avoid the
+    # CUDA error-check barrier here. Keep singularity checks for user-annotated corners.
+    h_vec = torch.linalg.solve_ex(A, b).result if scan else torch.linalg.solve(A, b)
     H = torch.cat((h_vec, torch.ones((batch, 1), device=device, dtype=torch.float32)), dim=1).view(batch, 3, 3)
 
     proj = torch.einsum("hwc,boc->bhwo", dest, H)
@@ -352,15 +355,16 @@ def _gpu_scan_pair_views(scans_u8: Tensor) -> Tensor:
     device = scans_u8.device
     _, _, _, base = _card_warp_constants(device)
     src_f32 = scans_u8.to(dtype=torch.float32) * (1.0 / 255.0)
-    src_pair = torch.cat((src_f32, src_f32), dim=0)  # [2N, 3, H_ref, W_ref]
     total = 2 * n
     # Source corners in [-1, 1], jittered by +/- 2 * CORNER_JITTER (matches +/- CORNER_JITTER * size in pixel space).
     jitter = (torch.rand((total, 4, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * (2.0 * CORNER_JITTER)
-    grids = _batched_homography_grids(base.unsqueeze(0) + jitter, device)
+    grids = _batched_homography_grids(base.unsqueeze(0) + jitter, device, scan=True)
     # Random RGB background fill via zero-padded centered grid_sample (exact match to PIL fillcolor=bg).
     bg = torch.randint(0, 256, (total, 3, 1, 1), device=device).to(dtype=torch.float32) * (1.0 / 255.0)
-    warped = F.grid_sample(src_pair - bg, grids, mode="bilinear", padding_mode="zeros", align_corners=True) + bg
-    warped = warped.clamp(0.0, 1.0)
+    # Broadcast both backgrounds over the same source instead of duplicating the float scan batch.
+    centered = (src_f32.unsqueeze(0) - bg.view(2, n, 3, 1, 1)).flatten(0, 1)
+    warped = F.grid_sample(centered, grids, mode="bilinear", padding_mode="zeros", align_corners=True)
+    warped.add_(bg).clamp_(0.0, 1.0)
     return gpu_color_jitter(warped, contrast=0.15, saturation=0.15, hue=0.03, p=0.5)
 
 
@@ -386,6 +390,15 @@ def _light_real_augment(images: Tensor) -> Tensor:
         occ_idx = occ_idx.to(device)
         out[occ_idx] = _occlude(out[occ_idx])
     return out.clamp(0.0, 1.0)
+
+
+def _stack_frames(frames: list[Tensor], device: torch.device) -> Tensor:
+    """Stage only this batch in pinned memory, never the entire photo collection."""
+    if device.type != "cuda":
+        return torch.stack(frames).to(device)
+    batch = torch.empty((len(frames), *frames[0].shape), dtype=torch.uint8, pin_memory=True)
+    torch.stack(frames, out=batch)
+    return batch.to(device, non_blocking=True)
 
 
 def _gpu_real_photo_views(
@@ -418,27 +431,27 @@ def _gpu_real_photo_views(
         second_real_positions = [pos for pos, has_scan in entries if not has_scan]
         all_photo_indices = [indices[pos] for pos in real_positions] + [indices[pos] for pos in second_real_positions]
         dst_slots = real_positions + [pos + k for pos in second_real_positions]
-        batch_u8 = torch.stack([frames_u8[p_idx] for p_idx in all_photo_indices]).to(device, non_blocking=True)
+        batch_u8 = _stack_frames([frames_u8[p_idx] for p_idx in all_photo_indices], device)
         src_f32 = batch_u8.to(dtype=torch.float32) * (1.0 / 255.0)
-        c_arr = torch.tensor([corners_list[p_idx] for p_idx in all_photo_indices], device=device, dtype=torch.float32)
+        c_arr = torch.tensor([corners_list[i] for i in all_photo_indices], dtype=torch.float32).to(device, non_blocking=True)
         c_norm = c_arr * 2.0 - 1.0
         jitter = (torch.rand((len(all_photo_indices), 4, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * (
             2.0 * REAL_CORNER_JITTER
         )
         grids = _batched_homography_grids(c_norm + jitter, device)
         warped = F.grid_sample(src_f32, grids, mode="bilinear", padding_mode="zeros", align_corners=True).clamp(0.0, 1.0)
-        out[torch.tensor(dst_slots, device=device, dtype=torch.long)] = _light_real_augment(warped)
+        out[torch.tensor(dst_slots).to(device, non_blocking=True)] = _light_real_augment(warped)
     if scan_slots:
         _, _, _, base = _card_warp_constants(device)
         s_count = len(scan_slots)
-        s_u8 = torch.stack([t for _, t in scan_slots]).to(device, non_blocking=True)
+        s_u8 = _stack_frames([t for _, t in scan_slots], device)
         s_f32 = s_u8.to(dtype=torch.float32) * (1.0 / 255.0)
         # Light corner jitter on the matching scan so the real photo aligns to clean/near-clean reference scans.
         s_jitter = (torch.rand((s_count, 4, 2), device=device, dtype=torch.float32) * 2.0 - 1.0) * CORNER_JITTER
-        s_grids = _batched_homography_grids(base.unsqueeze(0) + s_jitter, device)
+        s_grids = _batched_homography_grids(base.unsqueeze(0) + s_jitter, device, scan=True)
         s_warped = F.grid_sample(s_f32, s_grids, mode="bilinear", padding_mode="border", align_corners=True).clamp(0.0, 1.0)
         s_warped = gpu_color_jitter(s_warped, contrast=0.1, saturation=0.1, hue=0.02, p=0.4)
-        out[torch.tensor([slot for slot, _ in scan_slots], device=device, dtype=torch.long)] = s_warped
+        out[torch.tensor([slot for slot, _ in scan_slots]).to(device, non_blocking=True)] = s_warped
     return out
 
 
@@ -787,9 +800,22 @@ def _photo_candidates(photos: Sequence[SetPhoto], faces: Sequence[PrintingFace])
     return kept, torch.tensor([row + row[:1] * (width - len(row)) for row in rows])
 
 
+def _gpu_utilization(index: int) -> int | None:
+    """Optional NVIDIA sample. A missing utility or unsupported counter must never stop a run."""
+    try:
+        result = subprocess.run(
+            ["nvidia-smi", "-i", str(index), "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3, check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return int(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs: int, batch_size: int,
               learning_rate: float, workers: int, device_name: str, cuda_device_index: int | None, seed: int,
-              resume: Path | None, recipe: str | None = None) -> dict[str, Any]:
+              resume: Path | None, recipe: str | None = None, early_stop: bool = False) -> dict[str, Any]:
     if epochs < 1 or batch_size < 8:
         raise ValueError("epochs must be positive and the batch at least 8 printings")
     torch.manual_seed(seed)
@@ -809,6 +835,8 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     if checkpoint is not None and recipe is not None and recipe != previous.get("recipe", "baseline"):
         raise ValueError("Cannot change the set recipe while resuming. Start a new run.")
     recipe = recipe or previous.get("recipe", "baseline")
+    if checkpoint is not None:
+        early_stop = previous.get("early_stop", False)
     hard_pairs = recipe in ("hard", "combined")
     independent = (previous.get("independent_calibration", False) if checkpoint is not None else
                    min(len(split.validation), len(split.calibration)) >= MIN_VALIDATION_FOR_SELECTION)
@@ -816,7 +844,8 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     val_evaluator = _ValidationEvaluator(data_root, selection, faces, workers)
     # At least two scans (one group) per batch, and the total still the batch asked for.
     real_pairs = min(REAL_PAIRS_PER_BATCH, len(photos), batch_size // 2 - 2)
-    emit("set_dataset", printings=len({face.printing_id for face in faces}), faces=len(faces),
+    early_stop = early_stop and val_evaluator.active
+    emit("set_dataset", early_stop=early_stop, printings=len({face.printing_id for face in faces}), faces=len(faces),
          artworks=len({face.illustration_id for face in faces}), labelled_photos=labelled_count, benchmark_excluded=split.excluded,
          training_photos=len(photos), validation_photos=len(val_evaluator.eligible), recipe=recipe,
          calibration_photos=len(split.calibration) if independent else 0, **excluded)
@@ -862,8 +891,9 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
               "real_photo_pairs_per_batch": real_pairs, "group_cap": GROUP_CAP,
               "validation_photos": len(val_evaluator.eligible), "recipe": recipe,
               "independent_calibration": independent, "calibration_photos": len(split.calibration) if independent else 0,
-              "selection_metric": "real_validation" if val_evaluator.active else "train_loss"}
+              "early_stop": early_stop, "selection_metric": "real_validation" if val_evaluator.active else "train_loss"}
     start_epoch, best_loss, best_val_score = 0, math.inf, -math.inf
+    best_epoch = 0
     if checkpoint is not None:
         if checkpoint.get("config", {}).get("split_fingerprint") != split.fingerprint:
             raise ValueError("Camera split changed or checkpoint predates grouped validation. Start a new set run.")
@@ -879,6 +909,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         scheduler.load_state_dict(checkpoint["scheduler_state"])
         start_epoch, best_loss = int(checkpoint["completed_epoch"]), float(checkpoint["best_loss"])
         best_val_score = float(checkpoint.get("best_val_score", -math.inf))
+        best_epoch = int(checkpoint.get("best_epoch", start_epoch))
         # Fresh randomness for the remaining epochs, not a replay of epoch 1's batches and augmentations.
         torch.manual_seed(seed + start_epoch)
         random.seed(seed + start_epoch)
@@ -909,24 +940,36 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     def save(path: Path, epoch: int) -> None:
         temporary = path.with_suffix(".tmp")
         torch.save({"set_schema_version": SET_SCHEMA_VERSION, "config": config, "completed_epoch": epoch,
-                    "best_loss": best_loss, "best_val_score": best_val_score, "model_state": model.state_dict(),
+                    "best_epoch": best_epoch, "best_loss": best_loss, "best_val_score": best_val_score,
+                    "model_state": model.state_dict(),
                     "head_state": head.state_dict(), "optimizer_state": optimizer.state_dict(),
                     "scheduler_state": scheduler.state_dict()}, temporary)
         temporary.replace(path)
 
+    def plateau(epoch: int) -> bool:
+        return early_stop and 12 <= epoch < epochs and epoch - best_epoch >= 5
+
+    timer = TrainingTimer(epochs)
     for epoch in range(start_epoch + 1, epochs + 1):
+        if plateau(epoch - 1):
+            # A restart between saving the plateau checkpoint and advancing the Toolbox stage.
+            emit("set_early_stopped", completed_epoch=epoch - 1, best_epoch=best_epoch)
+            break
         if epoch > start_epoch + 1:
             sampler.plan_epoch(seed + epoch - 1)
+        timer.begin(epoch)
         started, batches = time.monotonic(), 0
         running_loss = torch.zeros((), device=device)
         reported = started
         model.train()
         head.train()
+        waiting = time.monotonic()
+        loader_seconds = 0.0
         for scans_u8_cpu, labels_cpu in loader:
+            loader_seconds += time.monotonic() - waiting
             max_k = max(face_art_len_cpu[idx] for idx in labels_cpu.tolist())
             scans_u8 = scans_u8_cpu.to(device, non_blocking=True)
-            scan_views_f32 = _gpu_scan_pair_views(scans_u8)
-            scans = degrade(scan_views_f32)
+            scans = degrade(_gpu_scan_pair_views(scans_u8))
             if hard_pairs and random.random() < 0.5:
                 # Simulate a small card in a distant phone frame. Preserve one full-resolution view per pair.
                 first, second = scans.chunk(2)
@@ -954,7 +997,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
                 embeddings = model(batch_images)
             embeddings_f32 = embeddings.float()
             if photo_indices_list is not None:
-                photo_indices_gpu = torch.tensor(photo_indices_list, dtype=torch.long, device=device)
+                photo_indices_gpu = torch.tensor(photo_indices_list, dtype=torch.long).to(device, non_blocking=True)
                 labels = torch.cat((labels, _real_targets(embeddings_f32[labels.shape[0]:].detach(),
                                                           photo_candidates[photo_indices_gpu],
                                                           head.weight.detach())))
@@ -979,10 +1022,15 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             running_loss = running_loss + loss.detach()
             batches += 1
             # An epoch is thousands of batches (the first also caches every reference image): say it's moving.
-            if time.monotonic() - reported >= 10:
+            if batches == 1 or time.monotonic() - reported >= 10:
                 reported = time.monotonic()
                 emit("set_training_progress", epoch=epoch, epochs=epochs, batch=batches, batches=len(loader),
-                     loss=float(running_loss.item()) / batches)
+                     loss=float(running_loss.item()) / batches, **timer.progress(batches, len(loader)))
+            if batches == 100 and device.type == "cuda":
+                # Sample once per epoch, after warmup. No dependency on a Python NVML package.
+                emit("set_gpu_sample", epoch=epoch, utilization_percent=_gpu_utilization(device.index),
+                     peak_allocated_mib=round(torch.cuda.max_memory_allocated(device) / 2**20))
+            waiting = time.monotonic()
         scheduler.step()
         epoch_loss = float(running_loss.item()) / max(1, batches)
         if not math.isfinite(epoch_loss):
@@ -1001,12 +1049,18 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             val_fields = {"val_top1": round(val_top1, 4), "val_margin": round(val_margin, 4)}
         else:
             improved = loss_improved
+        if improved:
+            best_epoch = epoch
         last_path = output / "last.pt"
         save(last_path, epoch)
         if improved:
             hardlink_or_copy(last_path, output / "best.pt")
         emit("set_epoch_completed", epoch=epoch, epochs=epochs, loss=epoch_loss,
-             elapsed_seconds=round(time.monotonic() - started, 1), **val_fields)
+             elapsed_seconds=round(time.monotonic() - started, 1), loader_wait_seconds=round(loader_seconds, 2),
+             **val_fields, **timer.finish())
+        if plateau(epoch):
+            emit("set_early_stopped", completed_epoch=epoch, best_epoch=best_epoch)
+            break
     return {"model_version": model_version, "best_loss": best_loss}
 
 

@@ -25,7 +25,7 @@ import { finishLabel, type SheetValues } from '@/components/card-sheet';
 import { Icon } from '@/components/icon';
 import { CardImage } from '@/components/card-visuals';
 import { isSharedList } from '@/components/share-file';
-import { showToast } from '@/components/toast';
+import { showToast, showUndo } from '@/components/toast';
 import { Backdrop, Button, Chip, EmptyState } from '@/components/ui';
 import { colors, fonts, radius, type } from '@/theme';
 
@@ -120,7 +120,7 @@ export default function ImportScreen() {
       remove: () => {
         const index = lines!.indexOf(item);
         setLines((current) => current!.filter((l) => l !== item));
-        showToast({
+        showUndo('/import', 'Undo removal', {
           message: `Removed ${card.name}`,
           undo: () => setLines((current) => [...current!.slice(0, index), item, ...current!.slice(index)]),
         });

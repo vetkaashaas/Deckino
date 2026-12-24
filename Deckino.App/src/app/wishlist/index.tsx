@@ -8,7 +8,7 @@ import { countCards } from '@/api/decks';
 import { changeWishlist, undoWishlist, useWishlist, wantedPrice, wishlistValue, type WishlistChange, type WishlistEntry } from '@/api/wishlist';
 import { CardImage, CardName, formatPrice, SetSymbol } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import { Backdrop, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
@@ -60,7 +60,7 @@ function Wanted({ list, refetch }: { list: WishlistEntry[]; refetch: () => Promi
     });
     if (removed) {
       setSelected(null);
-      showToast({ message: `Removed ${cardCount(chosenCount)}`, undo: () => void attempt(() => undoWishlist(applied)) });
+      showUndo('/wishlist', 'Undo removal', { message: `Removed ${cardCount(chosenCount)}`, undo: () => void attempt(() => undoWishlist(applied)) });
     }
   }
 

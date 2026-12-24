@@ -1,0 +1,63 @@
+appId: com.deckino.app.preview
+name: Clear tray, restore from the camera, dismiss and expire
+env:
+  API: http://localhost:5890 # the E2E API as this PC sees it (the emulator reaches it at 10.0.2.2)
+---
+- runScript: scripts/binder-user.js
+- launchApp:
+    clearState: true
+    permissions:
+      camera: allow
+- extendedWaitUntil:
+    visible: "Every card, one scan away"
+    timeout: 30000
+- tapOn: "Look around first"
+
+- openLink: deckino://e2e-scan?id=${output.bolt}
+- extendedWaitUntil:
+    visible: "View 1 card"
+    timeout: 15000
+- tapOn:
+    text: "View 1 card"
+    waitToSettleTimeoutMs: 500
+- tapOn: "Clear"
+- extendedWaitUntil:
+    visible:
+      id: header-undo
+    timeout: 5000
+- takeScreenshot: undo-camera
+- tapOn:
+    id: header-undo
+    waitToSettleTimeoutMs: 500
+- extendedWaitUntil:
+    visible: "View 1 card"
+    timeout: 5000
+- tapOn:
+    text: "View 1 card"
+    waitToSettleTimeoutMs: 500
+- tapOn: "Clear"
+- tapOn:
+    id: header-dismiss
+    waitToSettleTimeoutMs: 500
+- extendedWaitUntil:
+    notVisible:
+      id: header-undo
+    timeout: 2000
+- assertNotVisible: "View 1 card"
+- openLink: deckino://e2e-scan?id=${output.forest}
+- extendedWaitUntil:
+    visible: "View 1 card"
+    timeout: 10000
+- tapOn:
+    text: "View 1 card"
+    waitToSettleTimeoutMs: 500
+- tapOn: "Clear"
+- extendedWaitUntil:
+    visible:
+      id: header-undo
+    timeout: 5000
+- extendedWaitUntil:
+    notVisible:
+      id: header-undo
+    timeout: 10500
+- takeScreenshot: undo-expired

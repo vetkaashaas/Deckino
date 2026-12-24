@@ -1,0 +1,19 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.deckino'
+version = '1.0.0'
+
+android {
+  namespace "com.deckino.scanrefresh"
+  buildFeatures {
+    buildConfig true
+  }
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+    buildConfigField "boolean", "SCAN_PERF", providers.gradleProperty("deckinoScanPerf").getOrElse("false").toBoolean().toString()
+  }
+}

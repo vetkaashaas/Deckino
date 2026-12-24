@@ -1,13 +1,15 @@
+import { useEffect, useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import Animated, { FadeIn, ZoomIn } from 'react-native-reanimated';
 
 import { cardCount } from '@/api/binders';
 import { useSignedIn } from '@/api/session';
-import { CardImage } from '@/components/card-visuals';
+import { usePreferences } from '@/preferences';
+import { CardImage, formatPrice } from '@/components/card-visuals';
 import { Icon } from '@/components/icon';
 import { Button } from '@/components/ui';
-import { stepLast, trayCount, useSavingTray, useTray, useWaitingCards } from '@/scan/tray';
+import { stepLast, trayCount, traySummary, useSavingTray, useTray, useWaitingCards } from '@/scan/tray';
 import { colors, fonts, radius } from '@/theme';
 
 /**
@@ -38,21 +40,52 @@ export function TrayButton() {
  */
 export function TrayBar() {
   const waiting = useWaitingCards();
+  const tray = useTray();
+  const preferences = usePreferences();
+  const { count, cents, unpriced } = traySummary(tray, preferences);
   // The note floats above the bar, so the scanner's guide doesn't move when it comes and goes.
   return (
     <View>
-      {waiting.length > 0 ? (
-        <Animated.View entering={FadeIn} style={styles.waiting}>
-          <Icon name="wifi_off" size={16} tintColor={colors.textMuted} />
-          <Text style={styles.waitingLabel}>{cardCount(waiting.length)} waiting for a connection</Text>
-        </Animated.View>
-      ) : null}
-      <TrayCards />
+      <View collapsable={false} style={styles.summary} pointerEvents="none">
+        {waiting.length > 0 ? (
+          <Animated.View entering={FadeIn} style={styles.waiting}>
+            <Icon name="wifi_off" size={16} tintColor={colors.textMuted} />
+            <Text style={styles.waitingLabel}>{cardCount(waiting.length)} waiting for a connection</Text>
+          </Animated.View>
+        ) : null}
+        {count > 0 && (
+          <View style={styles.total}>
+            <Text style={styles.caption}>{unpriced ? 'Priced cards' : 'Tray value'}</Text>
+            <TrayValue key={preferences.currency} cents={count === unpriced ? null : cents} currency={preferences.currency} />
+          </View>
+        )}
+      </View>
+      <View collapsable={false} pointerEvents="box-none">
+        <TrayCards count={count} />
+      </View>
     </View>
   );
 }
 
-function TrayCards() {
+// Keep the brief count-up local. No frame updates on the camera screen or the thumbnail list.
+function TrayValue({ cents, currency }: { cents: number | null; currency: 'usd' | 'eur' }) {
+  const [shown, setShown] = useState(cents ?? 0);
+  useEffect(() => {
+    if (cents === null || cents === shown) return;
+    const start = Date.now();
+    const timer = setInterval(() => {
+      const t = Math.min(1, Math.max(0, Date.now() - start) / 360);
+      setShown(Math.round(cents + (shown - cents) * (1 - t) ** 3));
+      if (t === 1) clearInterval(timer);
+    }, 32);
+    return () => clearInterval(timer);
+    // Start from the visible value only when the target changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cents]);
+  return <Text style={styles.amount}>{formatPrice(cents === null ? null : shown / 100, currency)}</Text>;
+}
+
+function TrayCards({ count }: { count: number }) {
   const router = useRouter();
   const tray = useTray();
   if (tray.length === 0) return null;
@@ -63,7 +96,7 @@ function TrayCards() {
       <Pressable
         onPress={() => router.push('/tray')}
         accessibilityRole="button"
-        accessibilityLabel={`Scanned cards: ${cardCount(trayCount(tray))}. Last: ${last.printing.name}${last.copies > 1 ? ` ×${last.copies}` : ''}`}
+        accessibilityLabel={`Scanned cards: ${cardCount(count)}. Last: ${last.printing.name}${last.copies > 1 ? ` ×${last.copies}` : ''}`}
         style={[styles.stack, { width: THUMB + STEP * (recent.length - 1) }]}
       >
         {recent.map((card, index) => (
@@ -109,7 +142,7 @@ function TrayCards() {
         >
           <Icon name="visibility" size={18} tintColor={colors.text} />
           <Text style={[styles.label, styles.shrink]} numberOfLines={1} adjustsFontSizeToFit>
-            View {cardCount(trayCount(tray))}
+            View {cardCount(count)}
           </Text>
         </Pressable>
       </View>
@@ -117,14 +150,20 @@ function TrayCards() {
   );
 }
 
-const THUMB = 34;
-const STEP = 14; // each newer thumbnail sits this far right (TRAY_THUMB in the scanner)
+const THUMB = 42;
+const STEP = 22;
+export const TRAY_THUMB = {
+  left: 16 + 9 + THUMB / 2,
+  fromBottom: 12 + 9 + THUMB * 44 / 63,
+  width: THUMB,
+  step: STEP,
+};
 
 const styles = StyleSheet.create({
   bar: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
     padding: 8,
     borderRadius: radius.lg,
     backgroundColor: colors.glass,
@@ -155,19 +194,28 @@ const styles = StyleSheet.create({
     maxWidth: '100%',
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 5,
     minHeight: 44,
-    paddingHorizontal: 16,
+    paddingHorizontal: 8,
     borderRadius: radius.pill,
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.glassBorder,
   },
-  waiting: {
+  caption: { color: colors.textMuted, fontFamily: fonts.body, fontSize: 13 },
+  amount: { color: colors.text, fontFamily: fonts.heading, fontSize: 19, fontWeight: '600' },
+  total: {
+    flexDirection: 'row', alignItems: 'center', gap: 9, borderRadius: radius.pill,
+    paddingHorizontal: 14, paddingVertical: 7, backgroundColor: colors.glass, borderWidth: 1, borderColor: colors.glassBorder,
+  },
+  summary: {
+    alignItems: 'flex-end', gap: 6,
     position: 'absolute',
-    left: 0,
+    right: 0,
     bottom: '100%',
-    marginBottom: 10,
+    marginBottom: 9,
+  },
+  waiting: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
@@ -181,7 +229,7 @@ const styles = StyleSheet.create({
   waitingLabel: { fontFamily: fonts.body, fontSize: 14, color: colors.textMuted },
   flex: { flex: 1 },
   shrink: { flexShrink: 1 },
-  label: { fontFamily: fonts.body, fontSize: 16, fontWeight: '600', color: colors.text },
+  label: { fontFamily: fonts.body, fontSize: 15, fontWeight: '600', color: colors.text },
   pressed: { opacity: 0.8 },
   disabled: { opacity: 0.35 },
 });

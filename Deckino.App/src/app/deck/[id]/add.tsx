@@ -2,7 +2,7 @@ import { useLocalSearchParams } from 'expo-router';
 
 import { changeDeck, putEntry, takeEntry } from '@/api/decks';
 import { CardSearch } from '@/components/card-search';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 
 // Add to a deck by name: one copy into the main deck each tap.
 export default function AddToDeckScreen() {
@@ -13,7 +13,7 @@ export default function AddToDeckScreen() {
       onAdd={async (card, finish) => {
         const entry = { scryfallId: card.id, quantity: 1, finish };
         await changeDeck(id, (cards) => ({ cards: { ...cards, mainboard: putEntry(cards.mainboard, entry) } }));
-        showToast({
+        showUndo(`/deck/${id}/add`, 'Undo', {
           message: `Added ${card.name}`,
           undo: () =>
             void attempt(() => changeDeck(id, (cards) => ({ cards: { ...cards, mainboard: takeEntry(cards.mainboard, entry) } }))),

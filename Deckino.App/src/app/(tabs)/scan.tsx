@@ -30,6 +30,7 @@ import {
 } from 'react-native-vision-camera';
 import { useResizer } from 'react-native-vision-camera-resizer';
 import { createSynchronizable, runOnJS } from 'react-native-worklets';
+import { profileScans, profileWindow, recordScanMetric, useScannerRefresh } from '../../../modules/scan-refresh';
 
 import { DebugHud, type HudStats } from '@/components/debug-hud';
 import {
@@ -37,14 +38,17 @@ import {
   type OverlayPoint,
 } from '@/components/extraction-overlay';
 import { Icon } from '@/components/icon';
-import { FlyingCard, ScanHint, ScanToast, ValuableFlash } from '@/components/scan-feedback';
+import { type CardSpot, FlyingCard, ScanHint, ScanToast } from '@/components/scan-feedback';
 import { guideWidth, type GuideArea, type ScanTone } from '@/components/scan-frame';
 import { ScannerSettingsSheet } from '@/components/scanner-settings-sheet';
-import { TrayBar } from '@/components/tray-bar';
+import { ScanCelebration, type ScanFlash } from '@/components/scan-celebration';
+import { HeaderUndo, useHeaderUndo } from '@/components/toast';
+import { alertTier, type AlertTier } from '@/scan/feedback';
+import { TRAY_THUMB, TrayBar } from '@/components/tray-bar';
 import { setE2ELock, useE2ELock } from '@/scan/e2e-lock';
 import { formatPrice } from '@/components/card-visuals';
 import { Avatar } from '@/components/ui';
-import { preloadScan, scanToTray, trayPrice, useTray, type TrayCard } from '@/scan/tray';
+import { preloadScan, scanToTray, takePreview, trayPrice, useTray, type TrayCard } from '@/scan/tray';
 import { createVisitTracker } from '@/scan/visit-tracker';
 import { colors, gradients, radius } from '@/theme';
 import {
@@ -74,7 +78,7 @@ import type { RgbImage } from '@/recognition/artwork/recognition-crop';
 import { identify, type TitleFallback } from '@/recognition/identify';
 import { useTrainingUploadSettings } from '@/api/app-config';
 import { useSignedIn } from '@/api/session';
-import { debugTools, getPreferences, setPreferences, usePreferences } from '@/preferences';
+import { debugTools, setPreferences, usePreferences } from '@/preferences';
 import { downloadedModel, useModelUpdateStatus } from '@/scan/model-store';
 import {
   captureFailingFrameInfo,
@@ -239,9 +243,6 @@ let askedThisRun = false;
 const LOGO_IN_GUIDE = 0.34;
 /** How long the pill naming an added card stays once the card is out of view. */
 const ADDED_PILL_MS = 1500;
-/** Where an added card flies to: the centre of the tray bar's first thumbnail (tray-bar.tsx), measured from the
- * bottom controls' left and bottom edges; the newest of the three shown sits `step` right of the one before. */
-const TRAY_THUMB = { left: 42, fromBottom: 47, width: 34, step: 14 };
 /** A card in view that isn't recognized after this long gets a refocus on it, at most once per REFOCUS_EVERY_MS. */
 const REFOCUS_AFTER_MS = 1000;
 const REFOCUS_EVERY_MS = 2000;
@@ -319,14 +320,14 @@ export default function ScanScreen() {
   const showHud = debugTools && preferences.debugHud;
   // Timings and scores are kept in state only while the HUD shows them: otherwise each frame would re-render the screen.
   const showHudRef = useRef(showHud);
-  showHudRef.current = showHud;
+  useEffect(() => { showHudRef.current = showHud; }, [showHud]);
   const showCornerLabels = debugTools && preferences.debugCornerLabels;
   // High accuracy: the corner refiner runs on each frame sent to recognition (two small
   // model runs). Off, recognition uses the extractor's corners as they are.
   const highAccuracy = !debugTools || preferences.highAccuracy;
   const modelUpdateStatus = useModelUpdateStatus();
   const highAccuracyRef = useRef(highAccuracy);
-  highAccuracyRef.current = highAccuracy;
+  useEffect(() => { highAccuracyRef.current = highAccuracy; }, [highAccuracy]);
   const [refineMs, setRefineMs] = useState<number | null>(null);
   const [refinerError, setRefinerError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -362,76 +363,97 @@ export default function ScanScreen() {
   // A chime and a buzz for each card added.
   // expo-audio's default mode mixes with other apps' audio and respects iOS silent mode.
   const chime = useAudioPlayer(require('../../../assets/sounds/card-identified.wav'));
-  // And a fancier one, a strong buzz and a gold flash once the price shows a card is worth the alert (Profile).
-  const jackpot = useAudioPlayer(require('../../../assets/sounds/card-valuable.wav'));
-  const celebrate = () => {
+  const gold = useAudioPlayer(require('../../../assets/sounds/card-valuable.wav'));
+  const burst = useAudioPlayer(require('../../../assets/sounds/card-starburst.wav'));
+  const nova = useAudioPlayer(require('../../../assets/sounds/card-supernova.wav'));
+  const [flying, setFlying] = useState<{ key: string; uri: string | null; preview: string | null; spot: CardSpot } | null>(null);
+  const [flash, setFlash] = useState<ScanFlash | null>(null);
+  useScannerRefresh(cameraOn, flash !== null);
+  useEffect(() => {
+    if (profileScans && flash && cameraOn) profileWindow(flash.tier, flash.tier === 3 ? 1670 : flash.tier === 2 ? 1280 : 1200);
+  }, [cameraOn, flash]);
+  useEffect(() => {
+    if (!flash || !cameraOn) return;
+    const player = flash.tier === 3 ? nova : flash.tier === 2 ? burst : gold;
+    let active = true;
     if (scanSound) {
-      jackpot.seekTo(0);
-      jackpot.play();
+      chime.pause();
+      void player.seekTo(0).then(() => { if (active) player.play(); }).catch(error => console.warn('scan sound', error));
     }
-    if (haptics) {
-      for (const delay of [0, 120, 240]) {
-        setTimeout(() => void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy), delay);
-      }
-    }
-  };
-  const announce = () => {
-    if (scanSound) {
-      chime.seekTo(0);
-      chime.play();
-    }
-    if (haptics) void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-  };
+    const beats = flash.tier === 3 ? [0, 100, 260] : flash.tier === 2 ? [0, 140] : [0];
+    const timers = haptics ? beats.map(delay => setTimeout(() => {
+      void Haptics.impactAsync(flash.tier === 1 ? Haptics.ImpactFeedbackStyle.Medium : Haptics.ImpactFeedbackStyle.Heavy);
+    }, delay)) : [];
+    // Reduced Motion can finish animations immediately. Let the sound and haptics finish independently.
+    const end = setTimeout(() => setFlash(current => current === flash ? null : current),
+      flash.tier === 3 ? 1850 : flash.tier === 2 ? 1400 : 1200);
+    return () => {
+      active = false;
+      clearTimeout(end);
+      timers.forEach(clearTimeout);
+      if (scanSound) player.pause();
+    };
+  }, [flash, cameraOn, haptics, scanSound, chime, gold, burst, nova]);
+  useEffect(() => {
+    if (cameraOn) return () => { setFlash(null); setFlying(null); };
+  }, [cameraOn]);
   // Each card goes in the tray once per visit (src/scan/visit-tracker.ts). It is named (pill, chime) as soon as it is
   // recognized, which needs no signal, and joins the tray once the API has sent its printing: the price, picture and
   // set. Offline it waits for the connection to come back (src/scan/tray.ts).
   const [visit] = useState(createVisitTracker);
   const [visitNote, setVisitNote] = useState(visit.note);
   const [named, setNamed] = useState<{ oracleId: string; name: string } | null>(null);
-  // The visit tracker hears every analysed frame and lock straight from the scan loops (drainJobs, drainRecognition);
-  // only a card to add comes through state, so frames that change nothing don't re-render the screen.
-  const [addition, setAddition] = useState<{
-    card: Parameters<typeof scanToTray>[0];
-    frame?: Parameters<typeof scanToTray>[1];
-  } | null>(null);
-  useEffect(() => {
-    if (addition === null) return;
-    setNamed({ oracleId: addition.card.oracleId, name: addition.card.name });
-    announce();
-    if (timeline) timeline.named ??= Date.now();
-    void scanToTray(addition.card, addition.frame);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addition]);
+  // Never retain the recognition frame in React state. It belongs only to this lookup.
+  const announce = useCallback(() => {
+    if (!cameraOn) return;
+    if (scanSound) {
+      chime.seekTo(0);
+      chime.play();
+    }
+    if (haptics) void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+  }, [cameraOn, scanSound, chime, haptics]);
   // A card joining the tray (from the camera, or deckino://e2e-scan) flies into it. Only a new card: + and an undone
   // removal don't (tray keys only grow), nor one that joined once the signal came back.
   const tray = useTray();
   // The card in view: the camera's lock, or in dev and E2E builds the one deckino://e2e-scan sent.
   const e2eLock = useE2ELock();
   const [added, setAdded] = useState<TrayCard | null>(null);
-  const [flying, setFlying] = useState<TrayCard | null>(null);
-  // The key of the last card added when it was worth the valuable-card alert; `flash` while the screen glows for it.
-  const [valuableKey, setValuableKey] = useState<string | null>(null);
-  const [flash, setFlash] = useState<string | null>(null);
+  const [tier, setTier] = useState<AlertTier>(0);
   const newestKey = useRef(Number(tray.at(-1)?.key ?? -1));
   useEffect(() => {
-    const fresh = tray.filter((card) => Number(card.key) > newestKey.current);
-    if (fresh.length === 0) return;
-    newestKey.current = Number(fresh.at(-1)!.key);
-    const last = fresh.filter((card) => !card.late).at(-1);
-    if (last === undefined) return;
+    const newest = tray.at(-1);
+    if (!newest || Number(newest.key) <= newestKey.current) return;
+    const previous = newestKey.current;
+    newestKey.current = Number(newest.key);
+    let i = tray.length - 1;
+    while (i >= 0 && tray[i].late && Number(tray[i].key) > previous) i--;
+    const last = tray[i];
+    if (!last || Number(last.key) <= previous) return;
     setAdded(last);
-    setFlying(last);
-    const { valuableAt } = preferences;
-    const price = trayPrice(last, preferences);
-    if (valuableAt !== null && price !== null && price >= valuableAt) {
-      setValuableKey(last.key);
-      // A lookup that finishes after the tab was left (or the app went away) doesn't sound or flash elsewhere.
-      if (isFocused && appActive) {
-        setFlash(last.key);
-        celebrate();
+    const preview = takePreview(last.key);
+    const level = alertTier(trayPrice(last, preferences), preferences.alertsEnabled ? preferences.alertPrices : null);
+    setTier(level);
+    if (cameraOn) {
+      if (profileScans) {
+        const now = Date.now();
+        recordScanMetric(`scan tier=${level} lookupMs=${timeline?.named ? now - timeline.named : 'unknown'} toTrayMs=${timeline ? now - timeline.start : 'unknown'}`);
+        if (level === 0) profileWindow(0, 500);
       }
-    } else {
-      setValuableKey(null);
+      const detected = overlayPoints && overlayPoints.length === 4 && overlayPoints.every(p => Number.isFinite(p.x) && Number.isFinite(p.y))
+        ? {
+            x: overlayPoints.reduce((sum, p) => sum + p.x, 0) / 4,
+            y: overlayPoints.reduce((sum, p) => sum + p.y, 0) / 4,
+            width: Math.hypot(overlayPoints[1].x - overlayPoints[0].x, overlayPoints[1].y - overlayPoints[0].y),
+            angle: Math.atan2(overlayPoints[1].y - overlayPoints[0].y, overlayPoints[1].x - overlayPoints[0].x),
+          }
+        : null;
+      const spot = detected && detected.width > 30 ? detected : {
+        x: viewSize.width / 2,
+        y: guideArea ? guideArea.y + guideArea.height / 2 : viewSize.height / 2,
+        width: Math.max(1, guideArea ? guideWidth(guideArea) : viewSize.width * .72),
+      };
+      setFlying({ key: last.key, uri: last.printing.smallImage ?? last.printing.image, preview, spot });
+      setFlash(level ? { key: last.key, tier: level, spot } : null);
     }
     const t = timeline;
     if (t && t.added === undefined) {
@@ -488,10 +510,13 @@ export default function ScanScreen() {
   const trainingSettings = useTrainingUploadSettings();
   const [uploadStatus, setUploadStatus] = useState('training uploads: none yet');
   const uploadEnabledRef = useRef(uploadEnabled);
-  uploadEnabledRef.current = uploadEnabled;
+  useEffect(() => { uploadEnabledRef.current = uploadEnabled; }, [uploadEnabled]);
   const trainingSettingsRef = useRef(trainingSettings);
-  trainingSettingsRef.current = trainingSettings;
-  const [offerTrainingCapture] = useState(() => createTrainingUploader(setUploadStatus, () => trainingSettingsRef.current));
+  useEffect(() => { trainingSettingsRef.current = trainingSettings; }, [trainingSettings]);
+  const offerTrainingCapture = useRef<ReturnType<typeof createTrainingUploader> | null>(null);
+  useEffect(() => {
+    offerTrainingCapture.current = createTrainingUploader(setUploadStatus, () => trainingSettingsRef.current);
+  }, []);
   const recognizerRef = useRef<ArtworkRecognizer | null>(null);
   // The card-name reader for frames the artwork model is unsure of; scanning works without it.
   const titleRef = useRef<TitleFallback | null>(null);
@@ -573,6 +598,9 @@ export default function ScanScreen() {
 
   const firstFrameLogged = useRef(false);
   const applyHud = useCallback((stats: HudStats) => {
+    if (profileScans) {
+      recordScanMetric(`cameraFps=${stats.cameraFps.toFixed(1)} analysisFps=${stats.analysisFps.toFixed(1)} resizeMs=${stats.latencyMs.toFixed(1)}`);
+    }
     if (!firstFrameLogged.current) {
       firstFrameLogged.current = true;
       console.log(`camera: first analysed frame ${stats.width}x${stats.height}`);
@@ -803,7 +831,7 @@ export default function ScanScreen() {
     setOverlayPoints(mapCornersToView(pending.corners, pending.job));
   }, [mapCornersToView, viewSize.height, viewSize.width]);
 
-  const drainRecognition = useCallback(async () => {
+  const drainRecognition = useCallback(async function drainRecognition() {
     if (recognitionBusyRef.current) {
       return;
     }
@@ -872,13 +900,12 @@ export default function ScanScreen() {
         if (lockState.status === 'locked') {
           const { oracleId, cardName: name, illustrationId } = lockState.guess;
           if (visit.locked(oracleId, Date.now())) {
-            setAddition({
-              card: { oracleId, name, illustrationId },
-              frame:
-                getPreferences().setIdentification && guess !== null && guess.oracleId === oracleId
-                  ? { image, corners }
-                  : undefined,
-            });
+            setNamed({ oracleId, name });
+            setFlash(null);
+            announce();
+            if (timeline) timeline.named ??= Date.now();
+            void scanToTray({ oracleId, name, illustrationId },
+              guess?.oracleId === oracleId ? { image, corners } : undefined);
           }
           setVisitNote(visit.note);
         }
@@ -904,7 +931,7 @@ export default function ScanScreen() {
             t.titleMs += identified.titleMs;
           }
         }
-        console.debug(
+        if (showHudRef.current) console.debug(
           `artwork ${decision.candidate.name} ${decision.score.toFixed(2)}${decision.rejected ? ' no match' : ''}${identified.titleText === null ? '' : ` · title "${identified.titleText}" ${identified.titleMs} ms → ${guess === null ? 'no match' : `${guess.cardName} (${identified.method})`}`} · ${refinedIn === null ? 'no refine' : `${refinedIn} refine`} / ${recognized.timings.prepareMs} prepare / ${recognized.timings.inferMs} infer ms · ${done - job.capturedAt} ms after capture · ${lockState.status}`,
         );
         // Locked cards and unidentified card-shaped frames feed the Toolbox review queues.
@@ -915,7 +942,7 @@ export default function ScanScreen() {
             lockState.status === 'locked' && guess !== null && guess.oracleId === lockState.guess.oracleId
               ? lockState.guess.oracleId
               : null;
-          offerTrainingCapture(
+          offerTrainingCapture.current?.(
             job.corners,
             // Every frame the artwork model was unsure of is worth sending, title match or not, as before the reader:
             // a flickering title match must not reset the uploader's still-frame streak.
@@ -948,9 +975,9 @@ export default function ScanScreen() {
         void drainRecognition();
       }
     }
-  }, [syncWorkletGates, visit]);
+  }, [syncWorkletGates, visit, announce]);
 
-  const drainJobs = useCallback(async () => {
+  const drainJobs = useCallback(async function drainJobs() {
     if (busyRef.current) {
       return;
     }
@@ -991,7 +1018,7 @@ export default function ScanScreen() {
           t.extractMs += done - started;
           t.waitMs += started - job.capturedAt;
         }
-        console.debug(
+        if (showHudRef.current) console.debug(
           `extract ${result.timings.resizeMs.toFixed(0)} resize / ${result.timings.inferMs} infer / ${result.timings.decodeMs.toFixed(0)} decode ms · queued ${started - job.capturedAt} ms · ${result.accepted ? 'card' : (result.rejectionReason ?? 'no card')}`,
         );
         if (result.corners === null) {
@@ -1462,6 +1489,7 @@ export default function ScanScreen() {
       <ExtractionOverlay
         points={overlayPoints}
         tone={tone}
+        highlight={flash?.tier}
         rest={guideArea && { x: viewSize.width / 2, y: guideArea.y + guideArea.height / 2, width: guideWidth(guideArea) * LOGO_IN_GUIDE }}
         showLabels={showCornerLabels}
       />
@@ -1486,12 +1514,7 @@ export default function ScanScreen() {
               </Pressable>
             ) : null}
           </View>
-          <Image
-            source={require('../../../assets/images/brand/logo-white.svg')}
-            style={styles.logo}
-            contentFit="contain"
-            accessibilityLabel="Deckino"
-          />
+          <ScannerTitle />
           <View style={[styles.topBarSide, styles.topBarEnd]}>
             <Avatar />
           </View>
@@ -1501,12 +1524,14 @@ export default function ScanScreen() {
             <DebugHud stats={hudStats} />
           </View>
         ) : null}
-        <View style={styles.message} pointerEvents="box-none">
+        {/* Keep exiting hints and entering tray controls in separate native parents.
+            Flattening them together can invalidate Fabric's insertion index on the first scan. */}
+        <View collapsable={false} style={styles.message} pointerEvents="box-none">
           {pill ? (
             <ScanToast
               name={pill.name}
               detail={pillCard && formatPrice(trayPrice(pillCard, preferences), currency)}
-              valuable={pillCard !== null && pillCard.key === valuableKey}
+              tier={pillCard ? tier : 0}
               onPress={pillCard ? () => router.push(`/card/${pillCard.printing.id}`) : undefined}
             />
           ) : hint !== null ? (
@@ -1527,6 +1552,7 @@ export default function ScanScreen() {
         />
         <View
           style={styles.bottom}
+          collapsable={false}
           pointerEvents="box-none"
           onLayout={({ nativeEvent: { layout } }) => setBottomEdge(layout.y + layout.height)}
         >
@@ -1535,23 +1561,20 @@ export default function ScanScreen() {
       </SafeAreaView>
       {flying && guideArea && bottomEdge !== null ? (
         <FlyingCard
-          key={flying.key}
-          uri={flying.printing.image ?? flying.printing.smallImage}
-          placeholder={flying.printing.smallImage}
-          valuable={flying.key === valuableKey}
-          from={{ x: viewSize.width / 2, y: guideArea.y + guideArea.height / 2, width: guideWidth(guideArea) }}
+          key={`flight-${flying.key}`}
+          uri={flying.uri}
+          preview={flying.preview}
+          valuable={tier > 0}
+          from={flying.spot}
           to={{
             x: TRAY_THUMB.left + TRAY_THUMB.step * (Math.min(tray.length, 3) - 1),
             y: bottomEdge - TRAY_THUMB.fromBottom,
             width: TRAY_THUMB.width,
           }}
-          onDone={() => setFlying(null)}
+          onDone={() => setFlying(current => current?.key === flying.key ? null : current)}
         />
       ) : null}
-      {flash !== null ? (
-        // Only its own flash: the end of one can reach JS after the next valuable card started another.
-        <ValuableFlash key={flash} onDone={() => setFlash((current) => (current === flash ? null : current))} />
-      ) : null}
+      {cameraOn && preferences.alertsEnabled && <ScanCelebration flash={flash} />}
       <ScannerSettingsSheet
         isPresented={settingsOpen}
         onDismiss={() => setSettingsOpen(false)}
@@ -1573,6 +1596,22 @@ export default function ScanScreen() {
           ...(uploadEnabled ? [uploadStatus] : []),
         ]}
       />
+    </View>
+  );
+}
+
+function ScannerTitle() {
+  const undo = useHeaderUndo();
+  return (
+    <View style={styles.titleSlot}>
+      {undo?.path === '/scan' ? <HeaderUndo change={undo} /> : (
+        <Image
+          source={require('../../../assets/images/brand/logo-white.svg')}
+          style={styles.logo}
+          contentFit="contain"
+          accessibilityLabel="Deckino"
+        />
+      )}
     </View>
   );
 }
@@ -1639,8 +1678,12 @@ const styles = StyleSheet.create({
   topBarEnd: {
     alignItems: 'flex-end',
   },
-  logo: {
+  titleSlot: {
     flex: 1,
+    height: 44,
+    justifyContent: 'center',
+  },
+  logo: {
     height: 40,
   },
   iconButton: {
@@ -1671,7 +1714,7 @@ const styles = StyleSheet.create({
   },
   // Room for the tray bar, so the guide doesn't jump when the tray appears.
   bottom: {
-    minHeight: 84,
+    minHeight: 90,
     justifyContent: 'flex-end',
     gap: 10,
     paddingHorizontal: 16,

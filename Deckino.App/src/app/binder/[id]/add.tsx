@@ -2,7 +2,7 @@ import { useLocalSearchParams } from 'expo-router';
 
 import { addCards, removeCards } from '@/api/binders';
 import { CardSearch } from '@/components/card-search';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import { getPreferences } from '@/preferences';
 
 // Add to a binder by name, with the Profile's condition and language.
@@ -18,7 +18,7 @@ export default function AddToBinderScreen() {
         const added = await addCards(id, [
           { card: { scryfallId: card.id, condition, language, finish, purchasePrice, purchaseCurrency }, copies: 1 },
         ]);
-        showToast({ message: `Added ${card.name}`, undo: () => void attempt(() => removeCards(id, added)) });
+        showUndo(`/binder/${id}/add`, 'Undo', { message: `Added ${card.name}`, undo: () => void attempt(() => removeCards(id, added)) });
       }}
     />
   );

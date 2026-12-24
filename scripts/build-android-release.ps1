@@ -42,6 +42,10 @@
 .PARAMETER OutputDirectory
   Where the APK is copied. Default: scripts\Output.
 
+.PARAMETER ScanPerf
+  Record scanner timing in local Android logcat under DeckinoFPS, with normal release optimizations.
+  This builds a Preview APK and disables remote console logging for the run.
+
 .PARAMETER E2E
   Build the APK the app's Maestro flows run (scripts\app-e2e.ps1): for the Android emulator (x86_64 unless
   -Architectures says otherwise), talking to the local E2E API at http://10.0.2.2:5890 (the emulator's name for
@@ -58,11 +62,14 @@ param(
     [switch]$Clean,
     [switch]$SkipModelCheck,
     [string]$OutputDirectory,
-    [switch]$E2E
+    [switch]$E2E,
+    [switch]$ScanPerf
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if ($ScanPerf -and $E2E) { throw "ScanPerf needs the phone build, not the E2E emulator build." }
 
 $ApplicationIdSuffix = ".preview"
 $PreviewAppName = "Deckino Preview"
@@ -192,9 +199,14 @@ if (-not $SkipModelCheck) {
 $previousNodeEnv = $env:NODE_ENV
 $previousApiUrl = $env:EXPO_PUBLIC_API_URL
 $previousE2E = $env:EXPO_PUBLIC_E2E
+$previousRemoteLog = $env:EXPO_PUBLIC_REMOTE_LOG
 Push-Location $appRoot
 try {
     $env:NODE_ENV = "production"
+    if ($ScanPerf) {
+        $env:EXPO_PUBLIC_REMOTE_LOG = "0"
+        $env:EXPO_PUBLIC_E2E = "0"
+    }
     if ($E2E) {
         $env:EXPO_PUBLIC_API_URL = "http://10.0.2.2:5890"
         $env:EXPO_PUBLIC_E2E = "1"
@@ -223,7 +235,7 @@ try {
     Push-Location $androidRoot
     try {
         Invoke-Checked (Join-Path $androidRoot "gradlew.bat") @(
-            "app:assembleRelease", "-PreactNativeArchitectures=$abiList"
+            "app:assembleRelease", "-PreactNativeArchitectures=$abiList", "-PdeckinoScanPerf=$($ScanPerf.IsPresent)"
         )
     }
     finally {
@@ -235,6 +247,7 @@ finally {
     $env:NODE_ENV = $previousNodeEnv
     $env:EXPO_PUBLIC_API_URL = $previousApiUrl
     $env:EXPO_PUBLIC_E2E = $previousE2E
+    $env:EXPO_PUBLIC_REMOTE_LOG = $previousRemoteLog
 }
 
 $apk = Join-Path $androidRoot "app\build\outputs\apk\release\app-release.apk"
@@ -244,7 +257,7 @@ if (-not (Test-Path -LiteralPath $apk)) {
 $version = (Get-Content -LiteralPath (Join-Path $appRoot "app.json") -Raw | ConvertFrom-Json).expo.version
 $resolvedOutput = [System.IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Force -Path $resolvedOutput | Out-Null
-$kind = if ($E2E) { "e2e" } else { "release" }
+$kind = if ($E2E) { "e2e" } elseif ($ScanPerf) { "scan-perf" } else { "release" }
 $artifact = Join-Path $resolvedOutput ("deckino-{0}-{1}-{2}.apk" -f $version, $kind, (Get-Date -Format "yyyyMMdd-HHmmss"))
 Copy-Item -LiteralPath $apk -Destination $artifact
 $megabytes = (Get-Item -LiteralPath $artifact).Length / 1MB

@@ -8,7 +8,7 @@ import { addMissing, undoWishlist, useDeckComparison } from '@/api/wishlist';
 import { DeckFacts, deckParts, EntryRow, PartTitle } from '@/components/deck-parts';
 import { showDialog } from '@/components/dialog';
 import { Icon } from '@/components/icon';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
 import { colors, fonts, radius, type } from '@/theme';
 
@@ -132,7 +132,7 @@ function Collection({ deck }: { deck: DeckDetail }) {
     let result: Awaited<ReturnType<typeof addMissing>> | undefined;
     if (!(await attempt(async () => void (result = await addMissing(deck.id)))) || !result) return;
     const { added, changes } = result;
-    showToast({
+    showUndo(`/deck/${deck.id}`, 'Undo', {
       message: added === 0 ? 'They’re already on your wishlist' : `Added ${cardCount(added)} to your wishlist`,
       onPress: () => router.push('/wishlist'),
       undo: added === 0 ? undefined : () => void attempt(() => undoWishlist(changes)),

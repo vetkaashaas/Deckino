@@ -9,7 +9,7 @@ import { useUpdateRequired } from '@/api/app-config';
 import { queryClient } from '@/api/query-client';
 import { DialogHost } from '@/components/dialog';
 import { Icon } from '@/components/icon';
-import { ToastHost } from '@/components/toast';
+import { HeaderUndo, ToastHost, useHeaderUndo } from '@/components/toast';
 import { Backdrop, LATER_TITLE, Button } from '@/components/ui';
 import { installRemoteLog } from '@/diagnostics/remote-log';
 import { useModelUpdates } from '@/scan/model-store';
@@ -84,16 +84,21 @@ const modal = {
 };
 
 function AppStack() {
+  const undo = useHeaderUndo();
   return (
     <Stack
-      screenOptions={{
+      screenOptions={({ navigation }) => ({
+        ...(undo && undo.path !== '/scan' && navigation.isFocused() ? {
+          headerTitle: () => <HeaderUndo change={undo} />,
+          headerTitleAlign: 'center' as const,
+        } : {}),
         headerStyle: { backgroundColor: colors.background },
         headerTintColor: colors.text,
         headerTitleStyle: { fontFamily: fonts.heading, fontWeight: '600' },
         headerShadowVisible: false,
         headerBackButtonDisplayMode: 'minimal',
         contentStyle: { backgroundColor: colors.background },
-      }}
+      })}
     >
       <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
       <Stack.Screen name="shared-scan" options={{ title: 'Shared photo' }} />

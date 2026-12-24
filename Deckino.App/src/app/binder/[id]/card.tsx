@@ -8,7 +8,7 @@ import {
   useBinder,
 } from '@/api/binders';
 import { CardSheet, type SheetValues } from '@/components/card-sheet';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 
 // The card sheet for a binder row: the row's copies (ids), changed together.
 export default function BinderCardScreen() {
@@ -50,7 +50,7 @@ export default function BinderCardScreen() {
   async function remove() {
     if (await attempt(() => removeCards(id, copies.map((c) => c.id)))) {
       router.back();
-      showToast({ message: `Removed ${first.card.name}`, undo: () => void attempt(() => restoreCards(id, copies)) });
+      showUndo(`/binder/${id}`, 'Undo removal', { message: `Removed ${first.card.name}`, undo: () => void attempt(() => restoreCards(id, copies)) });
     }
   }
 

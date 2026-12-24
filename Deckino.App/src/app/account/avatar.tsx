@@ -17,7 +17,7 @@ import { changeAvatar, useAccount, type AvatarCrop } from '@/api/account';
 import { noFilters, useCardSearch, type CardSummary, type Printing } from '@/api/cards';
 import { getJson } from '@/api/client';
 import { Icon } from '@/components/icon';
-import { attempt, showToast } from '@/components/toast';
+import { attempt } from '@/components/toast';
 import { Button, ErrorState, Skeleton, UserAvatar } from '@/components/ui';
 import { colors, fonts, radius, type } from '@/theme';
 
@@ -92,7 +92,6 @@ export default function AvatarScreen() {
     setSaving(true);
     try {
       if (await attempt(() => changeAvatar(scryfallId, nextCrop))) {
-        showToast({ message: scryfallId ? 'Profile picture updated' : 'Profile picture removed' });
         router.back();
       }
     } finally {

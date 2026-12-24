@@ -5,7 +5,7 @@ import { cardCount, moveCards, removeCards, restoreCards, useBinder, useBinders 
 import { countCards } from '@/api/decks';
 import { changeWishlist, undoWishlist, useWishlist, type WishlistChange } from '@/api/wishlist';
 import { Icon } from '@/components/icon';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import { ListRow } from '@/components/ui';
 import { colors, type } from '@/theme';
 
@@ -22,7 +22,7 @@ export default function MoveScreen() {
   async function move(to: { id: string; name: string }) {
     if (await attempt(() => moveCards(id, cardIds, to.id))) {
       router.dismissTo({ pathname: '/binder/[id]', params: { id } });
-      showToast({
+      showUndo(`/binder/${id}`, 'Undo move', {
         message: `Moved ${cardCount(cardIds.length)} to ${to.name}`,
         undo: () => void attempt(() => moveCards(to.id, cardIds, id)),
       });
@@ -43,7 +43,7 @@ export default function MoveScreen() {
     });
     if (moved) {
       router.dismissTo({ pathname: '/binder/[id]', params: { id } });
-      showToast({
+      showUndo(`/binder/${id}`, 'Undo move', {
         message: `Moved ${cardCount(cardIds.length)} to your wishlist`,
         undo: () => void attempt(() => Promise.all([restoreCards(id, copies), undoWishlist(applied)])),
       });

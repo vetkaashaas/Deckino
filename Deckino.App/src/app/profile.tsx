@@ -65,7 +65,11 @@ export default function ProfileScreen() {
       <Section title="Scanner">
         <SwitchRow title="Vibrate on scan" value={preferences.haptics} onChange={(haptics) => setPreferences({ haptics })} />
         <SwitchRow title="Scan sound" value={preferences.scanSound} onChange={(scanSound) => setPreferences({ scanSound })} />
-        {choice('valuableAt', 'Valuable card alert')}
+        <ListRow
+          title="Valuable card alerts"
+          trailing={<Value text={preferences.alertsEnabled ? 'On' : 'Off'} />}
+          onPress={() => router.push('/preference/valuableAt')}
+        />
         <SetIdentificationRow enabled={preferences.setIdentification} />
       </Section>
 
@@ -78,7 +82,7 @@ export default function ProfileScreen() {
           />
         ) : null}
         <Text style={[type.caption, styles.note]}>
-          While you're signed in, the photos you scan go to Deckino with what the scanner thought they were, so we can train it.
+          While you’re signed in, the photos you scan go to Deckino with what the scanner thought they were, so we can train it.
           Nothing else leaves your phone: scanning happens on it, and Deckino keeps no scan history. Your settings stay
           on this phone.
         </Text>

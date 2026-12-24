@@ -11,16 +11,16 @@ import { ApiError } from '@/api/client';
 import { queryClient } from '@/api/query-client';
 import { changeDeck, putEntry, takeEntry } from '@/api/decks';
 import { changeWishlist, undoWishlist, type WishlistChange } from '@/api/wishlist';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import type { NormalizedPoint } from '@/extraction/types';
 import { getPreferences, type Preferences } from '@/preferences';
 import type { RgbImage } from '@/recognition/artwork/recognition-crop';
+import { cardPreview } from './card-preview';
+import { appendRecord, decodeTray } from './tray-storage';
 import { getSetIdentifier } from './models';
 
 // The scan tray (AppPlan, Phases A5-A7): cards scanned and not yet saved to a binder, deck or the wishlist. Kept on the phone, so a session
-// survives the app closing or losing signal, and signing in. Each change rewrites a plain file (documents/<key>.json):
-// SecureStore encrypted the whole tray on every scan, which stalled bulk scans of several hundred cards.
-// ponytail: still a synchronous full rewrite per change (O(n) per scan); debounce or append if trays reach thousands.
+// survives the app closing or losing signal, and signing in. Scans append a single line. Editing or removing cards writes a fresh snapshot.
 
 export interface TrayCard {
   key: string;
@@ -50,6 +50,7 @@ function fileFor(key: string) {
 const KEY = 'deckino.tray';
 const WAITING_KEY = 'deckino.tray.waiting';
 const listeners = new Set<() => void>();
+const needsSnapshot = new Set<string>();
 let tray = read<TrayCard>(KEY);
 let waiting = read<WaitingCard>(WAITING_KEY);
 
@@ -61,9 +62,12 @@ function read<T>(key: string): T[] {
       if (!file.exists) continue;
       try {
         // Checked: the module's first lines (nextKey) would throw on anything else, on every start.
-        const value: unknown = JSON.parse(file.textSync());
-        if (Array.isArray(value)) return value as T[];
-        throw new Error('not a list');
+        const contents = file.textSync();
+        const rows = decodeTray<T>(contents);
+        // Promote a good temporary snapshot before appending. Compact journals on
+        // restart to repair any torn final record, even if the file ended mid-scan.
+        if (file.name.endsWith('.tmp.json') || contents.includes('\n')) needsSnapshot.add(key);
+        return rows;
       } catch (error) {
         console.warn(`tray: could not read ${file.name}`, error);
       }
@@ -78,6 +82,7 @@ function read<T>(key: string): T[] {
       write(key, value);
       void SecureStore.deleteItemAsync(key).catch(() => {});
     } catch (error) {
+      needsSnapshot.add(key);
       console.warn('tray: could not move the tray to a file', error);
     }
     return value;
@@ -93,23 +98,30 @@ function write(key: string, value: unknown) {
   temp.moveSync(fileFor(key), { overwrite: true });
 }
 
-function save(key: string, value: unknown) {
+function save(key: string, value: unknown, addition?: object) {
   try {
-    write(key, value);
+    if (addition && !needsSnapshot.has(key) && fileFor(key).exists) {
+      fileFor(key).write(appendRecord(addition), { append: true });
+    } else {
+      write(key, value);
+      needsSnapshot.delete(key);
+    }
   } catch (error) {
+    needsSnapshot.add(key);
     console.warn('tray: could not save', error); // kept until the app closes
   }
   listeners.forEach((listener) => listener());
 }
 
 function set(next: TrayCard[]) {
+  summary = null;
   tray = next;
   save(KEY, tray);
 }
 
-function setWaiting(next: WaitingCard[]) {
+function setWaiting(next: WaitingCard[], addition?: WaitingCard) {
   waiting = next;
-  save(WAITING_KEY, waiting);
+  save(WAITING_KEY, waiting, addition);
 }
 
 export const getTray = () => tray;
@@ -144,17 +156,57 @@ export function valuesOf(card: TrayCard, preferences: Preferences = getPreferenc
 
 /** One copy's price in the finish it goes in with. The preferences are passed in, so a memoized caller sees a change. */
 export const trayPrice = (card: TrayCard, preferences: Preferences) =>
-  copyPrice(card.printing.prices, valuesOf(card, preferences).finish, preferences.currency);
+  copyPrice(card.printing.prices, card.finish ?? finishFor(card.printing.finishes, preferences.finish), preferences.currency);
+
+interface Summary {
+  currency: Preferences['currency'];
+  finish: Preferences['finish'];
+  count: number;
+  cents: number;
+  unpriced: number;
+}
+
+let summary: Summary | null = null;
+function accumulate(result: Summary, card: TrayCard, preferences: Preferences) {
+  const price = trayPrice(card, preferences);
+  result.count += card.copies;
+  if (price === null) result.unpriced += card.copies;
+  else result.cents += Math.round(price * 100) * card.copies;
+}
+
+export function traySummary(cards: TrayCard[], preferences: Preferences): Summary {
+  const { currency, finish } = preferences;
+  if (cards === tray && summary?.currency === currency && summary.finish === finish) return summary;
+  const result = { currency, finish, count: 0, cents: 0, unpriced: 0 };
+  for (const card of cards) accumulate(result, card, preferences);
+  if (cards === tray) summary = result;
+  return result;
+}
+
+let lastPreview: { key: string; uri: string } | null = null;
+export function takePreview(key: string) {
+  const uri = lastPreview?.key === key ? lastPreview.uri : null;
+  lastPreview = null;
+  return uri;
+}
 
 // Past the saved cards too: a clock set back since they were scanned mustn't reuse their keys.
 let nextKey = tray.reduce((max, card) => Math.max(max, Number(card.key) + 1), Date.now());
 
 /** A scanned card drops in at the end. */
-export function addToTray(printing: BinderPrinting, late = false) {
-  set([...tray, { key: String(nextKey++), printing, copies: 1, ...(late && { late }) }]);
+export function addToTray(printing: BinderPrinting, late = false, preview?: string | null) {
+  const card = { key: String(nextKey++), printing, copies: 1, ...(late && { late }) };
+  if (!late) lastPreview = preview ? { key: card.key, uri: preview } : null;
+  const prefs = getPreferences();
+  if (summary && prefs.currency === summary.currency && prefs.finish === summary.finish) {
+    summary = { ...summary };
+    accumulate(summary, card, prefs);
+  } else summary = null;
+  tray = [...tray, card];
+  save(KEY, tray, card);
 }
 
-/** Frame and corners of a locked scan, used once by the optional beta set identifier (never persisted). */
+/** Frame and corners of a locked scan, for the temporary thumbnail and the optional set identifier (never persisted). */
 export interface SetScanFrame {
   image: RgbImage;
   corners: readonly NormalizedPoint[];
@@ -194,9 +246,12 @@ async function lookUp(card: WaitingCard, late = false, frame?: SetScanFrame): Pr
         console.warn('set identification failed, using default printing', error);
       }
     }
+    const smallImage = printing.smallImage ?? printing.image;
+    const preview = frame ? await cardPreview(frame, smallImage) : null;
     addToTray(
-      { ...printing, ...card, smallImage: printing.smallImage ?? printing.image },
+      { ...printing, ...card, smallImage },
       late,
+      preview,
     );
     return 'added';
   } catch (error) {
@@ -223,8 +278,8 @@ export function preloadScan(card: Omit<WaitingCard, 'name'>) {
   queryClient
     .fetchQuery({ ...query, retry: false }) // scanToTray shares this request, and must hear "no signal" at once
     .then(([printing]) => {
-      const pictures = [printing?.smallImage, printing?.image].filter((uri) => uri != null);
-      if (pictures.length > 0) void Image.prefetch(pictures);
+      const picture = printing?.smallImage ?? printing?.image;
+      if (picture) void Image.prefetch(picture, 'memory-disk');
     })
     .catch(() => {}); // scanToTray tries again, and keeps the card if there is no signal
 }
@@ -232,7 +287,7 @@ export function preloadScan(card: Omit<WaitingCard, 'name'>) {
 /** A recognized card goes in the tray; without signal it waits (also across restarts). True once it is in. */
 export async function scanToTray(card: WaitingCard, frame?: SetScanFrame): Promise<boolean> {
   const result = await lookUp(card, false, frame);
-  if (result === 'waiting') setWaiting([...waiting, card]);
+  if (result === 'waiting') setWaiting([...waiting, card], card);
   return result === 'added';
 }
 
@@ -269,7 +324,7 @@ export function removeFromTray(keys?: string[]) {
   const removed = keys ? tray.filter((card) => keys.includes(card.key)) : tray;
   if (removed.length === 0) return;
   set(keys ? tray.filter((card) => !keys.includes(card.key)) : []);
-  showToast({
+  showUndo(tray.length ? '/tray' : '/scan', `Restore ${cardCount(trayCount(removed))}`, {
     message: removed.length === 1 ? `Removed ${removed[0].printing.name}` : `Removed ${cardCount(trayCount(removed))}`,
     // Keys count up in scanning order.
     undo: () => set([...tray, ...removed].sort((a, b) => Number(a.key) - Number(b.key))),
@@ -325,7 +380,7 @@ export async function saveTray(target: TrayTarget): Promise<boolean> {
     });
     if (!saved) return false;
     set(tray.filter((card) => !cards.includes(card))); // anything scanned meanwhile stays
-    showToast({
+    showUndo(tray.length ? '/tray' : '/scan', 'Undo save', {
       message: `Added ${cardCount(trayCount(cards))} to ${target.name}`,
       onPress: () =>
         router.push(

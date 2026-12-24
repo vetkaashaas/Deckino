@@ -62,30 +62,30 @@ async function runEmbedding(session: InferenceSession, card: Float32Array): Prom
  * Perspective-warps the card quadrilateral into a 320x448 planar RGB float32 tensor in [0, 1], matching
  * `set_identifier.py`'s `_warp` + `TF.to_tensor` (bilinear sampling, black outside bounds).
  */
-export function rectifyCard(image: RgbImage, corners: readonly NormalizedPoint[]): Float32Array {
+export function rectifyCard(image: RgbImage, corners: readonly NormalizedPoint[], outWidth = CARD_WIDTH, outHeight = CARD_HEIGHT): Float32Array {
   const { data, width, height } = image;
   const [a, b, c, d, e, f, g, h] = homographyCoefficients(
     [
       [0, 0],
-      [CARD_WIDTH - 1, 0],
-      [CARD_WIDTH - 1, CARD_HEIGHT - 1],
-      [0, CARD_HEIGHT - 1],
+      [outWidth - 1, 0],
+      [outWidth - 1, outHeight - 1],
+      [0, outHeight - 1],
     ],
     corners.map((point) => [point.x * (width - 1), point.y * (height - 1)] as const),
   );
   const srcPlane = width * height;
-  const dstPlane = CARD_WIDTH * CARD_HEIGHT;
+  const dstPlane = outWidth * outHeight;
   const out = new Float32Array(dstPlane * 3);
   const maxU = width - 1;
   const maxV = height - 1;
   const inv255 = 1 / 255;
 
-  for (let y = 0; y < CARD_HEIGHT; y += 1) {
-    const rowOffset = y * CARD_WIDTH;
+  for (let y = 0; y < outHeight; y += 1) {
+    const rowOffset = y * outWidth;
     const byc = b * y + c;
     const eyf = e * y + f;
     const hy1 = h * y + 1;
-    for (let x = 0; x < CARD_WIDTH; x += 1) {
+    for (let x = 0; x < outWidth; x += 1) {
       const denom = g * x + hy1;
       const u = (a * x + byc) / denom;
       const v = (d * x + eyf) / denom;

@@ -58,7 +58,7 @@ env:
     timeout: 15000
 - tapOn: "Add Krenko, Mob Boss.*"
 - extendedWaitUntil:
-    visible: "Added Krenko, Mob Boss"
+    visible: "Added Krenko, Mob Boss.*"
     timeout: 15000
 - eraseText: 20
 - inputText: "Lightning Bolt"
@@ -67,7 +67,7 @@ env:
     timeout: 15000
 - tapOn: "Add Lightning Bolt.*"
 - extendedWaitUntil:
-    visible: "Added Lightning Bolt"
+    visible: "Added Lightning Bolt.*"
     timeout: 15000
 - hideKeyboard
 - takeScreenshot: a6-02-add-by-name
@@ -102,15 +102,16 @@ env:
     element: "Remove from deck"
 - tapOn: "Remove from deck"
 - extendedWaitUntil:
-    visible: "Removed Lightning Bolt"
+    visible: "Removed Lightning Bolt.*"
     timeout: 15000
 - assertNotVisible: "Lightning Bolt"
-- tapOn: "Undo"
+- tapOn:
+    id: header-undo
 - extendedWaitUntil:
     visible: "Lightning Bolt"
     timeout: 15000
 
-# Scan: pick this deck in the destination grid; the toast opens it again
+# Scan: pick this deck in the destination grid; the header shortcut opens it again
 - tapOn: "Scan"
 - extendedWaitUntil:
     visible: "Help the scanner get better?" # asked the first time the scanner opens signed in
@@ -144,12 +145,11 @@ env:
 - takeScreenshot: a6-05-scan-to-deck
 - tapOn: "Goblins"
 - extendedWaitUntil:
-    visible: "Added 2 cards to Goblins"
+    visible: "Added 2 cards to Goblins.*"
     timeout: 15000
-# Tapped by position: on the scanner Maestro waits for a settled screen before aiming at text, which the
-# spinning logo never gives it, and the toast is gone after 8 s.
 - tapOn:
-    point: "50%,85%" # the toast
+    id: header-open
+    waitToSettleTimeoutMs: 500
 - extendedWaitUntil:
     visible: "Forest, 2 copies"
     timeout: 15000
@@ -185,7 +185,7 @@ env:
 # What the website shows
 - runScript: scripts/deck-check.js
 
-# The Decks tab (the toast opened the deck over the scanner), then delete it
+# The Decks tab (the header shortcut opened the deck over the scanner), then delete it
 - back
 - tapOn:
     text: "Decks"

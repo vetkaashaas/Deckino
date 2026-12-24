@@ -9,7 +9,7 @@ import { useDeckComparison } from '@/api/wishlist';
 import { ART } from '@/components/deck-tile';
 import { Field, FormMessage, FormScreen, useSubmit } from '@/components/form';
 import { Icon } from '@/components/icon';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import { Button, Chip, Skeleton } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
@@ -55,7 +55,7 @@ export default function CopyDeckToBinderScreen() {
     if (!ok || !res) return;
     const copied = res;
     router.back();
-    showToast({
+    showUndo(`/deck/${id}`, 'Undo copy', {
       message:
         copied.added === 0
           ? 'Every card in this deck is already in your binders'

@@ -55,9 +55,10 @@ env:
     timeout: 15000
 - tapOn: "Add Krenko, Mob Boss.*"
 - extendedWaitUntil:
-    visible: "Added Krenko, Mob Boss"
+    visible: "Added Krenko, Mob Boss.*"
     timeout: 15000
-- tapOn: "Undo"
+- tapOn:
+    id: header-undo
 - hideKeyboard
 - back
 - extendedWaitUntil:
@@ -82,9 +83,10 @@ env:
     element: "Remove from wishlist"
 - tapOn: "Remove from wishlist"
 - extendedWaitUntil:
-    visible: "Removed Lightning Bolt"
+    visible: "Removed Lightning Bolt.*"
     timeout: 15000
-- tapOn: "Undo"
+- tapOn:
+    id: header-undo
 - extendedWaitUntil:
     visible: "Lightning Bolt, 2 copies"
     timeout: 15000
@@ -99,14 +101,15 @@ env:
 - tapOn: "Add 2 to wishlist"
 - tapOn: "Add" # the dialog asking first
 - extendedWaitUntil:
-    visible: "Added 2 cards to your wishlist"
+    visible: "Added 2 cards to your wishlist.*"
     timeout: 15000
 - takeScreenshot: a7-03-deck-missing
-- tapOn: "Undo"
+- tapOn:
+    id: header-undo
 - tapOn: "Add 2 to wishlist"
 - tapOn: "Add" # the dialog asking first
 - extendedWaitUntil:
-    visible: "Added 2 cards to your wishlist"
+    visible: "Added 2 cards to your wishlist.*"
     timeout: 15000
 - back
 
@@ -165,12 +168,11 @@ env:
     element: "Wishlist"
 - tapOn: "Wishlist"
 - extendedWaitUntil:
-    visible: "Added 3 cards to your wishlist"
+    visible: "Added 3 cards to your wishlist.*"
     timeout: 15000
-# Tapped by position: on the scanner Maestro waits for a settled screen before aiming at text, which the
-# spinning logo never gives it, and the toast is gone after 8 s.
 - tapOn:
-    point: "50%,85%" # the toast
+    id: header-open
+    waitToSettleTimeoutMs: 500
 - extendedWaitUntil:
     visible: "Lightning Bolt, 3 copies"
     timeout: 15000

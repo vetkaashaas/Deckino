@@ -76,17 +76,16 @@ env:
 - hideKeyboard
 - tapOn: "Create binder"
 - extendedWaitUntil:
-    visible: "Added 3 cards to Trades"
+    visible: "Added 3 cards to Trades.*"
     timeout: 15000
 - extendedWaitUntil: # the scanner stays, with an empty tray (assertNotVisible would wait for a settled screen)
     notVisible: "Scanned cards: .*"
     timeout: 3000
 - takeScreenshot: a5-05-added
 
-# Tapped by position: on the scanner Maestro waits for a settled screen before aiming at text, which the
-# spinning logo never gives it, and the toast is gone after 8 s.
 - tapOn:
-    point: "50%,85%" # the toast
+    id: header-open
+    waitToSettleTimeoutMs: 500
 - extendedWaitUntil:
     visible: "Add by name"
     timeout: 15000
@@ -100,7 +99,7 @@ env:
     timeout: 15000
 - tapOn: "Add Lightning Bolt.*"
 - extendedWaitUntil:
-    visible: "Added Lightning Bolt"
+    visible: "Added Lightning Bolt.*"
     timeout: 15000
 - hideKeyboard
 - takeScreenshot: a4-02-add-by-name
@@ -127,10 +126,11 @@ env:
 - takeScreenshot: a4-05-select
 - tapOn: "Remove 2"
 - extendedWaitUntil:
-    visible: "Removed 2 cards"
+    visible: "Removed 2 cards.*"
     timeout: 15000
 - assertNotVisible: "Lightning Bolt, 2 copies"
-- tapOn: "Undo"
+- tapOn:
+    id: header-undo
 - extendedWaitUntil:
     visible: "Lightning Bolt, 2 copies"
     timeout: 15000

@@ -130,7 +130,7 @@ export default function StyleGuideScreen() {
 
       <Section title="Scan results">
         <ScanToast name="Lightning Bolt" detail="$1.20" onPress={noop} />
-        <ScanToast name="Ragavan, Nimble Pilferer" detail="$48.90" valuable onPress={noop} />
+        <ScanToast name="Ragavan, Nimble Pilferer" detail="$48.90" tier={1} onPress={noop} />
         <ScanHint text="Fit the whole card in the frame" />
         <ScanResultCard
           tone="locked"

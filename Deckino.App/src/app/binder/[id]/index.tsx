@@ -21,7 +21,7 @@ import { formatPrice } from '@/components/card-visuals';
 import { GroupRow } from '@/components/copy-row';
 import { Icon } from '@/components/icon';
 import { signedPrice } from '@/components/price-mover';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import { Backdrop, LATER_TITLE, Button, EmptyState, ErrorState, Skeleton, usePullToRefresh } from '@/components/ui';
 import { usePreferences } from '@/preferences';
 import { colors, fonts, radius, type } from '@/theme';
@@ -105,7 +105,7 @@ function Cards({ binder, refetch }: { binder: BinderDetail; refetch: () => Promi
     const copies = chosen;
     if (await attempt(() => removeCards(binder.id, copies.map((c) => c.id)))) {
       setSelected(null);
-      showToast({ message: `Removed ${cardCount(copies.length)}`, undo: () => void attempt(() => restoreCards(binder.id, copies)) });
+      showUndo(`/binder/${binder.id}`, 'Undo removal', { message: `Removed ${cardCount(copies.length)}`, undo: () => void attempt(() => restoreCards(binder.id, copies)) });
     }
   }
 

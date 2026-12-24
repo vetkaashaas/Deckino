@@ -2,7 +2,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 
 import { changeWishlist, removeWanted, updateWanted, useWishlist } from '@/api/wishlist';
 import { CardSheet } from '@/components/card-sheet';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 
 // The card sheet for a wishlist row (the same sheet as a binder row): the printing you want, and how many.
 export default function WishlistCardScreen() {
@@ -14,7 +14,7 @@ export default function WishlistCardScreen() {
   async function remove() {
     if (await attempt(() => removeWanted(id))) {
       router.back();
-      showToast({
+      showUndo('/wishlist', 'Undo removal', {
         message: `Removed ${entry!.card.name}`,
         undo: () => void attempt(() => changeWishlist([{ scryfallId: entry!.scryfallId, quantity: entry!.quantity }])),
       });

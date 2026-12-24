@@ -151,6 +151,7 @@ try {
     Invoke-Flow "update.yaml"
     Invoke-Flow "cards.yaml"
     Invoke-Flow "account.yaml"
+    Invoke-Flow "undo.yaml"
     Invoke-Flow "binders.yaml"
     Invoke-Flow "decks.yaml"
     Invoke-Flow "wishlist.yaml"

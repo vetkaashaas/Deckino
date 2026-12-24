@@ -3,7 +3,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import type { Finish } from '@/api/binders';
 import { changeDeck, putEntry, sectionLabel, takeEntry, useDeck, type SectionName } from '@/api/decks';
 import { CardSheet, type SheetValues } from '@/components/card-sheet';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 
 // The card sheet for a deck row (the same sheet as a binder row): printing, finish, copies and which part of the
 // deck it's in.
@@ -54,7 +54,7 @@ export default function DeckCardScreen() {
   async function remove() {
     if (await attempt(() => changeDeck(id, (cards) => ({ cards: { ...cards, [section]: takeEntry(cards[section], was) } })))) {
       router.back();
-      showToast({
+      showUndo(`/deck/${id}`, 'Undo removal', {
         message: `Removed ${entry!.card.name}`,
         undo: () => void attempt(() => changeDeck(id, (cards) => ({ cards: { ...cards, [section]: putEntry(cards[section], was) } }))),
       });

@@ -1,6 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { StyleSheet, Text, View } from 'react-native';
 import Animated, {
+  cancelAnimation,
   Easing,
   interpolateColor,
   useAnimatedProps,
@@ -15,6 +16,7 @@ import Svg, { Path } from 'react-native-svg';
 
 import { toneColor, type ScanTone } from '@/components/scan-frame';
 import type { CornerName } from '@/extraction/types';
+import { alignCorners } from '@/scan/feedback';
 import { colors } from '@/theme';
 
 // The scanner's corners are the logo (assets/images/brand/icon-white.svg): its four pieces wait in the guide around
@@ -136,11 +138,13 @@ function placed(points: number[], ox: number, oy: number, x: number, y: number, 
 export function ExtractionOverlay({
   points,
   tone,
+  highlight,
   rest,
   showLabels = false,
 }: {
   points: OverlayPoint[] | null;
   tone: ScanTone;
+  highlight?: 1 | 2 | 3;
   rest?: LogoRest | null;
   /** Debug: name each corner. */
   showLabels?: boolean;
@@ -160,16 +164,22 @@ export function ExtractionOverlay({
   const shown = useSharedValue(rest ? 1 : 0);
   /** The pieces' colour out on a card; it stays as they close, blending back to the waiting logo's white. */
   const cardColor = useSharedValue(toneColor('detecting'));
+  const previous = useRef<number[] | null>(null);
   const hasCard = points !== null && points.length >= 4;
   const restX = rest?.x ?? null;
   const restY = rest?.y ?? null;
   const isLocked = hasCard && tone === 'locked';
 
   useEffect(() => {
-    // Each turn starts again from 0, which looks the same as a full turn: from any other angle the restart would jump.
-    spin.value = 0;
-    spin.value = withRepeat(withTiming(Math.PI * 2, { duration: 14000, easing: Easing.linear }), -1, false);
-  }, [spin]);
+    // Freeze the waiting logo while tracking. Otherwise its clock keeps rebuilding both SVG paths every frame.
+    if (hasCard) {
+      cancelAnimation(spin);
+      return;
+    }
+    const angle = spin.value % (Math.PI * 2);
+    spin.value = angle;
+    spin.value = withRepeat(withTiming(angle + Math.PI * 2, { duration: 14000, easing: Easing.linear }), -1, false);
+  }, [spin, hasCard]);
 
   useEffect(() => {
     if (restX !== null && restY !== null) centre.value = [restX, restY];
@@ -177,26 +187,32 @@ export function ExtractionOverlay({
 
   useEffect(() => {
     if (!hasCard) {
+      previous.current = null;
       // Slowly, so a card lost for a frame or two barely moves them.
       open.value = withTiming(0, { duration: 600, easing: Easing.inOut(Easing.cubic) });
       shown.value = withTiming(restX !== null ? 1 : 0, { duration: 150 });
       return;
     }
     const byName = CORNER_ORDER.map((name) => points.find((point) => point.name === name) ?? points[0]);
-    const next = byName.flatMap((point) => [point.x, point.y]);
+    const next = alignCorners(previous.current, byName.flatMap((point) => [point.x, point.y]));
+    if (!next) return;
+    const first = !previous.current;
+    previous.current = next;
     // With the pieces closed into the logo the corners jump to the card (the pieces then fly out to them); on a card
     // they glide on from where they are drawn.
-    from.value = open.value < 0.05 ? next : lerp(from.value, to.value, t.value);
+    from.value = first || open.value < 0.05 ? next : lerp(from.value, to.value, t.value);
     to.value = next;
     t.value = 0;
     t.value = withTiming(1, { duration: GLIDE_MS, easing: Easing.out(Easing.quad) });
-    shown.value = withTiming(1, { duration: 120 });
-    open.value = withTiming(1, { duration: 260, easing: Easing.inOut(Easing.cubic) });
+    if (first) {
+      shown.value = withTiming(1, { duration: 120 });
+      open.value = withTiming(1, { duration: 260, easing: Easing.inOut(Easing.cubic) });
+    }
   }, [points, hasCard, restX, from, to, t, open, shown]);
 
   useEffect(() => {
-    if (tone !== 'idle') cardColor.value = toneColor(tone);
-  }, [tone, cardColor]);
+    if (tone !== 'idle') cardColor.value = highlight ? (highlight === 3 ? '#fff5c8' : '#ffdc76') : toneColor(tone);
+  }, [tone, highlight, cardColor]);
 
   // The pieces on the card pop and flash when it is recognized.
   useEffect(() => {

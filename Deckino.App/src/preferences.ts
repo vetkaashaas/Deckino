@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import * as SecureStore from 'expo-secure-store';
 
+import { alertPrices, DEFAULT_ALERTS, type AlertPrices } from '@/scan/feedback';
 import { getTokens, subscribeSession } from '@/api/session';
 
 // The app's settings, kept on the phone like the website keeps its currency in the browser (AppPlan, Phase A3).
@@ -13,8 +14,8 @@ export interface Preferences {
   finish: 'nonfoil' | 'foil';
   haptics: boolean;
   scanSound: boolean;
-  /** A card worth at least this much (in `currency`) gets its own sound and a gold flash when scanned; null is off. */
-  valuableAt: number | null;
+  alertsEnabled: boolean;
+  alertPrices: AlertPrices;
   /** Beta: identify the exact printing (set) on-device after the artwork model locks. Off by default; downloads on demand. */
   setIdentification: boolean;
   /** Help improve recognition: upload scans while signed in. On until the store release (A11) makes it opt-in. */
@@ -64,7 +65,7 @@ export const LANGUAGES = [
   { value: 'ph', label: 'Phyrexian' },
 ] as const;
 
-export type ChoiceKey = 'currency' | 'condition' | 'language' | 'finish' | 'valuableAt';
+export type ChoiceKey = 'currency' | 'condition' | 'language' | 'finish';
 
 export interface ChoiceOption {
   value: string | number | null;
@@ -88,24 +89,11 @@ export const CHOICES: Record<ChoiceKey, { title: string; options: ChoiceOption[]
       { value: 'foil', label: 'Foil' },
     ],
   },
-  // choiceOptions puts the chosen currency's sign in front of the amounts.
-  valuableAt: {
-    title: 'Valuable card alert',
-    options: [null, 2, 5, 10, 20, 50].map((value) => ({ value, label: value === null ? 'Off' : `${value} or more` })),
-  },
 };
-
-/** A preference's options as shown: the valuable-card amounts in the chosen currency. */
-export function choiceOptions(key: ChoiceKey, preferences: Preferences): ChoiceOption[] {
-  const { options } = CHOICES[key];
-  if (key !== 'valuableAt') return options;
-  const sign = preferences.currency === 'eur' ? '€' : '$';
-  return options.map((option) => (option.value === null ? option : { ...option, label: sign + option.label }));
-}
 
 /** The label of a preference's current value, for its row in Profile. */
 export function choiceLabel(key: ChoiceKey, preferences: Preferences) {
-  return choiceOptions(key, preferences).find((option) => option.value === preferences[key])?.label ?? '';
+  return CHOICES[key].options.find((option) => option.value === preferences[key])?.label ?? '';
 }
 
 const DEFAULTS: Preferences = {
@@ -115,7 +103,8 @@ const DEFAULTS: Preferences = {
   finish: 'nonfoil',
   haptics: true,
   scanSound: true,
-  valuableAt: 5,
+  alertsEnabled: true,
+  alertPrices: DEFAULT_ALERTS,
   setIdentification: false,
   trainingPhotos: true,
   trainingPhotosAsked: false,
@@ -136,7 +125,14 @@ function read(): Preferences {
   try {
     const raw = SecureStore.getItem(KEY);
     // Settings added in later versions take their defaults.
-    return { ...DEFAULTS, ...(raw ? (JSON.parse(raw) as Partial<Preferences>) : {}) };
+    if (!raw) return DEFAULTS;
+    const { valuableAt, ...stored } = JSON.parse(raw) as Partial<Preferences> & { valuableAt?: number | null };
+    return {
+      ...DEFAULTS,
+      ...stored,
+      alertsEnabled: stored.alertsEnabled ?? (valuableAt !== null),
+      alertPrices: alertPrices(stored.alertPrices, valuableAt),
+    };
   } catch {
     return DEFAULTS;
   }

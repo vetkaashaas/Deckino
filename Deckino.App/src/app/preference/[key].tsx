@@ -1,28 +1,25 @@
 import { Pressable, ScrollView, StyleSheet, Text } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 
+import { AlertSettings } from '@/components/alert-settings';
 import { Icon } from '@/components/icon';
-import { CHOICES, choiceOptions, setPreferences, usePreferences, type ChoiceKey, type Preferences } from '@/preferences';
+import { CHOICES, setPreferences, usePreferences, type ChoiceKey, type Preferences } from '@/preferences';
 import { colors, radius, type } from '@/theme';
 
 // One preference's options, Android settings style: tap one and go back.
 export default function PreferenceScreen() {
   const router = useRouter();
-  const key = useLocalSearchParams<{ key: ChoiceKey }>().key;
+  const key = useLocalSearchParams<{ key: ChoiceKey | 'valuableAt' }>().key;
   const preferences = usePreferences();
+  if (key === 'valuableAt') return <AlertSettings />;
   const choice = CHOICES[key];
   if (!choice) return null;
-  const options = choiceOptions(key, preferences);
+  const options = choice.options;
 
   return (
     <ScrollView contentContainerStyle={styles.content}>
       <Stack.Screen options={{ title: choice.title }} />
-      {key === 'valuableAt' ? (
-        <Text style={[type.body, styles.note]}>
-          Scanning a card worth this much or more flashes gold and plays a special sound (when Scan sound is on), so a
-          good card stands out in a pile.
-        </Text>
-      ) : key === 'currency' ? null : (
+      {key === 'currency' ? null : (
         <Text style={[type.body, styles.note]}>For the cards you add from now on. You can change each card later.</Text>
       )}
       {options.map((option) => {

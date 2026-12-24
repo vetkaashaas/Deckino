@@ -5,7 +5,7 @@ import { addCards, cardCount, finishFor, removeCards, useBinders } from '@/api/b
 import { countCards } from '@/api/decks';
 import { changeWishlist, undoWishlist, useWishlist, type WishlistChange } from '@/api/wishlist';
 import { Icon } from '@/components/icon';
-import { attempt, showToast } from '@/components/toast';
+import { attempt, showUndo } from '@/components/toast';
 import { ListRow } from '@/components/ui';
 import { getPreferences } from '@/preferences';
 import { colors, type } from '@/theme';
@@ -41,7 +41,7 @@ export default function MoveWantedScreen() {
     });
     if (moved) {
       router.dismissTo('/wishlist');
-      showToast({
+      showUndo('/wishlist', 'Undo move', {
         message: `Moved ${cardCount(count)} to ${to.name}`,
         undo: () => void attempt(() => Promise.all([removeCards(to.id, added), undoWishlist(applied)])),
       });

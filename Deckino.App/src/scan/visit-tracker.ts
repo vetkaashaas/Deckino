@@ -43,7 +43,13 @@ export function createVisitTracker(): VisitTracker {
       }
     },
     locked(oracleId, now) {
+      // Map order follows last use. Only the last two seconds can affect a rescan.
+      for (const [id, at] of lastSeen) {
+        if (now - at < SAME_CARD_COOLDOWN_MS) break;
+        lastSeen.delete(id);
+      }
       const previous = lastSeen.get(oracleId);
+      lastSeen.delete(oracleId);
       lastSeen.set(oracleId, now);
       if (oracleId === current) {
         this.note = 'held: already added this visit';

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Timelike, Utc};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use tokio::runtime::Handle;
@@ -23,7 +23,8 @@ use crate::camera_annotation::{CameraImportDescriptor, CardAnnotation, CardIdent
 use crate::camera_annotation_store::{CameraAnnotationStore, strip_bom};
 use crate::camera_dataset_sync::{DatasetSyncConflict, DatasetSyncResult, DatasetSyncSnapshot};
 use crate::camera_dataset_sync_catalog::{
-    CameraDatasetSyncCatalog, DatasetSyncOperation, LocalHashes, PendingDatasetOperation, QueuedOperation, round_trip,
+    CameraDatasetSyncCatalog, DatasetSyncOperation, LocalHash, LocalHashes, PendingDatasetOperation, QueuedOperation,
+    round_trip,
 };
 use crate::credentials::{DatasetSyncCredentials, DpapiSyncCredentialStore};
 use crate::error::{Cancelled, check, is_cancelled};
@@ -37,6 +38,9 @@ pub const TRAINING_PREFIX: &str = "camera/v1/";
 /// The model benchmark's photos (camera/benchmark): their own prefix, so training sync never reads or writes them.
 pub const BENCHMARK_PREFIX: &str = "benchmark/v1/";
 pub const MAXIMUM_PARALLEL_TRANSFERS: usize = 8;
+const HASH_WORKERS: usize = 4;
+const HASH_BATCH: usize = 64;
+const CATALOG_BATCH: usize = 128;
 pub const CONNECTION_TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 const IMAGE_EXTENSIONS: [&str; 3] = [".jpg", ".jpeg", ".png"];
@@ -89,8 +93,16 @@ struct RemoteMaterial {
     sha256: String,
 }
 
+// Includes downloads still in flight when a sibling fails or the user cancels.
+impl Drop for RemoteMaterial {
+    fn drop(&mut self) {
+        try_delete(&self.path);
+    }
+}
+
 enum Reconciled {
     Unchanged,
+    UploadQueued,
     Downloaded,
     Conflict,
 }
@@ -434,8 +446,8 @@ impl CameraDatasetSyncService {
             &|completed, total| self.report_phase_progress("Reading remote file details", completed, total);
         let remote_objects = remote.list(self.prefix, Some(known_sha256), Some(report), cancel).await?;
         self.catalog.set_remote_hashes(&known_remote, &remote_objects)?;
-        let local_hashes_at_start = self.catalog.local_hashes()?;
-        let mut local_hashes = local_hashes_at_start.clone();
+        let local_hashes_at_start = Arc::new(self.catalog.local_hashes()?);
+        let mut local_hashes = LocalHashes::new();
         let mut remote_files: BTreeMap<String, RemoteDatasetObject> = remote_objects
             .iter()
             .filter(|item| item.key.starts_with(&self.files_prefix))
@@ -455,6 +467,8 @@ impl CameraDatasetSyncService {
         tombstones.retain(|key, _| !queued_uploads.contains(key));
         self.raise_state_changed();
 
+        let synchronized = self.catalog.synchronized_hashes()?;
+        let mut updates = Vec::new();
         for tombstone in tombstones.values() {
             check(cancel)?;
             let local_path = self.local_path_from_key(&tombstone.object_key)?;
@@ -465,7 +479,13 @@ impl CameraDatasetSyncService {
                     .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| Some(count.saturating_sub(1)));
                 deleted += 1;
             }
-            self.catalog.set_synchronized(&tombstone.object_key, &tombstone_marker(&tombstone.deleted_utc))?;
+            let marker = tombstone_marker(&tombstone.deleted_utc);
+            if synchronized.get(&tombstone.object_key) != Some(&marker) {
+                updates.push((tombstone.object_key.clone(), marker));
+                if updates.len() >= CATALOG_BATCH || remote_files.contains_key(&tombstone.object_key) {
+                    self.catalog.flush_synchronized(&mut updates)?;
+                }
+            }
             if remote_files.contains_key(&tombstone.object_key) {
                 remote.delete(&tombstone.object_key, cancel).await?;
                 remote_files.remove(&tombstone.object_key);
@@ -473,57 +493,85 @@ impl CameraDatasetSyncService {
             }
         }
 
+        self.catalog.flush_synchronized(&mut updates)?;
         let local_files = self
             .enumerate_local_files()
             .into_iter()
             .map(|path| Ok((self.object_key(&self.relative_path(&path)?), path)))
             .collect::<Result<Vec<_>>>()?;
-        // Each set_synchronized is its own commit (an fsync), so rewriting every unchanged file's row was most of
-        // this phase's time.
-        let synchronized = self.catalog.synchronized_hashes()?;
-        let total = remote_files.len();
-        for (index, remote_info) in remote_files.values().enumerate() {
-            check(cancel)?;
-            self.report_phase_progress("Comparing local and remote files", index + 1, total);
-            let mut material = None;
-            // A key this PC can't map to a file, or a local copy it can't read, fails that file, not the whole sync.
-            let outcome = async {
-                let local_path = self.local_path_from_key(&remote_info.key)?;
-                if local_path.is_file()
-                    && let Some(advertised) = remote_info.sha256.as_deref().filter(|sha| !sha.is_empty())
-                {
-                    let existing = self.local_sha256(&local_path, &mut local_hashes, cancel)?;
-                    if existing.eq_ignore_ascii_case(advertised) {
-                        if synchronized.get(&remote_info.key) != Some(&existing) {
-                            self.catalog.set_synchronized(&remote_info.key, &existing)?;
-                        }
-                        return Ok(Reconciled::Unchanged);
-                    }
-                }
-                self.reconcile(&remote, remote_info, &local_path, &mut local_hashes, &mut material, cancel).await
-            }
-            .await;
-            if let Some(material) = &material {
-                try_delete(&material.path);
-            }
-            match outcome {
-                Ok(Reconciled::Downloaded) => downloaded += 1,
-                Ok(Reconciled::Conflict) => conflicts += 1,
-                Ok(Reconciled::Unchanged) => {}
-                Err(error) if is_item_error(&error) => errors.push(format!("{}: {error:#}", remote_info.key)),
-                Err(error) => return Err(error),
-            }
-        }
-
         let missing_remote = local_files
             .iter()
             .filter(|(key, _)| !remote_files.contains_key(key) && !tombstones.contains_key(key))
             .map(|(key, path)| Ok((key.clone(), self.relative_path(path)?, DatasetSyncOperation::Upload, None)))
             .collect::<Result<Vec<_>>>()?;
+
+        let changed = self
+            .compare_files(remote_files, &synchronized, &local_hashes_at_start, &mut local_hashes, &mut errors, cancel)
+            .await?;
+
+        // Only the network and verification overlap. Recheck the local file before applying each result,
+        // so an edit made while that file was waiting to download still goes through conflict detection.
+        let total = changed.len();
+        let started = Instant::now();
+        let mut transferred = 0;
+        let mut completed = 0;
+        if total > 0 {
+            self.set_running(true, Some(format!("Downloading files… 0 of {}", n0(total))));
+        }
+        let mut downloads = futures::stream::iter(changed)
+            .map(|(item, path)| {
+                let store = &remote;
+                async move {
+                    let result = self.materialize_remote(store, &item, cancel).await;
+                    (item, path, result)
+                }
+            })
+            .buffer_unordered(MAXIMUM_PARALLEL_TRANSFERS);
+        let result = async {
+            while let Some((item, path, result)) = downloads.next().await {
+                check(cancel)?;
+                let outcome = result.and_then(|material| {
+                    transferred += item.size.max(0) as u64;
+                    let action = self.reconcile(
+                        &item.key,
+                        &path,
+                        &local_hashes,
+                        &material,
+                        synchronized.get(&item.key).map(String::as_str),
+                        cancel,
+                    )?;
+                    if matches!(action, Reconciled::Downloaded | Reconciled::Unchanged) {
+                        updates.push((item.key.clone(), material.sha256.clone()));
+                    }
+                    Ok(action)
+                });
+                match outcome {
+                    Ok(Reconciled::Downloaded) => {
+                        downloaded += 1;
+                        local_hashes.remove(&self.relative_path(&path)?);
+                    }
+                    Ok(Reconciled::Conflict) => conflicts += 1,
+                    Ok(Reconciled::Unchanged | Reconciled::UploadQueued) => {}
+                    Err(error) if is_item_error(&error) => errors.push(format!("{}: {error:#}", item.key)),
+                    Err(error) => return Err(error),
+                }
+                if updates.len() >= CATALOG_BATCH {
+                    self.catalog.flush_synchronized(&mut updates)?;
+                }
+                completed += 1;
+                self.report_sync_progress("Downloading files", completed, total, started, |seconds| {
+                    format!("{:.0} KiB/s", transferred as f64 / 1024. / seconds)
+                });
+            }
+            Ok(())
+        }
+        .await;
+        drop(downloads);
+        // Save completed files even if the next request failed or the sync was cancelled.
+        self.catalog.flush_synchronized(&mut updates)?;
+        result?;
         self.catalog.queue_many(&missing_remote)?;
-        let still_local: LocalHashes =
-            local_hashes.into_iter().filter(|(relative, _)| self.root.join(relative).is_file()).collect();
-        self.catalog.set_local_hashes(&local_hashes_at_start, &still_local)?;
+        self.catalog.set_local_hashes(&local_hashes_at_start, &local_hashes)?;
         uploaded += self.process_pending_core(&remote, true, cancel).await?;
 
         if errors.is_empty() {
@@ -542,51 +590,121 @@ impl CameraDatasetSyncService {
         Ok(DatasetSyncResult { uploaded, downloaded, deleted, conflicts, errors })
     }
 
-    /// One remote file that is missing here or differs from the local copy. `material` holds the downloaded copy
-    /// until the caller deletes whatever is left of it.
-    async fn reconcile(
+    async fn compare_files(
         &self,
-        remote: &RailwayS3ObjectStore,
-        remote_info: &RemoteDatasetObject,
-        local_path: &Path,
+        remote_files: BTreeMap<String, RemoteDatasetObject>,
+        synchronized: &HashMap<String, String>,
+        local_hashes_at_start: &Arc<LocalHashes>,
         local_hashes: &mut LocalHashes,
-        material: &mut Option<RemoteMaterial>,
+        errors: &mut Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<(RemoteDatasetObject, PathBuf)>> {
+        // Compare off the async executor. Workers only read the previous cache and the files on disk.
+        let total = remote_files.len();
+        self.report_phase_progress("Comparing files", 0, total);
+        let mut updates = Vec::new();
+        let mut changed = Vec::new();
+        let started = Instant::now();
+        let mut compared = 0;
+        let service = self.this.upgrade().ok_or(Cancelled)?;
+        let mut batches = futures::stream::iter(remote_files.into_values())
+            .chunks(HASH_BATCH)
+            .map(|batch| {
+                let service = service.clone();
+                let previous = local_hashes_at_start.clone();
+                let token = cancel.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut results = Vec::with_capacity(batch.len());
+                    for item in batch {
+                        check(&token)?;
+                        let local = service.local_path_from_key(&item.key).and_then(|path| {
+                            let hash =
+                                if path.is_file() { Some(service.local_hash(&path, &previous, &token)?) } else { None };
+                            Ok((path, hash))
+                        });
+                        results.push((item, local));
+                    }
+                    anyhow::Ok(results)
+                })
+            })
+            .buffered(HASH_WORKERS);
+        while let Some(batch) = batches.next().await {
+            check(cancel)?;
+            let batch = batch??;
+            compared += batch.len();
+            for (item, local) in batch {
+                let (path, hash) = match local {
+                    Ok(local) => local,
+                    Err(error) if is_item_error(&error) => {
+                        errors.push(format!("{}: {error:#}", item.key));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some((relative, fingerprint)) = hash {
+                    let sha = &fingerprint.2;
+                    let matched = item.sha256.as_ref().is_some_and(|advertised| sha.eq_ignore_ascii_case(advertised));
+                    if matched && synchronized.get(&item.key) != Some(sha) {
+                        updates.push((item.key.clone(), sha.clone()));
+                    }
+                    local_hashes.insert(relative, fingerprint);
+                    if matched {
+                        continue;
+                    }
+                }
+                changed.push((item, path));
+            }
+            if updates.len() >= CATALOG_BATCH {
+                self.catalog.flush_synchronized(&mut updates)?;
+            }
+            self.report_sync_progress("Comparing files", compared, total, started, |_| {
+                format!("{} to download", n0(changed.len()))
+            });
+        }
+        self.catalog.flush_synchronized(&mut updates)?;
+
+        Ok(changed)
+    }
+
+    fn reconcile(
+        &self,
+        key: &str,
+        local_path: &Path,
+        local_hashes: &LocalHashes,
+        remote_material: &RemoteMaterial,
+        baseline: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Reconciled> {
-        let remote_material = material.insert(self.materialize_remote(remote, remote_info, cancel).await?);
         if !local_path.is_file() {
             validate_downloaded_file(local_path, &remote_material.path)?;
             move_file(&remote_material.path, local_path, false)?;
-            self.catalog.set_synchronized(&remote_info.key, &remote_material.sha256)?;
             self.local_files.fetch_add(1, Ordering::SeqCst);
             return Ok(Reconciled::Downloaded);
         }
 
-        let local_sha = self.local_sha256(local_path, local_hashes, cancel)?;
+        let (_, fingerprint) = self.local_hash(local_path, local_hashes, cancel)?;
+        let local_sha = fingerprint.2;
         if local_sha.eq_ignore_ascii_case(&remote_material.sha256) {
-            self.catalog.set_synchronized(&remote_info.key, &local_sha)?;
             return Ok(Reconciled::Unchanged);
         }
 
-        let baseline = self.catalog.synchronized_sha(&remote_info.key)?;
         match baseline {
             Some(baseline) if baseline.eq_ignore_ascii_case(&local_sha) => {
                 validate_downloaded_file(local_path, &remote_material.path)?;
                 move_file(&remote_material.path, local_path, true)?;
-                self.catalog.set_synchronized(&remote_info.key, &remote_material.sha256)?;
                 Ok(Reconciled::Downloaded)
             }
             Some(baseline) if baseline.eq_ignore_ascii_case(&remote_material.sha256) => {
                 self.catalog.queue(
-                    &remote_info.key,
+                    key,
                     &self.relative_path(local_path)?,
                     DatasetSyncOperation::Upload,
                     Some(&local_sha),
                 )?;
-                Ok(Reconciled::Unchanged)
+                Ok(Reconciled::UploadQueued)
             }
             _ => {
-                self.preserve_conflict(&remote_info.key, local_path, &local_sha, remote_material)?;
+                self.preserve_conflict(key, local_path, &local_sha, remote_material)?;
                 Ok(Reconciled::Conflict)
             }
         }
@@ -659,7 +777,7 @@ impl CameraDatasetSyncService {
     }
 
     // A file whose size and write time match the last hash taken of it is not read again.
-    fn local_sha256(&self, path: &Path, cache: &mut LocalHashes, cancel: &CancellationToken) -> Result<String> {
+    fn local_hash(&self, path: &Path, cache: &LocalHashes, cancel: &CancellationToken) -> Result<(String, LocalHash)> {
         let info = std::fs::metadata(path)?;
         let relative = self.relative_path(path)?;
         let length = info.len() as i64;
@@ -668,11 +786,10 @@ impl CameraDatasetSyncService {
             && known.0 == length
             && known.1 == ticks
         {
-            return Ok(known.2.clone());
+            return Ok((relative, known.clone()));
         }
         let sha = sha256_file(path, cancel)?;
-        cache.insert(relative, (length, ticks, sha.clone()));
-        Ok(sha)
+        Ok((relative, (length, ticks, sha)))
     }
 
     async fn process_pending_core(
@@ -775,13 +892,43 @@ impl CameraDatasetSyncService {
         self.raise_state_changed();
     }
 
-    fn report_phase_progress(&self, phase: &str, completed: usize, total: usize) {
+    fn report_sync_progress(
+        &self,
+        phase: &str,
+        completed: usize,
+        total: usize,
+        started: Instant,
+        detail: impl FnOnce(f64) -> String,
+    ) {
+        if !self.progress_due(completed, total) {
+            return;
+        }
+        let seconds = started.elapsed().as_secs_f64().max(0.001);
+        let rate = completed as f64 / seconds;
+        let mut status = format!("{phase}… {} of {}", n0(completed), n0(total));
+        if seconds >= 1.0 && completed > 0 && completed < total {
+            let remaining = ((total - completed) as f64 / rate).ceil() as u64;
+            status.push_str(&format!(" · {rate:.1} files/s · {}", detail(seconds)));
+            status.push_str(&format!(" · ~{}m {:02}s left", remaining / 60, remaining % 60));
+        }
+        self.set_status(status);
+        self.raise_state_changed();
+    }
+
+    fn progress_due(&self, completed: usize, total: usize) -> bool {
         let now = self.now_ticks();
         let previous = self.last_progress_notification.load(Ordering::SeqCst);
         if completed < total && previous != 0 && now - previous.min(now) < 100 {
-            return;
+            return false;
         }
         self.last_progress_notification.store(now, Ordering::SeqCst);
+        true
+    }
+
+    fn report_phase_progress(&self, phase: &str, completed: usize, total: usize) {
+        if !self.progress_due(completed, total) {
+            return;
+        }
         self.set_status(if total == 0 {
             format!("{phase}… none found.")
         } else {
@@ -800,42 +947,62 @@ impl CameraDatasetSyncService {
         // Tombstones never change once written, so only new ones (by ETag) are downloaded.
         let cached = self.catalog.cached_tombstones()?;
         let mut seen = HashMap::new();
+        let mut missing = Vec::new();
         for item in objects.iter().filter(|item| item.key.starts_with(&self.tombstones_prefix)) {
-            let temporary = temporary_path()?;
-            let loaded: Result<()> = async {
-                let etag = item.etag.as_deref().filter(|etag| !etag.is_empty());
-                let content = match (etag, cached.get(&item.key)) {
-                    (Some(etag), Some(known)) if known.0 == etag => known.1.clone(),
-                    _ => match remote.download(&item.key, &temporary, cancel).await {
-                        // Its file was uploaded again since the listing, which removes the tombstone: nothing to apply.
-                        Err(error) if is_not_found(&error) => return Ok(()),
-                        downloaded => {
-                            downloaded?;
-                            tokio::fs::read(&temporary).await?
-                        }
-                    },
-                };
-                if let Some(etag) = etag {
-                    seen.insert(item.key.clone(), (etag.to_string(), content.clone()));
-                }
-                match serde_json::from_slice::<Option<DatasetTombstone>>(strip_bom(&content)) {
-                    // One whose key maps to no file here is ignored: applying it would stop every sync.
-                    Ok(Some(tombstone))
-                        if tombstone.schema_version == 1
-                            && tombstone.object_key.starts_with(&self.files_prefix)
-                            && self.local_path_from_key(&tombstone.object_key).is_ok() =>
-                    {
-                        result.insert(tombstone.object_key.clone(), tombstone);
-                    }
-                    Ok(_) => {}
-                    Err(_) => self.set_status(format!("Ignored an invalid remote tombstone: {}", item.key)),
-                }
-                Ok(())
+            check(cancel)?;
+            if let Some(etag) = item.etag.as_deref().filter(|tag| !tag.is_empty())
+                && let Some(known) = cached.get(&item.key)
+                && known.0 == etag
+            {
+                seen.insert(item.key.clone(), known.clone());
+            } else {
+                missing.push(item.clone());
             }
-            .await;
-            try_delete(&temporary);
-            loaded?;
         }
+        let started = Instant::now();
+        let total = missing.len();
+        let mut completed = 0;
+        let cached_count = seen.len();
+        let mut requests = futures::stream::iter(missing)
+            .map(|item| async move {
+                let material = self.materialize_remote(remote, &item, cancel).await?;
+                let bytes = tokio::fs::read(&material.path).await?;
+                anyhow::Ok((item.key, item.etag.unwrap_or_default(), bytes))
+            })
+            .buffer_unordered(MAXIMUM_PARALLEL_TRANSFERS);
+        while let Some(response) = requests.next().await {
+            check(cancel)?;
+            match response {
+                // A re-upload after the listing removes the tombstone. It no longer applies.
+                Err(error) if is_not_found(&error) => {}
+                Err(error) => return Err(error),
+                Ok((key, etag, content)) => {
+                    seen.insert(key, (etag, content));
+                }
+            }
+            completed += 1;
+            self.report_sync_progress("Downloading deletion records", completed, total, started, |_| {
+                format!("{} cached", n0(cached_count))
+            });
+        }
+        // Apply in listing order even when requests finish out of order.
+        for item in objects.iter().filter(|item| item.key.starts_with(&self.tombstones_prefix)) {
+            check(cancel)?;
+            let Some((_, content)) = seen.get(&item.key) else { continue };
+            match serde_json::from_slice::<Option<DatasetTombstone>>(strip_bom(content)) {
+                // One whose key maps to no file here is ignored: applying it would stop every sync.
+                Ok(Some(tombstone))
+                    if tombstone.schema_version == 1
+                        && tombstone.object_key.starts_with(&self.files_prefix)
+                        && self.local_path_from_key(&tombstone.object_key).is_ok() =>
+                {
+                    result.insert(tombstone.object_key.clone(), tombstone);
+                }
+                Ok(_) => {}
+                Err(_) => self.set_status(format!("Ignored an invalid remote tombstone: {}", item.key)),
+            }
+        }
+        seen.retain(|_, (etag, _)| !etag.is_empty());
         self.catalog.set_cached_tombstones(&cached, &seen)?;
         Ok(result)
     }
@@ -846,23 +1013,21 @@ impl CameraDatasetSyncService {
         item: &RemoteDatasetObject,
         cancel: &CancellationToken,
     ) -> Result<RemoteMaterial> {
-        let temporary = temporary_path()?;
-        // A failed or cancelled download leaves no material for the caller to clean up.
-        let computed =
-            match remote.download(&item.key, &temporary, cancel).await.and_then(|()| sha256_file(&temporary, cancel)) {
-                Ok(computed) => computed,
-                Err(error) => {
-                    try_delete(&temporary);
-                    return Err(error);
-                }
-            };
+        check(cancel)?;
+        let mut material = RemoteMaterial { path: temporary_path()?, sha256: String::new() };
+        remote.download(&item.key, &material.path, cancel).await?;
+        let token = cancel.clone();
+        let material = tokio::task::spawn_blocking(move || {
+            material.sha256 = sha256_file(&material.path, &token)?;
+            anyhow::Ok(material)
+        })
+        .await??;
         if let Some(advertised) = &item.sha256
-            && !advertised.eq_ignore_ascii_case(&computed)
+            && !advertised.eq_ignore_ascii_case(&material.sha256)
         {
-            try_delete(&temporary);
             return Err(invalid_data(format!("Remote hash metadata does not match {}.", item.key)));
         }
-        Ok(RemoteMaterial { path: temporary, sha256: computed })
+        Ok(material)
     }
 
     fn preserve_conflict(&self, key: &str, local_path: &Path, local_sha: &str, remote: &RemoteMaterial) -> Result<()> {

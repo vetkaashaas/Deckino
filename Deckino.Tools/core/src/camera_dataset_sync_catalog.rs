@@ -43,8 +43,9 @@ pub type QueuedOperation = (String, String, DatasetSyncOperation, Option<String>
 pub type RemoteHashes = HashMap<String, (String, i64, String)>;
 /// tombstone key → (ETag, content).
 pub type CachedTombstones = HashMap<String, (String, Vec<u8>)>;
-/// relative path → (length, write ticks, sha256).
-pub type LocalHashes = HashMap<String, (i64, i64, String)>;
+/// Length, write ticks and SHA-256 of a local file.
+pub type LocalHash = (i64, i64, String);
+pub type LocalHashes = HashMap<String, LocalHash>;
 
 const SCHEMA: &str = "
     PRAGMA journal_mode=WAL;
@@ -222,6 +223,21 @@ impl CameraDatasetSyncCatalog {
 
     pub fn set_synchronized(&self, key: &str, sha256: &str) -> Result<()> {
         set_object_core(&self.gate(), key, sha256)
+    }
+
+    /// Commit completed work together, never holding the catalogue lock while waiting for a transfer.
+    pub fn flush_synchronized(&self, updates: &mut Vec<(String, String)>) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut connection = self.gate();
+        let transaction = connection.transaction()?;
+        for (key, sha) in updates.iter() {
+            set_object_core(&transaction, key, sha)?;
+        }
+        transaction.commit()?;
+        updates.clear();
+        Ok(())
     }
 
     pub fn add_conflict(&self, conflict: &DatasetSyncConflict) -> Result<()> {
@@ -426,10 +442,9 @@ impl CameraDatasetSyncCatalog {
 }
 
 fn set_object_core(connection: &Connection, key: &str, sha256: &str) -> Result<()> {
-    connection.execute(
+    connection.prepare_cached(
         "INSERT INTO objects(object_key, sha256) VALUES(?1, ?2) ON CONFLICT(object_key) DO UPDATE SET sha256 = excluded.sha256;",
-        params![key, sha256],
-    )?;
+    )?.execute(params![key, sha256])?;
     Ok(())
 }
 

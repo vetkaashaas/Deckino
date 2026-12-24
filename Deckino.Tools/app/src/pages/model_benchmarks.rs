@@ -1274,7 +1274,12 @@ fn set_results(side: &str, score: &SetBenchmarkScore) -> Div {
     let rate = |value: Option<f64>| value.map_or_else(|| "—".into(), set_percent);
     let answered = s.multi_set_accepted;
     let correct = answered - s.multi_set_wrong;
-    v_flex().gap(px(6.)).child(ui::heading(format!("{side}  ·  {}", score.set_version), 14.)).child(ui::stats(vec![
+    let heading = v_flex().gap(px(6.)).child(ui::heading(format!("{side}  ·  {}", score.set_version), 14.));
+    let heading = heading.when_some(score.confidence_scale, |el, scale| {
+        let recipe = score.recipe.as_deref().unwrap_or("legacy");
+        el.child(ui::dim(format!("Recipe {recipe} · confidence scale {scale:.1}")))
+    });
+    heading.child(ui::stats(vec![
         ui::stat_tile(
             "Accepted accuracy",
             rate(s.multi_set_precision),

@@ -71,6 +71,49 @@ GLOBAL_LOSS_WEIGHT = 0.5
 ARTWORK_LOSS_WEIGHT = 2.0
 ARTWORK_LABEL_SMOOTHING = 0.05
 CONTRASTIVE_WEIGHT = 0.25
+RECIPES = ("baseline", "balanced", "details", "hard", "combined")
+
+
+class _DetailNetwork(EmbeddingNetwork):
+    """Keep the same phone input and backbone. Pack detail crops inside the exported graph."""
+
+    def forward(self, images: Tensor) -> Tensor:
+        def resize(region: Tensor, height: int, width: int) -> Tensor:
+            return F.interpolate(region, size=(height, width), mode="bilinear", align_corners=False)
+
+        # Full card with border, symbol and both lower corners of the art box, then both halves of the footer.
+        card = resize(images, 336, 240)
+        details = torch.cat([resize(images[:, :, y:y + 84, x:x + 60], 112, 80)
+                             for y, x in ((222, 252), (166, 8), (166, 252))], dim=2)
+        footer = resize(images[:, :, 392:448, :], 112, 320)
+        return super().forward(torch.cat((torch.cat((card, details), dim=3), footer), dim=2))
+
+
+def _network(recipe: str, dimension: int, pretrained: bool) -> EmbeddingNetwork:
+    if recipe not in RECIPES:
+        raise ValueError(f"Unknown set training recipe: {recipe}")
+    network = _DetailNetwork if recipe in ("details", "combined") else EmbeddingNetwork
+    return network(dimension, pretrained=pretrained)
+
+
+def _artwork_loss(logits: Tensor, valid: Tensor, targets: Tensor) -> Tensor:
+    # Built-in smoothing would assign probability to -inf padding in shorter artwork groups.
+    log_probs = F.log_softmax(logits.masked_fill(~valid, -torch.inf), dim=1)
+    nll = -log_probs.gather(1, targets[:, None]).squeeze(1)
+    smooth = -log_probs.masked_fill(~valid, 0.).sum(1) / valid.sum(1)
+    return torch.lerp(nll, smooth, ARTWORK_LABEL_SMOOTHING).mean()
+
+
+def _hard_pair_loss(embeddings: Tensor, labels: Tensor, artwork: Tensor, printing: Tensor) -> Tensor:
+    """Pull paired views closer than the strongest different printing of this same artwork in the batch."""
+    scores = embeddings @ embeddings.T
+    same = printing[:, None] == printing[None, :]
+    siblings = artwork[:, None] == artwork[None, :]
+    positives = labels[:, None] == labels[None, :]
+    positives.fill_diagonal_(False)
+    hardest_positive = scores.masked_fill(~positives, 2.).amin(1)
+    hardest_negative = scores.masked_fill(~siblings | same, -2.).amax(1)
+    return F.relu(0.1 + hardest_negative - hardest_positive).mean()
 
 
 @dataclass(frozen=True)
@@ -235,6 +278,9 @@ def _reference(data_root: Path, face: PrintingFace) -> Image.Image:
         cached.parent.mkdir(parents=True, exist_ok=True)
         image.save(temporary, "JPEG", quality=95, subsampling=0)
         temporary.replace(cached)
+        # Select checkpoints against the same JPEG pixels used on subsequent reads and during export.
+        with Image.open(cached) as saved:
+            return saved.convert("RGB")
     with contextlib.suppress(OSError):
         temporary.unlink(missing_ok=True)
     return image
@@ -487,6 +533,20 @@ def _set_balanced_weights(photos: Sequence[SetPhoto], faces: Sequence[PrintingFa
     return [min(w, cap) for w in raw]
 
 
+def _printing_balanced_weights(photos: Sequence[SetPhoto], faces: Sequence[PrintingFace]) -> list[float]:
+    """Share each printing's mass across repeated captures, then temper sets with many distinct printings."""
+    by_id = {face.printing_id: face.set_code for face in faces}
+    shots: dict[str, int] = defaultdict(int)
+    for photo in photos:
+        shots[photo.printing_id] += 1
+    diversity: dict[str, int] = defaultdict(int)
+    for pid in shots:
+        diversity[by_id[pid]] += 1
+    raw = [1. / (shots[p.printing_id] * math.sqrt(diversity[by_id[p.printing_id]])) for p in photos]
+    cap = 4. * float(np.median(raw)) if raw else 0.
+    return [min(weight, cap) for weight in raw]
+
+
 def _preload_matching_scans(
     data_root: Path, photos: Sequence[SetPhoto], faces: Sequence[PrintingFace], workers: int
 ) -> list[Tensor | None]:
@@ -586,16 +646,15 @@ class _ValidationEvaluator:
             for start in range(0, len(self.scan_tensors), 128):
                 batch = torch.stack(self.scan_tensors[start : start + 128]).to(device, non_blocking=True)
                 x = (batch.float() / 255.0 - norm_mean) / norm_std
-                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                    ref_chunks.append(model(x).float())
-            refs = torch.cat(ref_chunks).cpu()
+                ref_chunks.append(model(x))
+            # The shipped reference table stores half-precision rows. Queries stay in float32.
+            refs = torch.cat(ref_chunks).half().cpu().float()
 
             q_chunks: list[Tensor] = []
             for start in range(0, len(self.photo_tensors), 128):
                 batch = torch.stack(self.photo_tensors[start : start + 128]).to(device, non_blocking=True)
                 x = (batch.float() / 255.0 - norm_mean) / norm_std
-                with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-                    q_chunks.append(model(x).float())
+                q_chunks.append(model(x))
             queries = torch.cat(q_chunks).cpu()
         finally:
             if was_training:
@@ -659,29 +718,36 @@ class PhotoPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
 class GroupBatchSampler(Sampler[list[int]]):
     """Batches of whole artwork groups (at most GROUP_CAP printings each), so other printings are the negatives."""
 
-    def __init__(self, faces: Sequence[PrintingFace], batch_size: int) -> None:
+    def __init__(self, faces: Sequence[PrintingFace], batch_size: int, seed: int = 20261129) -> None:
         groups: dict[str, list[int]] = defaultdict(list)
         for index, face in enumerate(faces):
             # A resumed run's class whose image is gone keeps its head row but has no scan to draw.
             if face.image_path:
                 groups[face.illustration_id].append(index)
         self.groups, self.batch_size = list(groups.values()), batch_size
+        self.batches: list[list[int]] = []
+        self.plan_epoch(seed)
 
-    def __iter__(self) -> Iterator[list[int]]:
-        order = random.sample(self.groups, len(self.groups))
+    def plan_epoch(self, seed: int) -> None:
+        # Whole groups leave gaps. Plan their actual batches so progress cannot exceed 100%.
+        rng = random.Random(seed)
+        self.batches = []
         batch: list[int] = []
-        for group in order:
+        for group in rng.sample(self.groups, len(self.groups)):
             # A small batch (after an out-of-memory retry) still takes a group, never an empty batch.
-            members = random.sample(group, min(GROUP_CAP, self.batch_size, len(group)))
+            members = rng.sample(group, min(GROUP_CAP, self.batch_size, len(group)))
             if batch and len(batch) + len(members) > self.batch_size:
-                yield batch
+                self.batches.append(batch)
                 batch = []
             batch.extend(members)
         if len(batch) >= 2:
-            yield batch
+            self.batches.append(batch)
+
+    def __iter__(self) -> Iterator[list[int]]:
+        return iter(self.batches)
 
     def __len__(self) -> int:
-        return math.ceil(sum(min(GROUP_CAP, self.batch_size, len(group)) for group in self.groups) / self.batch_size)
+        return len(self.batches)
 
 
 def _normalize(views: Tensor) -> Tensor:
@@ -723,7 +789,7 @@ def _photo_candidates(photos: Sequence[SetPhoto], faces: Sequence[PrintingFace])
 
 def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs: int, batch_size: int,
               learning_rate: float, workers: int, device_name: str, cuda_device_index: int | None, seed: int,
-              resume: Path | None) -> dict[str, Any]:
+              resume: Path | None, recipe: str | None = None) -> dict[str, Any]:
     if epochs < 1 or batch_size < 8:
         raise ValueError("epochs must be positive and the batch at least 8 printings")
     torch.manual_seed(seed)
@@ -738,20 +804,32 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         raise ValueError("Fewer than two printings share an artwork: download the printing images first")
     split, _, labelled_count = _camera_split(data_root, faces)
     photos, photo_candidates = _photo_candidates(split.training, faces)
-    val_evaluator = _ValidationEvaluator(data_root, split.validation, faces, workers)
+    checkpoint = torch.load(resume, map_location="cpu", weights_only=False) if resume is not None else None
+    previous = checkpoint["config"] if checkpoint is not None else {}
+    if checkpoint is not None and recipe is not None and recipe != previous.get("recipe", "baseline"):
+        raise ValueError("Cannot change the set recipe while resuming. Start a new run.")
+    recipe = recipe or previous.get("recipe", "baseline")
+    hard_pairs = recipe in ("hard", "combined")
+    independent = (previous.get("independent_calibration", False) if checkpoint is not None else
+                   min(len(split.validation), len(split.calibration)) >= MIN_VALIDATION_FOR_SELECTION)
+    selection = split.validation if independent else split.validation + split.calibration
+    val_evaluator = _ValidationEvaluator(data_root, selection, faces, workers)
     # At least two scans (one group) per batch, and the total still the batch asked for.
     real_pairs = min(REAL_PAIRS_PER_BATCH, len(photos), batch_size // 2 - 2)
     emit("set_dataset", printings=len({face.printing_id for face in faces}), faces=len(faces),
          artworks=len({face.illustration_id for face in faces}), labelled_photos=labelled_count, benchmark_excluded=split.excluded,
-         training_photos=len(photos), validation_photos=len(val_evaluator.eligible), **excluded)
+         training_photos=len(photos), validation_photos=len(val_evaluator.eligible), recipe=recipe,
+         calibration_photos=len(split.calibration) if independent else 0, **excluded)
 
     device = _device(device_name, cuda_device_index)
     enable_cuda_tf32(device)
-    model = EmbeddingNetwork(EMBEDDING_DIM, pretrained=resume is None).to(device)
+    model = _network(recipe, EMBEDDING_DIM, pretrained=resume is None).to(device)
     head = ArcMarginProduct(EMBEDDING_DIM, len(faces)).to(device)
     groups = {art: index for index, art in enumerate(sorted({face.illustration_id for face in faces}))}
     face_groups_cpu = [groups[face.illustration_id] for face in faces]
     class_groups = torch.tensor(face_groups_cpu, device=device)
+    printing_ids = {pid: index for index, pid in enumerate(sorted({face.printing_id for face in faces}))}
+    class_printings = torch.tensor([printing_ids[face.printing_id] for face in faces], device=device)
     # Precompute compact artwork-member table so within-artwork cross-entropy runs on [B, ~12] instead of [B, 79,901].
     art_members: list[list[int]] = [[] for _ in range(len(groups))]
     face_pos_cpu = [0] * len(faces)
@@ -782,11 +860,11 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
               "camera_split": "oracle-v1", "split_fingerprint": split.fingerprint,
               "benchmark_excluded": split.excluded,
               "real_photo_pairs_per_batch": real_pairs, "group_cap": GROUP_CAP,
-              "validation_photos": len(val_evaluator.eligible),
+              "validation_photos": len(val_evaluator.eligible), "recipe": recipe,
+              "independent_calibration": independent, "calibration_photos": len(split.calibration) if independent else 0,
               "selection_metric": "real_validation" if val_evaluator.active else "train_loss"}
     start_epoch, best_loss, best_val_score = 0, math.inf, -math.inf
-    if resume is not None:
-        checkpoint = torch.load(resume, map_location="cpu", weights_only=False)
+    if checkpoint is not None:
         if checkpoint.get("config", {}).get("split_fingerprint") != split.fingerprint:
             raise ValueError("Camera split changed or checkpoint predates grouped validation. Start a new set run.")
         if checkpoint.get("config", {}).get("classes") != len(faces):
@@ -808,8 +886,8 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         emit("set_checkpoint_resumed", completed_epoch=start_epoch)
     _write_json(output / "configuration.json", config)
 
-    loader = DataLoader(_RawScanDataset(data_root, faces),
-                        batch_sampler=GroupBatchSampler(faces, max(2, batch_size // 2 - real_pairs)),
+    sampler = GroupBatchSampler(faces, max(2, batch_size // 2 - real_pairs), seed + start_epoch)
+    loader = DataLoader(_RawScanDataset(data_root, faces), batch_sampler=sampler,
                         num_workers=workers, pin_memory=device.type == "cuda",
                         prefetch_factor=4 if workers else None, persistent_workers=workers > 0)
     real_frames_ram: list[Tensor] | None = None
@@ -820,7 +898,8 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         real_frames_ram = _preload_real_photo_frames(photos, workers)
         real_scan_frames_ram = _preload_matching_scans(data_root, photos, faces, workers)
         real_corners = [photo.corners for photo in photos]
-        real_sampler = _EndlessIndexBatches(len(photos), real_pairs, weights=_set_balanced_weights(photos, faces))
+        weighting = _printing_balanced_weights if recipe in ("balanced", "combined") else _set_balanced_weights
+        real_sampler = _EndlessIndexBatches(len(photos), real_pairs, weights=weighting(photos, faces))
     degrade = CameraDegradation()
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
@@ -836,6 +915,8 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         temporary.replace(path)
 
     for epoch in range(start_epoch + 1, epochs + 1):
+        if epoch > start_epoch + 1:
+            sampler.plan_epoch(seed + epoch - 1)
         started, batches = time.monotonic(), 0
         running_loss = torch.zeros((), device=device)
         reported = started
@@ -845,7 +926,15 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             max_k = max(face_art_len_cpu[idx] for idx in labels_cpu.tolist())
             scans_u8 = scans_u8_cpu.to(device, non_blocking=True)
             scan_views_f32 = _gpu_scan_pair_views(scans_u8)
-            images = [(degrade(scan_views_f32) - norm_mean) / norm_std]
+            scans = degrade(scan_views_f32)
+            if hard_pairs and random.random() < 0.5:
+                # Simulate a small card in a distant phone frame. Preserve one full-resolution view per pair.
+                first, second = scans.chunk(2)
+                width = random.choice((120, 160, 200))
+                small = F.interpolate(second, size=(width * 7 // 5, width), mode="area")
+                scans = torch.cat((first, F.interpolate(small, size=second.shape[-2:], mode="bilinear",
+                                                        align_corners=False)))
+            images = [(scans - norm_mean) / norm_std]
             labels = labels_cpu.to(device, non_blocking=True)
             labels = torch.cat((labels, labels))
             photo_indices_list: list[int] | None = None
@@ -877,13 +966,13 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             batch_arts = class_groups[labels]
             cand_idx = art_member_table[batch_arts, :max_k]
             valid = col_arange[:, :max_k] < art_lengths[batch_arts].unsqueeze(1)
-            group_logits = logits.gather(1, cand_idx).float().masked_fill(~valid, -torch.inf)
-            artwork_loss = nn.functional.cross_entropy(
-                group_logits, face_pos_in_art[labels], label_smoothing=ARTWORK_LABEL_SMOOTHING
-            )
+            group_logits = logits.gather(1, cand_idx).float()
+            artwork_loss = _artwork_loss(group_logits, valid, face_pos_in_art[labels])
             loss = (GLOBAL_LOSS_WEIGHT * global_loss.float()
                     + ARTWORK_LOSS_WEIGHT * artwork_loss
                     + CONTRASTIVE_WEIGHT * _supervised_contrastive_loss(embeddings_f32, labels, 0.07))
+            if hard_pairs:
+                loss = loss + _hard_pair_loss(embeddings_f32, labels, batch_arts, class_printings[labels])
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
@@ -921,13 +1010,15 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     return {"model_version": model_version, "best_loss": best_loss}
 
 
-def _load_model(checkpoint_path: Path, device: torch.device, split_fingerprint: str | None = None) -> EmbeddingNetwork:
+def _load_model(checkpoint_path: Path, device: torch.device,
+                split_fingerprint: str | None = None) -> tuple[dict[str, Any], EmbeddingNetwork]:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if split_fingerprint is not None and checkpoint["config"].get("split_fingerprint") != split_fingerprint:
         raise ValueError("Cannot recalibrate on a different camera split. Start a new run or score the exported model.")
-    model = EmbeddingNetwork(int(checkpoint["config"]["embedding_dim"]), pretrained=False)
+    config = checkpoint["config"]
+    model = _network(config.get("recipe", "baseline"), int(config["embedding_dim"]), pretrained=False)
     model.load_state_dict(checkpoint["model_state"])
-    return model.to(device).eval()
+    return config, model.to(device).eval()
 
 
 class _CleanScans(Dataset[Tensor]):
@@ -1100,7 +1191,7 @@ def _summarize_raw_scores(raw_rows: Sequence[tuple[SetPhoto, list[tuple[str, flo
     for photo, ranked in raw_rows:
         scores_arr = np.array([score for _, score in ranked], dtype=np.float64)
         weights = np.exp(scale * (scores_arr - scores_arr[0]))
-        confidence = round(float(weights[0] / weights.sum()), 4)
+        confidence = float(weights[0] / weights.sum())
         predicted = ranked[0][0]
         results.append({"image": photo.image_path.name, "printing_id": photo.printing_id,
                         "predicted": predicted, "confidence": confidence,
@@ -1115,7 +1206,7 @@ def _real_scores(model: EmbeddingNetwork, photos: Sequence[SetPhoto], references
 
 def _summary(results: list[dict[str, Any]]) -> dict[str, Any]:
     confident = [item for item in results if item["confidence"] >= 0.9]
-    return {"count": len(results),
+    return {"count": len(results), "accepted": len(confident), "abstained": len(results) - len(confident),
             "top1": round(sum(item["correct"] for item in results) / len(results), 4) if results else None,
             "confident_share": round(len(confident) / len(results), 4) if results else None,
             "confident_precision": round(sum(item["correct"] for item in confident) / len(confident), 4)
@@ -1140,14 +1231,19 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
         raise ValueError("None of this run's printings are in the catalogue's downloaded images: run Scryfall Sync "
                          "again")
     split, benchmark, _ = _camera_split(data_root, faces)
-    model = _load_model(checkpoint, device, split.fingerprint)
+    config, model = _load_model(checkpoint, device, split.fingerprint)
     references, queries = _embed_eval_pairs(model, data_root, faces, device, batch_size, workers, CameraDegradation())
+    references = references.half().float()
     references_np = references.numpy()
-    val_raw = _real_raw_scores(model, split.validation, references, faces, device)
-    confidence_scale = _fit_confidence_scale(val_raw)
+    independent = config.get("independent_calibration", False)
+    selection = split.validation if independent else split.validation + split.calibration
+    val_raw = _real_raw_scores(model, selection, references, faces, device)
+    calibration = _real_raw_scores(model, split.calibration, references, faces, device) if independent else []
+    confidence_scale = _fit_confidence_scale(calibration)
     np.save(artifact_root / "printing-embeddings.npy", references_np.astype(np.float16))
     _write_json(artifact_root / "printing-embeddings.json", {
         "set_schema_version": SET_SCHEMA_VERSION, "dtype": "float16", "dimension": int(references.shape[1]),
+        "recipe": config.get("recipe", "baseline"),
         "confidence_scale": confidence_scale,
         "keys": [face.key for face in faces]})
     emit("set_references_embedded", faces=len(faces), confidence_scale=confidence_scale)
@@ -1176,18 +1272,19 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
                 np.maximum(printing_scores[:, col], sim[:, j], out=printing_scores[:, col])
         best_cols = printing_scores.argmax(axis=1)
         max_scores = printing_scores[np.arange(len(members)), best_cols]
-        weights = np.exp(CONFIDENCE_SCALE * (printing_scores - max_scores[:, None]))
+        weights = np.exp(confidence_scale * (printing_scores - max_scores[:, None]))
         confidences = weights[np.arange(len(members)), best_cols] / weights.sum(axis=1)
         for row_i, face_idx in enumerate(members):
             face = faces[face_idx]
             predicted = unique_printings[int(best_cols[row_i])]
             synthetic.append({"image": face.key, "printing_id": face.printing_id, "predicted": predicted,
-                              "confidence": round(float(confidences[row_i]), 4), "candidates": n_printings,
+                              "confidence": float(confidences[row_i]), "candidates": n_printings,
                               "correct": predicted == face.printing_id})
     report = {"set_schema_version": SET_SCHEMA_VERSION, "model_version": artifact_root.name,
               "camera_split": "oracle-v1", "split_fingerprint": split.fingerprint,
               "printings": len({face.printing_id for face in faces}), "artworks": len(by_art),
               "confidence_scale": confidence_scale,
+              "recipe": config.get("recipe", "baseline"), "calibration_photos": len(calibration),
               "synthetic": _summary(synthetic),
               "real_validation": _summarize_raw_scores(val_raw, scale=confidence_scale),
               "benchmark": _real_scores(model, benchmark, references, faces, device, scale=confidence_scale)}
@@ -1213,7 +1310,8 @@ class _NormalizedNetwork(nn.Module):
 
 def export_set(checkpoint: Path) -> Path:
     """printing.onnx beside the checkpoint: input ``card`` [1, 3, 448, 320] float RGB in [0, 1], output ``embedding``."""
-    model = _NormalizedNetwork(_load_model(checkpoint, torch.device("cpu"))).eval()
+    _, network = _load_model(checkpoint, torch.device("cpu"))
+    model = _NormalizedNetwork(network).eval()
     path = checkpoint.parent / "printing.onnx"
     dummy = torch.rand(1, 3, CARD_SIZE[1], CARD_SIZE[0])
     options = dict(input_names=["card"], output_names=["embedding"], opset_version=17)
@@ -1254,7 +1352,10 @@ class ShippedSetModel:
                 raise ValueError(f"{version} is missing {name}")
         meta = json.loads((root / "printing-embeddings.json").read_text(encoding="utf-8"))
         keys = meta["keys"]
+        self.recipe = meta.get("recipe")
         self.confidence_scale = float(meta.get("confidence_scale", CONFIDENCE_SCALE))
+        if not 0 < self.confidence_scale <= CONFIDENCE_SCALE:
+            raise ValueError("Invalid confidence scale in printing-embeddings.json")
         self.references = torch.from_numpy(np.load(root / "printing-embeddings.npy").astype(np.float32))
         self.faces = [PrintingFace(key.rsplit(":", 1)[0], int(key.rsplit(":", 1)[1]), "", "", "", "", "")
                       for key in keys]
@@ -1391,6 +1492,7 @@ def score_set_benchmark(training_root: Path, version: str, output: Path,
     breakdowns = {field: _breakdown(rows, field) for field in
                   ("task", "set_code", "candidate_band", "width_band", "edge_band")}
     report = {"set_version": version, "scored_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "recipe": model.recipe, "confidence_scale": model.confidence_scale,
               "cohort": "final-v1" if final else "development",
               "comparison_id": hashlib.sha256(json.dumps(sorted(comparisons)).encode()).hexdigest(),
               "counts": {"photos": len(rows), "to_check": to_check,

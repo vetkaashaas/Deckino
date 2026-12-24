@@ -6,10 +6,10 @@ import type { NormalizedPoint } from '@/extraction/types';
 import { homographyCoefficients, type RgbImage } from '@/recognition/artwork/recognition-crop';
 
 // Matches set_identifier.py: printing.onnx takes [1, 3, 448, 320] float32 RGB in [0, 1] and outputs an L2-normalized
-// 128-d embedding. Candidate printings are ranked by cosine similarity and softmaxed at CONFIDENCE_SCALE.
+// 128-d embedding. Each model calibrates its softmax scale on held-out photos. Legacy versions used 30.
 const CARD_WIDTH = 320;
 const CARD_HEIGHT = 448;
-const CONFIDENCE_SCALE = 30.0;
+const LEGACY_CONFIDENCE_SCALE = 30.0;
 const MIN_CONFIDENCE = 0.9;
 
 export interface SetMatch {
@@ -44,7 +44,7 @@ export async function loadSetIdentifier(modelVersion: string, modelUri: string):
         }),
       ]);
       const inferMs = Date.now() - started;
-      const match = rankCandidates(embedding, response.dimension, response.embeddings, printingIds);
+      const match = rankCandidates(embedding, response.dimension, response.embeddings, printingIds, response.confidenceScale);
       return match ? { ...match, inferMs } : null;
     },
   };
@@ -132,8 +132,10 @@ function rankCandidates(
   dimension: number,
   references: readonly { printingId: string; faceIndex: number; vector: string }[],
   printingIds: readonly string[],
+  confidenceScale = LEGACY_CONFIDENCE_SCALE,
 ): { printingId: string; confidence: number; score: number } | null {
   if (dimension <= 0 || query.length !== dimension) return null;
+  if (!Number.isFinite(confidenceScale) || confidenceScale <= 0 || confidenceScale > 30) return null;
   const bestByPrinting = new Map<string, number>();
   for (const ref of references) {
     const id = ref.printingId.toLowerCase();
@@ -155,10 +157,10 @@ function rankCandidates(
   const top = scored[0];
   let expSum = 0;
   for (const item of scored) {
-    expSum += Math.exp((item.score - top.score) * CONFIDENCE_SCALE);
+    expSum += Math.exp((item.score - top.score) * confidenceScale);
   }
   const confidence = 1 / expSum;
-  if (confidence < MIN_CONFIDENCE) return null;
+  if (!Number.isFinite(confidence) || confidence < MIN_CONFIDENCE) return null;
   return { printingId: top.printingId, confidence, score: top.score };
 }
 

@@ -6059,7 +6059,8 @@
       "SetEmbeddingsResponse": {
         "required": [
           "dimension",
-          "embeddings"
+          "embeddings",
+          "confidenceScale"
         ],
         "type": "object",
         "properties": {
@@ -6072,6 +6073,10 @@
             "items": {
               "$ref": "#/components/schemas/PrintingEmbedding"
             }
+          },
+          "confidenceScale": {
+            "type": "number",
+            "format": "double"
           }
         }
       },

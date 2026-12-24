@@ -11,6 +11,8 @@ from .events import fail
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .set_identifier import RECIPES
+
     parser = argparse.ArgumentParser(prog="deckino-training")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -357,7 +359,9 @@ def build_parser() -> argparse.ArgumentParser:
     extraction_mobile_parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="cpu")
 
     set_train_parser = subparsers.add_parser(
-        "train-set", help="Train the set identifier on the printings that share an artwork (whole card)")
+        "train-set", help="Train the set identifier on printings sharing an artwork")
+    set_train_parser.add_argument("--recipe", choices=RECIPES,
+                                  help="Defaults to baseline for new runs and the saved recipe for resumes")
     set_train_parser.add_argument("--data-root", type=Path, required=True)
     set_train_parser.add_argument("--artifacts-root", type=Path, required=True)
     set_train_parser.add_argument("--model-version", required=True)
@@ -472,7 +476,7 @@ def run(arguments: argparse.Namespace) -> int:
         from .set_identifier import train_set
         train_set(arguments.data_root, arguments.artifacts_root, arguments.model_version, arguments.epochs,
                   arguments.batch_size, arguments.learning_rate, arguments.workers, arguments.device,
-                  arguments.cuda_device_index, arguments.seed, arguments.resume)
+                  arguments.cuda_device_index, arguments.seed, arguments.resume, arguments.recipe)
         return 0
     if arguments.command == "evaluate-set":
         from .set_identifier import evaluate_set

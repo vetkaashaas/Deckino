@@ -33,6 +33,7 @@ class PhotoSplit:
     validation: list[SetPhoto]
     excluded: int
     fingerprint: str
+    calibration: list[SetPhoto]
 
 
 def _digest(rows: list[tuple]) -> str:
@@ -115,14 +116,16 @@ def split_photos(data_root: Path, photos: Sequence[SetPhoto], benchmark: Sequenc
     representative = {}
     for oid in sorted(by_card):
         representative.setdefault(find(by_card[oid]), oid)
-    training, validation, records = [], [], []
+    training, validation, calibration, records = [], [], [], []
     for i, photo in enumerate(photos):
         group = find(i)
         if group in excluded:
             continue
         key = "oracle:" + representative[group]
         val = int(hashlib.sha256(key.encode()).hexdigest()[:15], 16) % 1000 < VALIDATION_SHARE * 1000
-        (validation if val else training).append(photo)
+        # Keep the original training boundary. Reserve half the validation components for temperature fitting.
+        calibrate = val and hashlib.sha256(("calibration:" + key).encode()).digest()[0] < 128
+        (calibration if calibrate else validation if val else training).append(photo)
         records.append((photo.image_path.relative_to(camera).as_posix(), photo.oracle_id, photo.printing_id,
                         photo.corners, val))
-    return PhotoSplit(training, validation, len(photos) - len(records), _digest(records))
+    return PhotoSplit(training, validation, len(photos) - len(records), _digest(records), calibration)

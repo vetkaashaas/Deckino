@@ -35,8 +35,32 @@ const STAGES: &[(&str, &str)] = &[
 
 pub const EPOCHS: i32 = 20;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SetRecipe {
+    #[default]
+    Baseline,
+    Balanced,
+    Details,
+    Hard,
+    Combined,
+}
+
+impl SetRecipe {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Balanced => "balanced",
+            Self::Details => "details",
+            Self::Hard => "hard",
+            Self::Combined => "combined",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetIdentifierSnapshot {
+    pub recipe: SetRecipe,
     pub outcome: ProductionWorkflowOutcome,
     pub summary: String,
     pub model_version: Option<String>,
@@ -59,6 +83,8 @@ struct StageState {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct SetState {
+    #[serde(default)]
+    recipe: SetRecipe,
     model_version: String,
     stages: Vec<StageState>,
     batch_size: i32,
@@ -70,8 +96,9 @@ struct SetState {
 }
 
 impl SetState {
-    fn new() -> Self {
+    fn new(recipe: SetRecipe) -> Self {
         Self {
+            recipe,
             model_version: format!("set-run-{}", Utc::now().format("%Y%m%dT%H%M%SZ")),
             stages: STAGES
                 .iter()
@@ -117,6 +144,7 @@ impl SetIdentifierWorkflowService {
         Ok(match self.load()? {
             Some(state) => snapshot(&state),
             None => SetIdentifierSnapshot {
+                recipe: SetRecipe::default(),
                 outcome: ProductionWorkflowOutcome::Ready,
                 summary: "Ready to train the set identifier.".into(),
                 model_version: None,
@@ -133,6 +161,7 @@ impl SetIdentifierWorkflowService {
     pub async fn run(
         &self,
         profile: &CudaTrainingProfile,
+        recipe: SetRecipe,
         on_line: &OnLine,
         on_progress: OnProgress<'_>,
         cancel: &CancellationToken,
@@ -148,7 +177,7 @@ impl SetIdentifierWorkflowService {
             {
                 state
             }
-            _ => SetState::new(),
+            _ => SetState::new(recipe),
         };
         if state.batch_size == 0 || state.gpu_index != profile.device_index {
             // The artwork model's batch; a GPU it doesn't fit on halves it once (out of memory, below).
@@ -172,6 +201,7 @@ impl SetIdentifierWorkflowService {
         if self.begin(&mut state, "train", "Training on Scryfall's printings and the labelled photos…", on_progress)? {
             let outcome = stage(async {
                 let last = root.join("last.pt");
+                let recipe_name = state.recipe.name();
                 let command = |batch: i32| {
                     let mut command = cli![
                         "train-set",
@@ -181,6 +211,8 @@ impl SetIdentifierWorkflowService {
                         self.paths.artifacts_root,
                         "--model-version",
                         version,
+                        "--recipe",
+                        recipe_name,
                         "--epochs",
                         EPOCHS,
                         "--batch-size",
@@ -431,6 +463,7 @@ fn snapshot(state: &SetState) -> SetIdentifierSnapshot {
         _ => format!("{} is unfinished: Train resumes it.", state.model_version),
     };
     SetIdentifierSnapshot {
+        recipe: state.recipe,
         outcome,
         summary,
         model_version: Some(state.model_version.clone()),

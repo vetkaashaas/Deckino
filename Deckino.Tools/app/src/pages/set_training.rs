@@ -10,7 +10,7 @@ use deckino_core::error::is_cancelled;
 use deckino_core::identity_production_workflow::ProductionWorkflowOutcome;
 use deckino_core::n0;
 use deckino_core::services::Services;
-use deckino_core::set_identifier_workflow::{EPOCHS, SetIdentifierSnapshot};
+use deckino_core::set_identifier_workflow::{EPOCHS, SetIdentifierSnapshot, SetRecipe};
 use deckino_core::training_environment::{CudaTrainingProfile, TrainingEnvironmentService};
 use deckino_core::training_run_sync::TrainingRunSyncService;
 use futures::StreamExt;
@@ -75,6 +75,7 @@ struct SetTrainingPage {
     environment_ready: bool,
     checked: bool,
     snapshot: Option<SetIdentifierSnapshot>,
+    recipe: SetRecipe,
     /// current-set.json, read with the snapshot: never from render.
     current_model: Option<String>,
     is_busy: bool,
@@ -92,6 +93,7 @@ impl SetTrainingPage {
             environment_ready: false,
             checked: false,
             snapshot: None,
+            recipe: SetRecipe::default(),
             current_model: None,
             is_busy: false,
             cancel: None,
@@ -145,6 +147,7 @@ impl SetTrainingPage {
 
     fn train(&mut self, cx: &mut Context<Self>) {
         let profile = self.profile.clone();
+        let recipe = self.recipe;
         self.start("Training the set identifier…", cx, move |services, feed, cancel| async move {
             let profile = profile.ok_or_else(|| anyhow!("Check requirements to select a compatible NVIDIA GPU."))?;
             let _awake = KeepAwake::new();
@@ -153,7 +156,7 @@ impl SetTrainingPage {
             let line_feed = feed.clone();
             let on_line = move |line: &str, parsed: Option<&Value>| line_feed.line(line, parsed);
             let on_progress = |snapshot: SetIdentifierSnapshot| feed.send(Update::Snapshot(snapshot));
-            let snapshot = services.set_workflow.run(&profile, &on_line, Some(&on_progress), &cancel).await?;
+            let snapshot = services.set_workflow.run(&profile, recipe, &on_line, Some(&on_progress), &cancel).await?;
             feed.send(Update::Snapshot(snapshot.clone()));
             drop(lease);
             let shared = match (snapshot.outcome, &snapshot.export_path, &snapshot.model_version) {
@@ -355,7 +358,49 @@ impl Render for SetTrainingPage {
             "set-stages",
             &snapshot.map(|snapshot| to_stages(&snapshot.stages)).unwrap_or_default(),
         ));
-        let column = v_flex().gap(px(16.)).child(summary).child(scores).child(stages);
+        let recipe = snapshot.filter(|s| s.unfinished).map_or(self.recipe, |s| s.recipe);
+        let mut recipes = ui::section(Some("Training recipe"), None, vec![]);
+        if unfinished || self.is_busy {
+            recipes = recipes.child(ui::muted(format!("This run uses the {} recipe.", recipe.name())));
+        } else {
+            recipes = recipes.child(ui::segmented(
+                [
+                    ("Baseline", SetRecipe::Baseline),
+                    ("Balanced", SetRecipe::Balanced),
+                    ("Details", SetRecipe::Details),
+                    ("Hard pairs", SetRecipe::Hard),
+                    ("Combined", SetRecipe::Combined),
+                ]
+                .into_iter()
+                .map(|(label, option)| {
+                    (
+                        label,
+                        recipe == option,
+                        cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            page.recipe = option;
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect(),
+            ));
+        }
+        let recipes = recipes.gap(px(6.)).child(ui::dim(match recipe {
+            SetRecipe::Baseline => "Whole card with set balancing.",
+            SetRecipe::Balanced => "Reduce repeat photos and give rare sets more weight.",
+            SetRecipe::Details => "Keep the whole card and enlarge the symbol, art corners and footer.",
+            SetRecipe::Hard => "Focus on similar reprints and simulate small cards in camera frames.",
+            SetRecipe::Combined => "Combine printing balance, detail crops and hard pairs.",
+        }));
+        let scores = scores.when_some(evaluation.filter(|e| e["recipe"].is_string()), |el, report| {
+            el.child(ui::dim(format!(
+                "Scored recipe {} · {} calibration photos · confidence scale {:.1}",
+                report["recipe"].as_str().unwrap_or_default(),
+                report["calibration_photos"].as_u64().unwrap_or_default(),
+                report["confidence_scale"].as_f64().unwrap_or(30.0)
+            )))
+        });
+        let column = v_flex().gap(px(16.)).child(summary).child(recipes).child(scores).child(stages);
 
         ui::page("set-training", false)
             .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, actions))

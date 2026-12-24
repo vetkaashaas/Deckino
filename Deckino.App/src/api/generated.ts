@@ -4205,6 +4205,8 @@ export interface components {
             /** Format: int32 */
             dimension: number;
             embeddings: components["schemas"]["PrintingEmbedding"][];
+            /** Format: double */
+            confidenceScale: number;
         };
         SetSummary: {
             code: string;

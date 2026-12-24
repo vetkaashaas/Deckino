@@ -66,7 +66,7 @@ public static partial class ModelEndpoints
                     embeddings.Add(new PrintingEmbedding(printingId, faceIndex, vector));
                 }
             }
-            return Results.Ok(new SetEmbeddingsResponse(index.Dimension, embeddings));
+            return Results.Ok(new SetEmbeddingsResponse(index.Dimension, embeddings, index.ConfidenceScale));
         }).Produces<SetEmbeddingsResponse>();
     }
 
@@ -134,6 +134,8 @@ public static partial class ModelEndpoints
             return null;
         }
         if (meta is null || meta.Dimension <= 0 || meta.Keys.Count == 0 || meta.Dtype != "float16") return null;
+        var confidenceScale = meta.ConfidenceScale ?? 30d;
+        if (!double.IsFinite(confidenceScale) || confidenceScale is <= 0 or > 30) return null;
 
         byte[] npy;
         try
@@ -175,21 +177,23 @@ public static partial class ModelEndpoints
             }
             list.Add((faceIndex, row));
         }
-        return new SetEmbeddingIndex(meta.Dimension, rowBytes, (int)dataOffset, npy, byPrinting);
+        return new SetEmbeddingIndex(meta.Dimension, rowBytes, (int)dataOffset, npy, byPrinting, confidenceScale);
     }
 
     private sealed record SetEmbeddingMeta(
         int Dimension,
         string Dtype,
         List<string> Keys,
-        [property: JsonPropertyName("set_schema_version")] int SetSchemaVersion);
+        [property: JsonPropertyName("set_schema_version")] int SetSchemaVersion,
+        [property: JsonPropertyName("confidence_scale")] double? ConfidenceScale = null);
 
     private sealed record SetEmbeddingIndex(
         int Dimension,
         int RowBytes,
         int DataOffset,
         byte[] Data,
-        Dictionary<Guid, List<(int FaceIndex, int Row)>> ByPrinting);
+        Dictionary<Guid, List<(int FaceIndex, int Row)>> ByPrinting,
+        double ConfidenceScale);
 }
 
 // latest.json as the Toolbox writes it.
@@ -205,4 +209,4 @@ public sealed record SetEmbeddingsRequest(string Version, List<Guid> PrintingIds
 
 public sealed record PrintingEmbedding(Guid PrintingId, int FaceIndex, string Vector);
 
-public sealed record SetEmbeddingsResponse(int Dimension, List<PrintingEmbedding> Embeddings);
+public sealed record SetEmbeddingsResponse(int Dimension, List<PrintingEmbedding> Embeddings, double ConfidenceScale);

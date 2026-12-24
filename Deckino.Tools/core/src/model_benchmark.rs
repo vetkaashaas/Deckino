@@ -102,6 +102,8 @@ pub struct RowOutcome {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SetBenchmarkScore {
     pub set_version: String,
+    pub recipe: Option<String>,
+    pub confidence_scale: Option<f64>,
     /// Identical photo labels and candidate printings, even across catalogue updates.
     pub comparison_id: String,
     pub counts: SetBenchmarkCounts,

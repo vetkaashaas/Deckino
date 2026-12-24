@@ -25,8 +25,7 @@ use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
 const DISPLAY_NAME: &str = "Model Benchmarks";
-const DESCRIPTION: &str = "Score every card extractor, artwork recognizer and set model on the benchmark's photos, \
-                           which no model ever trains on, the way the phone runs them.";
+const DESCRIPTION: &str = "Pick A and B to compare model versions on the same benchmark photos.";
 /// A corner shift of a quarter percent of the card's size (about a pixel in the phone's frame) or less is a tie.
 const NEGLIGIBLE_CORNER_ERROR: f64 = 0.0025;
 /// A recognizer margin change this small is a tie: it changes no decision the app makes.
@@ -175,10 +174,9 @@ impl ModelBenchmarksPage {
                 page.without_phone_files = without;
                 page.extractor = keep_picks(&page.extractors, page.extractor, &extractors);
                 page.artwork = keep_picks(&page.artworks, page.artwork, &artworks);
-                page.set = keep_picks(&page.sets, page.set, &sets);
+                page.update_sets(sets);
                 page.extractors = extractors;
                 page.artworks = artworks;
-                page.sets = sets;
                 match scores {
                     Ok((scores, set_scores)) => {
                         page.scores = scores;
@@ -214,6 +212,17 @@ impl ModelBenchmarksPage {
         self.set_scores.get(self.sets.get(self.set[side]?)?)
     }
 
+    fn update_sets(&mut self, versions: Vec<String>) {
+        // Follow the newest export when the previous default pair was selected.
+        let defaults = keep_picks(&[], [None; 2], &self.sets);
+        self.set = if self.set == defaults {
+            keep_picks(&[], [None; 2], &versions)
+        } else {
+            keep_picks(&self.sets, self.set, &versions)
+        };
+        self.sets = versions;
+    }
+
     /// A and B, then every extractor with B's recognizer and every recognizer with B's extractor (the charts); then
     /// the set models A and B and every other set model.
     fn jobs_to_score(&self) -> Vec<Job> {
@@ -239,7 +248,7 @@ impl ModelBenchmarksPage {
         unique
     }
 
-    fn score_models(&mut self, cx: &mut Context<Self>) {
+    fn score_models(&mut self, sets_only: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
@@ -252,15 +261,28 @@ impl ModelBenchmarksPage {
         cx.spawn(async move |this, cx| {
             // The labels may have changed since the page opened: a new fingerprint makes every pair score again.
             let (reader, token) = (services.clone(), cancel.clone());
-            let fingerprint =
-                rt::spawn(async move { tokio::task::spawn_blocking(move || load_scores(&reader, &token)).await? })
-                    .await;
+            let fingerprint = rt::spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    let (key, scores, sets) = load_scores(&reader, &token)?;
+                    Ok((key, scores, sets, model_benchmark::set_versions(&reader.paths)))
+                })
+                .await?
+            })
+            .await;
             let jobs = this.update(cx, |page, cx| match fingerprint {
-                Ok((fingerprint, scores, set_scores)) => {
+                Ok((fingerprint, scores, set_scores, versions)) => {
+                    page.update_sets(versions);
                     page.scores = scores;
                     page.set_scores = set_scores;
+                    // A catalogue sync or re-export can change set scores without changing camera labels.
+                    let jobs = if sets_only {
+                        page.set_scores.clear();
+                        page.sets.iter().rev().cloned().map(Job::Set).collect()
+                    } else {
+                        page.jobs_to_score()
+                    };
                     cx.notify();
-                    Some((fingerprint, page.jobs_to_score()))
+                    Some((fingerprint, jobs))
                 }
                 Err(_) if cancel.is_cancelled() => {
                     page.status = "Scoring cancelled.".into();
@@ -368,12 +390,14 @@ impl ModelBenchmarksPage {
             let _ = this.update(cx, |page, cx| {
                 if started {
                     page.status = if cancel.is_cancelled() {
-                        "Scoring cancelled; the pairs already scored are kept.".into()
+                        "Scoring cancelled. Completed scores are saved.".into()
                     } else if labels_changed {
                         // The scores shown were made on the labels as they were.
                         page.scores.clear();
                         page.set_scores.clear();
                         "The benchmark's photos or labels changed while scoring: choose Score models again.".into()
+                    } else if failures.is_empty() && sets_only {
+                        format!("Scored {} set models on the current benchmark.", n0(page.sets.len()))
                     } else if failures.is_empty() {
                         // Pairs left only when A or B was picked again while the run went on.
                         page.scoring_status()
@@ -753,13 +777,17 @@ impl ModelBenchmarksPage {
                     .values()
                     .find(|score| &score.artwork_version == version)
                     .map(|score| score.summary.artwork_margin_mean),
-                _ => self.set_scores.get(version).map(|score| score.summary.top1),
+                _ => self
+                    .set_scores
+                    .get(version)
+                    .filter(|score| self.set_score_of(B).is_none_or(|b| score.comparison_id == b.comparison_id))
+                    .map(|score| score.summary.multi_set_precision),
             }
         };
         let format = move |value: f64| match kind {
             EXTRACTOR => corner_error(Some(value)),
             ARTWORK => margin(Some(value)),
-            _ => percent(value),
+            _ => set_percent(value),
         };
         let points: Vec<(String, f64)> =
             versions.iter().filter_map(|version| Some((short_label(version), metric(version).flatten()?))).collect();
@@ -771,7 +799,7 @@ impl ModelBenchmarksPage {
                 "Artwork recognizer",
                 "Mean margin of the right card over the best wrong one (drawn corners): higher is surer",
             ),
-            _ => ("Set model", "Right printing first, among the printings that share the card's artwork"),
+            _ => ("Set model", "Accuracy among accepted answers when multiple sets are possible"),
         };
         let chart: AnyElement = if points.len() >= 2 {
             div()
@@ -1048,21 +1076,40 @@ impl ModelBenchmarksPage {
     }
 
     /// Set model A against B on the photos whose printing was checked, on drawn corners: the set model alone.
-    fn render_set(&self) -> Option<Div> {
-        let b = self.set_score_of(B)?;
-        let a = self.set_score_of(A);
+    fn render_set(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.sets.is_empty() {
+            return None;
+        }
         let section = ui::section(
-            Some("Set model"),
-            Some("Benchmark photos whose printing was checked, ranked among the printings that share their artwork."),
-            vec![],
+            Some("Set identification"),
+            Some(
+                "Uses reviewed corners and known artwork. Only choices between different sets count toward set accuracy.",
+            ),
+            vec![
+                ui::secondary_button("benchmark-sets", "Score set models", Some(IconName::Play))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|page, _, _, cx| page.score_models(true, cx)))
+                    .into_any_element(),
+            ],
         );
+        let Some(b) = self.set_score_of(B) else {
+            return Some(section.child(ui::muted(
+                "Score set models runs every local set export. Choose A and B in the Set model chart below.",
+            )));
+        };
         if b.counts.photos == 0 {
             return Some(section.child(ui::muted(format!(
-                "No checked printings yet: check {} photos on Set Annotation's Benchmark list, then score again.",
+                "No development photos with multiple printings yet. {} pending on Set Annotation’s Benchmark list.",
                 n0(b.counts.to_check)
             ))));
         }
-        let verdict = a.filter(|a| a.set_version != b.set_version).map(|a| {
+        let a = self.set_score_of(A).filter(|a| a.set_version != b.set_version);
+        if a.is_some_and(|a| a.comparison_id != b.comparison_id) {
+            return Some(section.child(ui::muted(
+                "The photos or candidate printings differ. Choose Score set models to refresh both versions.",
+            )));
+        }
+        let verdict = a.map(|a| {
             let comparison = model_benchmark::compare(&a.rows, &b.rows);
             let (fixed, broken) = (comparison.fixed.len(), comparison.broken.len());
             let right = if fixed + broken == 0 {
@@ -1101,37 +1148,33 @@ impl ModelBenchmarksPage {
                 });
             v_flex().gap(px(12.)).child(right).children(sure)
         });
-        let summary = |score: &SetBenchmarkScore| {
-            let s = &score.summary;
-            format!(
-                "{}: right printing {} · sure on {} ({} of those right, {} sure and wrong) · mean margin {}",
-                short_label(&score.set_version),
-                percent_of(s.top1),
-                percent_of(s.confident_share),
-                percent_of(s.confident_precision),
-                n0(s.confident_wrong),
-                margin(s.margin_mean)
-            )
-        };
+        let s = &b.summary;
+        let details = format!(
+            "{} development photos · {} with multiple sets · {} reserved for final evaluation · {} pending review",
+            n0(b.counts.photos),
+            n0(s.multi_set_photos),
+            n0(b.counts.reserved),
+            n0(b.counts.to_check)
+        );
+        let mut results = v_flex().gap(px(12.)).child(ui::muted(details)).child(set_results("B", b));
+        if let Some(a) = a {
+            let delta = |before: Option<f64>, after: Option<f64>| match (before, after) {
+                (Some(before), Some(after)) => format!("{:+.1} pts", (after - before) * 100.),
+                _ => "—".into(),
+            };
+            results = results.child(set_results("A", a)).child(ui::muted(format!(
+                "B compared with A  ·  Accuracy {}  ·  Coverage {}  ·  Wrong answers {:+}",
+                delta(a.summary.multi_set_precision, s.multi_set_precision),
+                delta(a.summary.coverage(), s.coverage()),
+                s.multi_set_wrong as i64 - a.summary.multi_set_wrong as i64,
+            )));
+        } else if self.set[A] != self.set[B] {
+            results = results.child(ui::dim("Score set models to include A in this comparison."));
+        }
         Some(
-            section.children(verdict).child(
-                v_flex()
-                    .mt(px(10.))
-                    .gap(px(4.))
-                    .children(
-                        a.filter(|a| a.set_version != b.set_version).map(|a| ui::muted(format!("A {}", summary(a)))),
-                    )
-                    .child(ui::muted(format!("B {}", summary(b))))
-                    .child(ui::dim(format!(
-                        "{} photos scored. Sure means 90% or more: what the app would take without asking.{}",
-                        n0(b.counts.photos),
-                        if b.counts.to_check > 0 {
-                            format!(" {} more to check on Set Annotation's Benchmark list.", n0(b.counts.to_check))
-                        } else {
-                            String::new()
-                        }
-                    ))),
-            ),
+            section.child(results.child(ui::dim(
+                "Accuracy counts answers accepted at 90% confidence or higher. Coverage is the share answered. Exact printing includes same-set variants.",
+            )).children(verdict)),
         )
     }
 }
@@ -1151,7 +1194,7 @@ impl Render for ModelBenchmarksPage {
                 "Score models",
                 busy || self.nothing_to_score(),
                 false,
-                cx.listener(|page, _, _, cx| page.score_models(cx)),
+                cx.listener(|page, _, _, cx| page.score_models(false, cx)),
                 cx.listener(|page, _, _, _| page.cancel()),
             ),
         ];
@@ -1182,10 +1225,10 @@ impl Render for ModelBenchmarksPage {
                 Some("Each published model leaves its phone files on this PC; those are what the benchmark runs."),
             )
         });
-        let unscored = (self.score_of(B).is_none() && self.set_score_of(B).is_none() && empty.is_none()).then(|| {
+        let unscored = (self.pair(B).is_some() && self.score_of(B).is_none()).then(|| {
             ui::empty_state(
                 IconName::ChartLine,
-                "B isn't scored yet",
+                "Extractor and artwork pair B isn't scored yet",
                 Some(
                     "Score models runs the picked pair and every version for the charts. Label the benchmark's \
                      photos first: Photo Library's Benchmark tab, then the Benchmark switch on Corner Annotator and \
@@ -1204,7 +1247,7 @@ impl Render for ModelBenchmarksPage {
                 .child(self.render_versions(ARTWORK, cx))
                 .when(!self.sets.is_empty(), |el| el.child(self.render_versions(SET, cx)))
         });
-        let set = self.render_set();
+        let set = self.render_set(cx);
         let changes = self.render_changes(cx);
         let sessions = self.render_sessions();
         ui::page("model-benchmarks", true)
@@ -1212,14 +1255,44 @@ impl Render for ModelBenchmarksPage {
             .child(info)
             .children(progress)
             .children(empty)
+            .children(set)
             .children(unscored)
             .children(verdict)
             .children(tiles)
             .children(versions)
-            .children(set)
             .children(changes)
             .children(sessions)
     }
+}
+
+fn set_percent(value: f64) -> String {
+    format!("{:.1}%", value * 100.)
+}
+
+fn set_results(side: &str, score: &SetBenchmarkScore) -> Div {
+    let s = &score.summary;
+    let rate = |value: Option<f64>| value.map_or_else(|| "—".into(), set_percent);
+    let answered = s.multi_set_accepted;
+    let correct = answered - s.multi_set_wrong;
+    v_flex().gap(px(6.)).child(ui::heading(format!("{side}  ·  {}", score.set_version), 14.)).child(ui::stats(vec![
+        ui::stat_tile(
+            "Accepted accuracy",
+            rate(s.multi_set_precision),
+            Some(&format!("{} of {} correct", n0(correct), n0(answered))),
+        ),
+        ui::stat_tile(
+            "Coverage",
+            rate(s.coverage()),
+            Some(&format!("{} of {} answered", n0(answered), n0(s.multi_set_photos))),
+        ),
+        ui::stat_tile(
+            "Wrong answers",
+            n0(s.multi_set_wrong),
+            Some(&format!("{} unanswered", n0(s.multi_set_photos - answered))),
+        ),
+        ui::stat_tile("First-choice set", rate(s.multi_set_top1), Some("Before the cutoff")),
+        ui::stat_tile("Exact printing", rate(s.top1), Some(&format!("All {} photos", n0(score.counts.photos)))),
+    ]))
 }
 
 /// The picks kept by version name across a reload; new ones default to B = the latest, A = the one before.

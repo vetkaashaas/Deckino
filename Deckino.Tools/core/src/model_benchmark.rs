@@ -102,6 +102,8 @@ pub struct RowOutcome {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SetBenchmarkScore {
     pub set_version: String,
+    /// Identical photo labels and candidate printings, even across catalogue updates.
+    pub comparison_id: String,
     pub counts: SetBenchmarkCounts,
     pub summary: SetBenchmarkSummary,
     pub rows: Vec<SetBenchmarkRow>,
@@ -110,6 +112,7 @@ pub struct SetBenchmarkScore {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SetBenchmarkCounts {
     pub photos: usize,
+    pub reserved: usize,
     /// Photos of a card with several printings that Set Annotation's Benchmark queue still holds: not scored.
     pub to_check: usize,
 }
@@ -118,13 +121,21 @@ pub struct SetBenchmarkCounts {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SetBenchmarkSummary {
     pub top1: Option<f64>,
-    /// Sure: the app's 90% confidence.
-    pub confident_share: Option<f64>,
-    pub confident_precision: Option<f64>,
-    /// Sure and wrong: the answer the app would show without asking.
-    pub confident_wrong: usize,
+    /// Set code of the top-ranked printing, only when several sets are possible.
+    pub multi_set_top1: Option<f64>,
+    pub multi_set_photos: usize,
+    /// Only the multi-set decisions that clear the 90% threshold.
+    pub multi_set_accepted: usize,
+    pub multi_set_precision: Option<f64>,
+    pub multi_set_wrong: usize,
     /// The right printing's score minus the best wrong one's, averaged.
     pub margin_mean: Option<f64>,
+}
+
+impl SetBenchmarkSummary {
+    pub fn coverage(&self) -> Option<f64> {
+        (self.multi_set_photos > 0).then(|| self.multi_set_accepted as f64 / self.multi_set_photos as f64)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -308,7 +319,7 @@ pub fn cached_scores(paths: &TrainingPaths, fingerprint: &str) -> HashMap<(Strin
 /// Set scores live beside the pairs', in a folder named for what score-set-benchmark measures: bumped when it measures
 /// more, so the scores made before are made again.
 fn set_cache_path(paths: &TrainingPaths, fingerprint: &str, version: &str) -> PathBuf {
-    paths.training_root.join("benchmark-scores").join(fingerprint).join("set-1").join(format!("{version}.json"))
+    paths.training_root.join("benchmark-scores").join(fingerprint).join("set-3").join(format!("{version}.json"))
 }
 
 /// The set scores already made under `fingerprint`, by version.

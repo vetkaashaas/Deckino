@@ -133,6 +133,8 @@ def build_parser() -> argparse.ArgumentParser:
     set_benchmark_parser.add_argument("--training-root", type=Path, required=True)
     set_benchmark_parser.add_argument("--set", dest="set_version", required=True, help="Set run under artifacts")
     set_benchmark_parser.add_argument("--output", type=Path, required=True)
+    set_benchmark_parser.add_argument("--final", action="store_true",
+                                      help="Use only the frozen final benchmark after model selection")
     set_benchmark_parser.add_argument("--benchmark-root", type=Path, help="Default: <training>/camera/benchmark")
 
     title_reader_parser = subparsers.add_parser(
@@ -499,7 +501,8 @@ def run(arguments: argparse.Namespace) -> int:
         return 0
     if arguments.command == "score-set-benchmark":
         from .set_identifier import score_set_benchmark
-        score_set_benchmark(arguments.training_root, arguments.set_version, arguments.output, arguments.benchmark_root)
+        score_set_benchmark(arguments.training_root, arguments.set_version, arguments.output, arguments.benchmark_root,
+                            final=arguments.final)
         return 0
     if arguments.command == "train-artwork":
         artwork.train_artwork(

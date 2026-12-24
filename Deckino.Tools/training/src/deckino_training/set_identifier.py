@@ -38,13 +38,14 @@ from torchvision import transforms
 from torchvision.transforms import functional as TF
 
 from .artwork import _device, _real_targets, _supervised_contrastive_loss, _write_json
-from .artwork_benchmark import LABEL_STATUSES, benchmark_oracles
+from .artwork_benchmark import LABEL_STATUSES
 from .artwork_camera_probe import CORNER_NAMES
 from .artwork_mobile import _homography
 from .camera_augmentation import CameraDegradation, _convolve_separable_gaussian, _haze, _occlude, gpu_color_jitter
 from .events import emit
-from .extraction_phone import phone_frame
+from .extraction_phone import phone_frame, phone_frame_size
 from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork, enable_cuda_tf32, hardlink_or_copy
+from .set_splits import PhotoSplit, SetPhoto, benchmark_cohort, split_photos
 
 SET_SCHEMA_VERSION = 1
 # The whole card as the network sees it (width, height): ~1.4 px of input per rectified-card pixel, so the set
@@ -57,8 +58,6 @@ REFERENCE_CACHE = f"set-cards/{REFERENCE_SIZE[0]}x{REFERENCE_SIZE[1]}"
 # Printings of one artwork in a batch, at most; reprinted basics have dozens.
 GROUP_CAP = 8
 REAL_PAIRS_PER_BATCH = 8
-# Labelled photos kept out of training to measure real-photo accuracy, by a hash of the photo (never by session).
-VALIDATION_SHARE = 0.15
 # Minimum held-out real validation photos required for validation-based checkpointing and confidence calibration.
 MIN_VALIDATION_FOR_SELECTION = 20
 # Default softmax scale (ArcFace scale) when no real-photo calibration is available; calibrated in [8, 30] otherwise.
@@ -87,14 +86,6 @@ class PrintingFace:
     @property
     def key(self) -> str:
         return f"{self.printing_id}:{self.face_index}"
-
-
-@dataclass(frozen=True)
-class SetPhoto:
-    image_path: Path
-    corners: tuple[tuple[float, float], ...]
-    oracle_id: str
-    printing_id: str
 
 
 def _hash(value: str) -> int:
@@ -180,6 +171,8 @@ def load_set_photos(root: Path) -> list[SetPhoto]:
         if identity.get("Status") not in LABEL_STATUSES or not identity.get("OracleId") \
                 or not identity.get("PrintingId") or not identity.get("PrintingReviewedUtc"):
             continue
+        if identity.get("PrintingUnreadableUtc") or identity.get("PrintingProxyUtc"):
+            continue
         annotation_path = identity_path.with_name(identity_path.name.replace("._identity.json", "._annotations.json"))
         if not annotation_path.is_file():
             continue
@@ -191,14 +184,20 @@ def load_set_photos(root: Path) -> list[SetPhoto]:
                 or not identity.get("ImageFile"):
             continue
         image_path = identity_path.parent / identity["ImageFile"]
-        if image_path.is_file():
+        if image_path.parent == identity_path.parent and image_path.is_file():
             photos.append(SetPhoto(image_path, tuple((annotation[name]["X"], annotation[name]["Y"]) for name in CORNER_NAMES),
                                    identity["OracleId"].lower(), identity["PrintingId"].lower()))
     return photos
 
 
-def _is_validation(photo: SetPhoto, root: Path) -> bool:
-    return _hash(photo.image_path.relative_to(root).as_posix().lower()) % 1000 < VALIDATION_SHARE * 1000
+def _camera_split(data_root: Path, faces: Sequence[PrintingFace]) -> tuple[PhotoSplit, list[SetPhoto], int]:
+    camera = data_root / "training" / "camera"
+    labelled = load_set_photos(camera / "imports")
+    benchmark = load_set_photos(camera / "benchmark")
+    printings = {face.printing_id for face in faces}
+    eligible = [photo for photo in labelled if photo.printing_id in printings]
+    split = split_photos(data_root, eligible, benchmark)
+    return split, benchmark_cohort(benchmark), len(labelled)
 
 
 def _corner_box(width: int, height: int) -> list[tuple[float, float]]:
@@ -523,7 +522,7 @@ def _preload_matching_scans(
 
 
 class _ValidationEvaluator:
-    """Fast per-epoch real-validation scorer: preloads only the ~130 val photos and their ~650 candidate clean scans."""
+    """Preload validation photos and only their candidate scans for per-epoch scoring."""
 
     def __init__(
         self,
@@ -737,19 +736,13 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     faces = _classes(output, found, resume is not None)
     if len(faces) < 2:
         raise ValueError("Fewer than two printings share an artwork: download the printing images first")
-    imports = data_root / "training" / "camera" / "imports"
-    benchmarked = benchmark_oracles(data_root)
-    labelled = load_set_photos(imports) if imports.is_dir() else []
-    training_photos = [photo for photo in labelled if photo.oracle_id not in benchmarked
-                       and not _is_validation(photo, imports)]
-    validation_photos = [photo for photo in labelled if photo.oracle_id not in benchmarked
-                         and _is_validation(photo, imports)]
-    photos, photo_candidates = _photo_candidates(training_photos, faces)
-    val_evaluator = _ValidationEvaluator(data_root, validation_photos, faces, workers)
+    split, _, labelled_count = _camera_split(data_root, faces)
+    photos, photo_candidates = _photo_candidates(split.training, faces)
+    val_evaluator = _ValidationEvaluator(data_root, split.validation, faces, workers)
     # At least two scans (one group) per batch, and the total still the batch asked for.
     real_pairs = min(REAL_PAIRS_PER_BATCH, len(photos), batch_size // 2 - 2)
     emit("set_dataset", printings=len({face.printing_id for face in faces}), faces=len(faces),
-         artworks=len({face.illustration_id for face in faces}), labelled_photos=len(labelled),
+         artworks=len({face.illustration_id for face in faces}), labelled_photos=labelled_count, benchmark_excluded=split.excluded,
          training_photos=len(photos), validation_photos=len(val_evaluator.eligible), **excluded)
 
     device = _device(device_name, cuda_device_index)
@@ -786,12 +779,16 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     config = {"set_schema_version": SET_SCHEMA_VERSION, "model_version": model_version, "card_size": list(CARD_SIZE),
               "embedding_dim": EMBEDDING_DIM, "classes": len(faces), "batch_size": batch_size, "epochs": epochs,
               "learning_rate": learning_rate, "seed": seed, "real_photos": len(photos),
+              "camera_split": "oracle-v1", "split_fingerprint": split.fingerprint,
+              "benchmark_excluded": split.excluded,
               "real_photo_pairs_per_batch": real_pairs, "group_cap": GROUP_CAP,
               "validation_photos": len(val_evaluator.eligible),
               "selection_metric": "real_validation" if val_evaluator.active else "train_loss"}
     start_epoch, best_loss, best_val_score = 0, math.inf, -math.inf
     if resume is not None:
         checkpoint = torch.load(resume, map_location="cpu", weights_only=False)
+        if checkpoint.get("config", {}).get("split_fingerprint") != split.fingerprint:
+            raise ValueError("Camera split changed or checkpoint predates grouped validation. Start a new set run.")
         if checkpoint.get("config", {}).get("classes") != len(faces):
             raise ValueError("The checkpoint's printing classes don't match this run")
         model.load_state_dict(checkpoint["model_state"])
@@ -924,8 +921,10 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     return {"model_version": model_version, "best_loss": best_loss}
 
 
-def _load_model(checkpoint_path: Path, device: torch.device) -> EmbeddingNetwork:
+def _load_model(checkpoint_path: Path, device: torch.device, split_fingerprint: str | None = None) -> EmbeddingNetwork:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if split_fingerprint is not None and checkpoint["config"].get("split_fingerprint") != split_fingerprint:
+        raise ValueError("Cannot recalibrate on a different camera split. Start a new run or score the exported model.")
     model = EmbeddingNetwork(int(checkpoint["config"]["embedding_dim"]), pretrained=False)
     model.load_state_dict(checkpoint["model_state"])
     return model.to(device).eval()
@@ -1023,7 +1022,8 @@ def _rank(query: Tensor, references: Tensor, candidates: Sequence[int], faces: S
         scores[printing] = max(score, scores.get(printing, -1.))
     ranked = sorted(scores.items(), key=lambda item: -item[1])
     weights = np.exp(scale * (np.array([score for _, score in ranked]) - ranked[0][1]))
-    return [{"printing_id": printing, "score": round(score, 4), "confidence": round(float(weight / weights.sum()), 4)}
+    # Apply the acceptance threshold before any display rounding.
+    return [{"printing_id": printing, "score": round(score, 4), "confidence": float(weight / weights.sum())}
             for (printing, score), weight in zip(ranked, weights)]
 
 
@@ -1132,7 +1132,6 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
     random.seed(20261129)
     device = _device(device_name, cuda_device_index)
     enable_cuda_tf32(device)
-    model = _load_model(checkpoint, device)
     artifact_root = checkpoint.parent
     saved = json.loads((artifact_root / "printings.json").read_text(encoding="utf-8"))["printings"]
     known = {face.key: face for face in load_printing_faces(data_root)[0]}
@@ -1140,13 +1139,11 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
     if not faces:
         raise ValueError("None of this run's printings are in the catalogue's downloaded images: run Scryfall Sync "
                          "again")
+    split, benchmark, _ = _camera_split(data_root, faces)
+    model = _load_model(checkpoint, device, split.fingerprint)
     references, queries = _embed_eval_pairs(model, data_root, faces, device, batch_size, workers, CameraDegradation())
     references_np = references.numpy()
-    imports = data_root / "training" / "camera" / "imports"
-    benchmarked = benchmark_oracles(data_root)
-    validation = [photo for photo in (load_set_photos(imports) if imports.is_dir() else [])
-                  if photo.oracle_id not in benchmarked and _is_validation(photo, imports)]
-    val_raw = _real_raw_scores(model, validation, references, faces, device)
+    val_raw = _real_raw_scores(model, split.validation, references, faces, device)
     confidence_scale = _fit_confidence_scale(val_raw)
     np.save(artifact_root / "printing-embeddings.npy", references_np.astype(np.float16))
     _write_json(artifact_root / "printing-embeddings.json", {
@@ -1187,9 +1184,8 @@ def evaluate_set(data_root: Path, checkpoint: Path, output: Path, device_name: s
             synthetic.append({"image": face.key, "printing_id": face.printing_id, "predicted": predicted,
                               "confidence": round(float(confidences[row_i]), 4), "candidates": n_printings,
                               "correct": predicted == face.printing_id})
-    benchmark_root = data_root / "training" / "camera" / "benchmark"
-    benchmark = load_set_photos(benchmark_root) if benchmark_root.is_dir() else []
     report = {"set_schema_version": SET_SCHEMA_VERSION, "model_version": artifact_root.name,
+              "camera_split": "oracle-v1", "split_fingerprint": split.fingerprint,
               "printings": len({face.printing_id for face in faces}), "artworks": len(by_art),
               "confidence_scale": confidence_scale,
               "synthetic": _summary(synthetic),
@@ -1272,21 +1268,64 @@ class ShippedSetModel:
         """The printings best first (those this run has references for), on the photo's card as the phone sees it."""
         with Image.open(image_path) as source:
             card = photo_card(source.convert("RGB"), corners)
+        return self.rank_card(card, printing_ids)
+
+    def rank_card(self, card: Image.Image, printing_ids: Sequence[str]) -> list[dict[str, Any]]:
         embedding = self.session.run(["embedding"], {"card": TF.to_tensor(card).unsqueeze(0).numpy()})[0][0]
         candidates = [index for printing in printing_ids for index in self.by_printing.get(printing.lower(), [])]
         return (_rank(torch.from_numpy(embedding), self.references, candidates, self.faces, scale=self.confidence_scale)
                 if candidates else [])
 
 
+def _benchmark_card(photo: SetPhoto) -> tuple[Image.Image, dict[str, Any]]:
+    """Card sampling density and edge contrast after the phone resize, independent of predictions."""
+    with Image.open(photo.image_path) as source:
+        width, height = phone_frame_size(*source.size)
+        points = [(x * (width - 1), y * (height - 1)) for x, y in photo.corners]
+        card_width = round((math.dist(points[0], points[1]) + math.dist(points[2], points[3])) / 2)
+        card = photo_card(source.convert("RGB"), photo.corners)
+    gray = np.asarray(card.convert("L"), dtype=np.float32)
+    # Interior only, so the card outline and the warp's padding cannot dominate the focus proxy.
+    gray = gray[16:-16, 16:-16]
+    laplace = (4 * gray[1:-1, 1:-1] - gray[:-2, 1:-1] - gray[2:, 1:-1]
+               - gray[1:-1, :-2] - gray[1:-1, 2:])
+    return card, {"card_width_px": card_width, "edge_rms": round(float(np.sqrt(np.mean(laplace ** 2))), 3),
+                  "width_band": "under_180" if card_width < 180 else "180_249" if card_width < 250 else "250_plus"}
+
+
+def _benchmark_rates(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    confident = [r for r in rows if r["confidence"] is not None and r["confidence"] >= 0.9]
+
+    def rate(subset: list[dict[str, Any]], key: str) -> float | None:
+        return round(sum(row[key] for row in subset) / len(subset), 4) if subset else None
+
+    multi = [row for row in rows if row["distinct_sets"] > 1]
+    accepted = [row for row in confident if row["distinct_sets"] > 1]
+    return {"photos": len(rows), "top1": rate(rows, "correct"), "set_top1": rate(rows, "set_correct"),
+            "multi_set_photos": len(multi), "multi_set_top1": rate(multi, "set_correct"),
+            "multi_set_accepted": len(accepted), "multi_set_precision": rate(accepted, "set_correct"),
+            "multi_set_wrong": sum(not row["set_correct"] for row in accepted),
+            "no_answer": sum(r["predicted"] is None for r in rows),
+            "confident_share": round(len(confident) / len(rows), 4) if rows else None,
+            "confident_precision": rate(confident, "correct"), "confident_set_precision": rate(confident, "set_correct"),
+            "confident_wrong": sum(not r["correct"] for r in confident)}
+
+
+def _breakdown(rows: list[dict[str, Any]], field: str) -> dict[str, Any]:
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row[field]].append(row)
+    return {key: _benchmark_rates(group) for key, group in sorted(groups.items())}
+
+
 def score_set_benchmark(training_root: Path, version: str, output: Path,
-                        benchmark_root: Path | None = None) -> dict[str, Any]:
+                        benchmark_root: Path | None = None, *, final: bool = False) -> dict[str, Any]:
     """One set model on the benchmark's photos whose printing was checked on Set Annotation, on their drawn corners:
     the set model alone, whatever the extractor or the artwork model would do. Each photo ranks the printings that
     share its card's artwork, as the app will once the artwork model has locked the card."""
     benchmark_root = benchmark_root or training_root / "camera" / "benchmark"
     if not benchmark_root.is_dir():
         raise ValueError(f"No benchmark folder at {benchmark_root}")
-    model = ShippedSetModel(training_root, version)
     arts_of: dict[str, set[str]] = defaultdict(set)
     printings_of: dict[str, set[str]] = defaultdict(set)
     described: dict[str, PrintingFace] = {}
@@ -1302,22 +1341,36 @@ def score_set_benchmark(training_root: Path, version: str, output: Path,
         face = described.get(printing_id or "")
         return f"{face.set_code.upper()} #{face.collector_number}" if face else None
 
-    photos = [photo for photo in load_set_photos(benchmark_root) if len(candidates(photo.printing_id)) > 1]
+    checked = [p for p in load_set_photos(benchmark_root) if len(candidates(p.printing_id)) > 1]
+    photos = benchmark_cohort(checked, final=final)
+    model = ShippedSetModel(training_root, version)
+    # Catalogue updates can change the choices without changing any camera sidecar.
+    comparisons = []
     rows = []
     for done, photo in enumerate(photos, 1):
         printing_ids = candidates(photo.printing_id)
         missing = sum(printing not in model.by_printing for printing in printing_ids)
         # A run without some of the printings would be sure of the rest: like the worker, it gives no answer.
-        ranked = [] if missing else model.rank(photo.image_path, photo.corners, printing_ids)
+        card, quality = _benchmark_card(photo)
+        ranked = [] if missing else model.rank_card(card, printing_ids)
         best = ranked[0] if ranked else None
         scores = {item["printing_id"]: item["score"] for item in ranked}
         wrong = [item["score"] for item in ranked if item["printing_id"] != photo.printing_id]
         relative = photo.image_path.relative_to(benchmark_root)
+        comparisons.append((relative.as_posix(), photo.printing_id,
+                            [(pid, described[pid].set_code.upper()) for pid in printing_ids]))
+        actual_set = described[photo.printing_id].set_code.upper()
+        predicted_set = described[best["printing_id"]].set_code.upper() if best else None
+        set_count = len({described[pid].set_code.upper() for pid in printing_ids})
         rows.append({
             "photo": relative.as_posix(), "session": "/".join(relative.parent.parts),
             "card_name": described[photo.printing_id].name if photo.printing_id in described else None,
             "printing_id": photo.printing_id, "printing": describe(photo.printing_id),
             "candidates": len(printing_ids), "missing_references": missing,
+            "candidate_band": "2" if len(printing_ids) == 2 else "3_4" if len(printing_ids) <= 4 else "5_plus",
+            "set_code": actual_set, "predicted_set": predicted_set, "set_correct": predicted_set == actual_set,
+            "distinct_sets": set_count, "task": "multi_set" if set_count > 1 else "same_set",
+            **quality,
             "predicted": best["printing_id"] if best else None,
             "predicted_printing": describe(best["printing_id"]) if best else None,
             "confidence": best["confidence"] if best else None,
@@ -1327,18 +1380,22 @@ def score_set_benchmark(training_root: Path, version: str, output: Path,
         emit("benchmark_progress", done=done, total=len(photos))
 
     to_check = _photos_to_check(benchmark_root, arts_of, printings_of)
-    confident = [row for row in rows if row["confidence"] is not None and row["confidence"] >= 0.9]
     margins = [row["margin"] for row in rows if row["margin"] is not None]
-    summary = {
-        "top1": round(sum(row["correct"] for row in rows) / len(rows), 4) if rows else None,
-        "confident_share": round(len(confident) / len(rows), 4) if rows else None,
-        "confident_precision": round(sum(row["correct"] for row in confident) / len(confident), 4)
-        if confident else None,
-        "confident_wrong": sum(not row["correct"] for row in confident),
-        "margin_mean": round(sum(margins) / len(margins), 4) if margins else None,
-        "no_answer": sum(row["predicted"] is None for row in rows)}
+    summary = _benchmark_rates(rows)
+    summary["margin_mean"] = round(sum(margins) / len(margins), 4) if margins else None
+    # Relative edge contrast within this cohort. Keep ties together.
+    if rows:
+        low, high = np.quantile([r["edge_rms"] for r in rows], [1/3, 2/3])
+        for row in rows:
+            row["edge_band"] = "low" if row["edge_rms"] < low else "high" if row["edge_rms"] > high else "middle"
+    breakdowns = {field: _breakdown(rows, field) for field in
+                  ("task", "set_code", "candidate_band", "width_band", "edge_band")}
     report = {"set_version": version, "scored_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-              "counts": {"photos": len(rows), "to_check": to_check}, "summary": summary, "rows": rows}
+              "cohort": "final-v1" if final else "development",
+              "comparison_id": hashlib.sha256(json.dumps(sorted(comparisons)).encode()).hexdigest(),
+              "counts": {"photos": len(rows), "to_check": to_check,
+                         "reserved": len(photos) if final else len(checked) - len(photos)},
+              "summary": summary, "breakdowns": breakdowns, "rows": rows}
     _write_json(output, report)
     emit("set_benchmark_scored", output=str(output), photos=len(rows), to_check=to_check)
     return report

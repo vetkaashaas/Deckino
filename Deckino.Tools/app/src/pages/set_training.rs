@@ -178,7 +178,37 @@ impl SetTrainingPage {
         });
     }
 
-    /// Every paper printing and its images, no GPU needed: Set Annotation works on any PC.
+    fn start_fresh(&mut self, cx: &mut Context<Self>) {
+        let Some(version) = self.snapshot.as_ref().filter(|s| s.unfinished).and_then(|s| s.model_version.clone())
+        else {
+            return;
+        };
+        let answer = events::ask(
+            cx,
+            "Start fresh?",
+            format!(
+                "Archive {version} and unlock recipe selection? You won't be able to resume this run from Toolbox. \
+                 Your checkpoints, logs, photos, annotations and current model will stay on disk. Training starts when you click Train."
+            ),
+            "Start Fresh",
+            Some("Cancel"),
+        );
+        cx.spawn(async move |this, cx| {
+            if !answer.await.unwrap_or(false) {
+                return;
+            }
+            let _ = this.update(cx, |page, cx| {
+                page.start("Archiving the unfinished run…", cx, move |services, feed, _| async move {
+                    let _lease = services.coordinator.acquire("Start Fresh")?;
+                    services.set_workflow.clear_unfinished_run(&version)?;
+                    feed.send(Update::Snapshot(services.set_workflow.inspect()?));
+                    Ok("Previous run archived. Choose a recipe and click Train.".into())
+                });
+            });
+        })
+        .detach();
+    }
+
     /// One job at a time; its result becomes the status line.
     fn start<Fut>(
         &mut self,
@@ -290,7 +320,7 @@ impl Render for SetTrainingPage {
         let queue = !self.is_busy && self.services.coordinator.is_busy();
         let can_train = !self.is_busy && self.environment_ready && self.profile.is_some();
         let unfinished = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.unfinished);
-        let actions = vec![
+        let mut actions = vec![
             ui::icon_button("set-open-folder", IconName::FolderOpen, "Open the training folder")
                 .on_click(cx.listener(|page, _, _, _| events::open_folder(&page.services.paths.artifacts_root)))
                 .into_any_element(),
@@ -298,27 +328,35 @@ impl Render for SetTrainingPage {
                 .disabled(self.is_busy)
                 .on_click(cx.listener(|page, _, _, cx| page.check_requirements(cx)))
                 .into_any_element(),
-            ui::run_button(
-                "set-train",
-                self.is_busy,
-                if queue { IconName::ListPlus } else { IconName::Play },
-                if queue {
-                    "Queue"
-                } else if unfinished {
-                    "Resume"
-                } else {
-                    "Train"
-                },
-                !can_train,
-                false,
-                cx.listener(|page, _, _, cx| page.train(cx)),
-                cx.listener(|page, _, _, _| {
-                    if let Some(cancel) = &page.cancel {
-                        cancel.cancel();
-                    }
-                }),
-            ),
         ];
+        if unfinished && !self.is_busy {
+            actions.push(
+                ui::secondary_button("set-start-fresh", "Start Fresh", Some(IconName::RotateCcw))
+                    .disabled(queue)
+                    .on_click(cx.listener(|page, _, _, cx| page.start_fresh(cx)))
+                    .into_any_element(),
+            );
+        }
+        actions.push(ui::run_button(
+            "set-train",
+            self.is_busy,
+            if queue { IconName::ListPlus } else { IconName::Play },
+            if queue {
+                "Queue"
+            } else if unfinished {
+                "Resume"
+            } else {
+                "Train"
+            },
+            !can_train,
+            false,
+            cx.listener(|page, _, _, cx| page.train(cx)),
+            cx.listener(|page, _, _, _| {
+                if let Some(cancel) = &page.cancel {
+                    cancel.cancel();
+                }
+            }),
+        ));
 
         let snapshot = self.snapshot.as_ref();
         let evaluation = snapshot.and_then(|snapshot| snapshot.evaluation.as_ref());

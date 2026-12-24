@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -158,6 +158,20 @@ impl SetIdentifierWorkflowService {
         })
     }
 
+    /// Archive only the resume state. Keep checkpoints, cached images and the active model in place.
+    pub fn clear_unfinished_run(&self, expected_version: &str) -> Result<()> {
+        let Some(state) = self.load()? else {
+            return Ok(());
+        };
+        ensure!(
+            !state.completed && state.model_version == expected_version,
+            "The set identifier run changed. Review the current run before starting fresh."
+        );
+        let path = self.state_path();
+        let backup = path.with_extension(format!("{}.bak", Utc::now().format("%Y%m%dT%H%M%S%fZ")));
+        std::fs::rename(&path, &backup).context("Could not archive the unfinished set identifier run")
+    }
+
     pub async fn run(
         &self,
         profile: &CudaTrainingProfile,
@@ -177,7 +191,14 @@ impl SetIdentifierWorkflowService {
             {
                 state
             }
-            _ => SetState::new(recipe),
+            _ => {
+                let mut fresh = SetState::new(recipe);
+                // Versions have second precision. Never pick up an existing last.pt on a fresh start.
+                if self.paths.artifact_root(&fresh.model_version).try_exists()? {
+                    fresh.model_version.push_str(&format!("-{}", uuid::Uuid::new_v4().simple()));
+                }
+                fresh
+            }
         };
         if state.batch_size == 0 || state.gpu_index != profile.device_index {
             // The artwork model's batch; a GPU it doesn't fit on halves it once (out of memory, below).
@@ -417,9 +438,9 @@ impl SetIdentifierWorkflowService {
             }
             Err(error) => {
                 (stage.status, stage.detail) = if is_cancelled(&error) {
-                    (ProductionStageStatus::Cancelled, "Cancelled; Train resumes from here.".into())
+                    (ProductionStageStatus::Cancelled, "Cancelled. Choose Resume to continue.".into())
                 } else {
-                    (ProductionStageStatus::Failed, "Failed. Review the activity log, then Train again to retry.".into())
+                    (ProductionStageStatus::Failed, "Failed. Check the log, then choose Resume to retry.".into())
                 };
                 Some(error)
             }
@@ -459,8 +480,11 @@ fn snapshot(state: &SetState) -> SetIdentifierSnapshot {
     let outcome = workflow_outcome(state.completed, true, stages.iter().map(|stage| stage.status));
     let summary = match (&state.evaluation, state.completed) {
         (Some(evaluation), true) => format!("{}: {}", state.model_version, evaluation_summary(evaluation)),
-        _ if outcome == ProductionWorkflowOutcome::Failed => "The last run failed: Train resumes it.".into(),
-        _ => format!("{} is unfinished: Train resumes it.", state.model_version),
+        (_, true) => format!("{} completed.", state.model_version),
+        _ if outcome == ProductionWorkflowOutcome::Failed => {
+            "The last run failed. Choose Resume or Start Fresh.".into()
+        }
+        _ => format!("{} is unfinished.", state.model_version),
     };
     SetIdentifierSnapshot {
         recipe: state.recipe,

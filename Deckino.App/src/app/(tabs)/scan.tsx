@@ -509,14 +509,22 @@ export default function ScanScreen() {
   const uploadEnabled = useTrainingUploads();
   const trainingSettings = useTrainingUploadSettings();
   const [uploadStatus, setUploadStatus] = useState('training uploads: none yet');
-  const uploadEnabledRef = useRef(uploadEnabled);
-  useEffect(() => { uploadEnabledRef.current = uploadEnabled; }, [uploadEnabled]);
   const trainingSettingsRef = useRef(trainingSettings);
   useEffect(() => { trainingSettingsRef.current = trainingSettings; }, [trainingSettings]);
-  const offerTrainingCapture = useRef<ReturnType<typeof createTrainingUploader> | null>(null);
+  const uploader = useRef<ReturnType<typeof createTrainingUploader> | null>(null);
   useEffect(() => {
-    offerTrainingCapture.current = createTrainingUploader(setUploadStatus, () => trainingSettingsRef.current);
-  }, []);
+    if (!uploadEnabled || !trainingSettings.enabled) return;
+    const active = createTrainingUploader(setUploadStatus, () => trainingSettingsRef.current);
+    uploader.current = active;
+    return () => {
+      uploader.current = null;
+      active.dispose();
+    };
+  }, [uploadEnabled, trainingSettings.enabled]);
+  useEffect(() => {
+    uploader.current?.setActive(appActive);
+  }, [appActive, uploadEnabled, trainingSettings.enabled]);
+  useEffect(() => { uploader.current?.trayChanged(tray); }, [tray]);
   const recognizerRef = useRef<ArtworkRecognizer | null>(null);
   // The card-name reader for frames the artwork model is unsure of; scanning works without it.
   const titleRef = useRef<TitleFallback | null>(null);
@@ -904,8 +912,9 @@ export default function ScanScreen() {
             setFlash(null);
             announce();
             if (timeline) timeline.named ??= Date.now();
-            void scanToTray({ oracleId, name, illustrationId },
-              guess?.oracleId === oracleId ? { image, corners } : undefined);
+            const card = { oracleId, name, illustrationId };
+            const lookup = scanToTray(card, guess?.oracleId === oracleId ? { image, corners } : undefined);
+            uploader.current?.begin(card, lookup);
           }
           setVisitNote(visit.note);
         }
@@ -937,12 +946,12 @@ export default function ScanScreen() {
         // Locked cards and unidentified card-shaped frames feed the Toolbox review queues.
         // A locked frame counts only when this frame itself names the locked card: the
         // lock outlives a card swap by a few frames, and those must not be labelled with it.
-        if (uploadEnabledRef.current) {
+        if (uploader.current !== null) {
           const locked =
             lockState.status === 'locked' && guess !== null && guess.oracleId === lockState.guess.oracleId
               ? lockState.guess.oracleId
               : null;
-          offerTrainingCapture.current?.(
+          uploader.current.offer(
             job.corners,
             // Every frame the artwork model was unsure of is worth sending, title match or not, as before the reader:
             // a flickering title match must not reset the uploader's still-frame streak.

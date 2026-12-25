@@ -2,22 +2,27 @@ import { Images } from 'react-native-nitro-image';
 
 import { DEFAULT_TRAINING_UPLOAD_SETTINGS, type TrainingUploadSettings } from '@/api/app-config';
 import { send } from '@/api/client';
-import { useSignedIn } from '@/api/session';
+import { getTokens, useSignedIn } from '@/api/session';
 import type { NormalizedPoint } from '@/extraction/types';
 import type { ArtworkCandidate } from '@/recognition/artwork/artwork-decision';
 import type { RgbImage } from '@/recognition/artwork/recognition-crop';
 import type { RecognitionMethod } from '@/recognition/identify';
-import { debugTools, usePreferences } from '@/preferences';
+import { debugTools, getPreferences, usePreferences, type Preferences } from '@/preferences';
 
 import { maxMotion, photoPrint, type PhotoPrint, samePhoto } from './same-photo';
+import { createSetSampler } from './set-sampling';
 
 // Signed-in users who said yes to /help-improve (or turned "Help improve recognition"
-// on in Profile) upload scans to the API's training-capture endpoint, which stores them,
-// with the account, for the Toolbox to annotate. In developer builds the scanner sheet can block them all.
+// on in Profile) upload scans to the API's training-capture endpoint for Toolbox review.
+// In developer builds the scanner sheet can block them all.
+
+function optedIn({ trainingPhotos, trainingPhotosAsked, blockTrainingUploads }: Preferences): boolean {
+  return trainingPhotosAsked && trainingPhotos && !(debugTools && blockTrainingUploads);
+}
 
 export function useTrainingUploads(): boolean {
-  const { trainingPhotos, trainingPhotosAsked, blockTrainingUploads } = usePreferences();
-  return useSignedIn() && trainingPhotosAsked && trainingPhotos && !(debugTools && blockTrainingUploads);
+  const preferences = usePreferences();
+  return useSignedIn() && optedIn(preferences);
 }
 
 /** A different card uploads at once, but never faster than this (lock/unidentified flicker). */
@@ -53,11 +58,7 @@ export interface TrainingCapture {
   source?: 'shared';
 }
 
-/**
- * Returns an offer function. Call it with every recognized frame (null when the
- * frame is not uploadable) so it can tell a still card from a moving one; it
- * decides what to send.
- */
+/** Begin each visit with its tray lookup. Offer every recognized frame, including nulls, to track stillness. */
 export function createTrainingUploader(
   onStatus: (status: string) => void,
   getSettings: () => TrainingUploadSettings = () => DEFAULT_TRAINING_UPLOAD_SETTINGS,
@@ -77,26 +78,41 @@ export function createTrainingUploader(
   let skippedSubject: string | null = null;
   let skippedAt = 0;
   let skips = 0;
+  let disposed = false;
+  let active = true;
   const report = (error?: string) =>
     onStatus(`training uploads: ${sent} sent, ${failed} failed, ${skips} clear skipped${error ? ` · ${error}` : ''}`);
-  return (corners: NormalizedPoint[], capture: TrainingCapture | null) => {
+  const canUpload = () => active && !disposed && getTokens() !== null && optedIn(getPreferences()) && getSettings().enabled;
+  const sets = createSetSampler((capture) => consider(capture, 'priority'));
+
+  function offer(corners: NormalizedPoint[], capture: TrainingCapture | null) {
+    if (!active || disposed) return;
     const still = previousCorners !== null && maxMotion(previousCorners, corners) < STILL_MOTION;
     previousCorners = corners;
     const subject = capture?.subject ?? null;
     streak = still && subject !== null && subject === streakSubject ? streak + 1 : 0;
     streakSubject = subject;
+    if (capture === null || streak < STILL_FRAMES[capture.kind]) return;
+    const clear = isClearMatch(capture, corners, getSettings());
+    const mode = !clear ? 'regular' : sets.priority(capture) ? 'priority' : 'audit';
+    if (consider(capture, mode)) sets.sent(capture);
+  }
+
+  // A late printing decision bypasses only the easy-artwork lottery. The photo already
+  // passed the stillness check and must pass the live upload limits again.
+  function consider(capture: TrainingCapture, mode: 'regular' | 'priority' | 'audit'): boolean {
+    if (!canUpload()) return false;
     const settings = getSettings();
-    if (!settings.enabled || capture === null || streak < STILL_FRAMES[capture.kind]) return;
     const now = Date.now();
-    if (inFlight || now - lastSentAt < MIN_INTERVAL_MS) return;
-    if (capture.subject === lastSubject && now - lastSentAt < settings.sameSubjectIntervalMs) return;
+    if (inFlight || now - lastSentAt < MIN_INTERVAL_MS) return false;
+    if (capture.subject === lastSubject && now - lastSentAt < settings.sameSubjectIntervalMs) return false;
     const print = photoPrint(capture.image, capture.corners);
     const alreadySent = print !== null && recent.some((earlier) => samePhoto(earlier, print));
-    if (!alreadySent && isClearMatch(capture, corners, settings)) {
-      // One draw per photo, and per subject no more often than one would have been sent. A card too small to
-      // print can't be told apart from its next frames, so it never draws.
+    // Even priority clear matches must be large enough to compare with other frames.
+    if (mode !== 'regular' && !print) return false;
+    if (!alreadySent && mode === 'audit' && print) {
+      // One draw per photo, and per subject no more often than one would have been sent.
       const drawn =
-        print === null ||
         skipped.some((earlier) => samePhoto(earlier, print)) ||
         (capture.subject === skippedSubject && now - skippedAt < settings.sameSubjectIntervalMs);
       if (drawn || settings.clearAuditRate <= 0 || Math.random() >= settings.clearAuditRate) {
@@ -107,22 +123,25 @@ export function createTrainingUploader(
           skips += 1;
           report();
         }
-        return;
+        sets.skipped(capture);
+        return false;
       }
     }
     lastSubject = capture.subject;
     lastSentAt = now;
     // Whatever the subject: a lock flickering to "unidentified" on a card left in view is still the same photo.
-    if (alreadySent) return;
+    if (alreadySent) return false;
     if (print !== null) recent = [print, ...recent].slice(0, RECENT_PHOTOS);
     inFlight = true;
-    upload(capture)
+    upload(capture, canUpload)
       .then(
-        () => {
+        (uploaded) => {
+          if (!uploaded || disposed) return;
           sent += 1;
           report();
         },
         (error: unknown) => {
+          if (disposed) return;
           failed += 1;
           report(error instanceof Error ? error.message : String(error));
         },
@@ -130,6 +149,24 @@ export function createTrainingUploader(
       .finally(() => {
         inFlight = false;
       });
+    return true;
+  }
+
+  return {
+    offer,
+    begin: sets.begin,
+    trayChanged: sets.trayChanged,
+    setActive(value: boolean) {
+      active = value;
+      if (active) return;
+      // Drop the pending frame on background, but keep cooldowns and duplicate history.
+      previousCorners = null;
+      sets.dispose();
+    },
+    dispose() {
+      disposed = true;
+      sets.dispose();
+    },
   };
 }
 
@@ -157,8 +194,9 @@ function isClearMatch(
   );
 }
 
-export async function upload(capture: TrainingCapture): Promise<void> {
+export async function upload(capture: TrainingCapture, canUpload?: () => boolean): Promise<boolean> {
   const jpeg = await encodeJpeg(capture.image, capture.upsideDown);
+  if (canUpload && !canUpload()) return false;
   // Corners are named after the card's own corners, so turning the photo moves them
   // but keeps their names.
   const corners = CORNER_ORDER.map((name) => {
@@ -190,6 +228,7 @@ export async function upload(capture: TrainingCapture): Promise<void> {
       clientFiltered: capture.source === undefined,
     },
   });
+  return true;
 }
 
 /**

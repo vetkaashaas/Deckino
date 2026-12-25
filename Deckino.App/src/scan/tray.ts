@@ -6,7 +6,7 @@ import { router } from 'expo-router';
 import { isCancelledError } from '@tanstack/react-query';
 
 import { addCards, cardCount, copyPrice, finishFor, removeCards, type BinderPrinting, type Condition, type Finish } from '@/api/binders';
-import { printingsByArtworkQuery } from '@/api/cards';
+import { printingsByArtworkQuery, type Printing } from '@/api/cards';
 import { ApiError } from '@/api/client';
 import { queryClient } from '@/api/query-client';
 import { changeDeck, putEntry, takeEntry } from '@/api/decks';
@@ -204,6 +204,7 @@ export function addToTray(printing: BinderPrinting, late = false, preview?: stri
   } else summary = null;
   tray = [...tray, card];
   save(KEY, tray, card);
+  return card.key;
 }
 
 /** Frame and corners of a locked scan, for the temporary thumbnail and the optional set identifier (never persisted). */
@@ -212,8 +213,16 @@ export interface SetScanFrame {
   corners: readonly NormalizedPoint[];
 }
 
+/** Transient result of this visit. Never stored in the tray or sent as a label. */
+export interface ScanResult {
+  key: string;
+  printingId: string;
+  candidates: readonly Printing[];
+  setDeclined: boolean;
+}
+
 /** Looks a recognized card's printing up (the price, picture and set) and adds it; 'waiting' when there is no signal. */
-async function lookUp(card: WaitingCard, late = false, frame?: SetScanFrame): Promise<'added' | 'waiting' | 'dropped'> {
+async function lookUp(card: WaitingCard, late = false, frame?: SetScanFrame): Promise<ScanResult | 'waiting' | 'dropped'> {
   try {
     // No retries here: without signal the card should be saved as waiting at once, not after a minute of backoff.
     const printings = await queryClient.fetchQuery({
@@ -222,6 +231,7 @@ async function lookUp(card: WaitingCard, late = false, frame?: SetScanFrame): Pr
     });
     let printing = printings[0];
     if (printing === undefined) throw new Error('no printing');
+    let setDeclined = false;
     if (frame !== undefined && printings.length > 1 && getPreferences().setIdentification) {
       try {
         const identifier = await getSetIdentifier();
@@ -231,6 +241,9 @@ async function lookUp(card: WaitingCard, late = false, frame?: SetScanFrame): Pr
             frame.corners,
             printings.map((candidate) => candidate.id),
           );
+          // A model that ran but declined (including missing references) needs examples.
+          // A disabled model, download in progress or network failure tells us nothing about this card.
+          setDeclined = match === null;
           if (match !== null) {
             const matched = printings.find((candidate) => candidate.id === match.printingId);
             if (matched !== undefined) {
@@ -248,12 +261,12 @@ async function lookUp(card: WaitingCard, late = false, frame?: SetScanFrame): Pr
     }
     const smallImage = printing.smallImage ?? printing.image;
     const preview = frame ? await cardPreview(frame, smallImage) : null;
-    addToTray(
+    const key = addToTray(
       { ...printing, ...card, smallImage },
       late,
       preview,
     );
-    return 'added';
+    return { key, printingId: printing.id, candidates: printings, setDeclined };
   } catch (error) {
     // No signal, a timeout, rate limiting, a server hiccup, or the cache cleared mid-request (signing in or out): try
     // again later. Only a card the catalogue has no printing for is dropped.
@@ -284,11 +297,11 @@ export function preloadScan(card: Omit<WaitingCard, 'name'>) {
     .catch(() => {}); // scanToTray tries again, and keeps the card if there is no signal
 }
 
-/** A recognized card goes in the tray; without signal it waits (also across restarts). True once it is in. */
-export async function scanToTray(card: WaitingCard, frame?: SetScanFrame): Promise<boolean> {
+/** A recognized card goes in the tray. An offline retry has no original frame or sampling result. */
+export async function scanToTray(card: WaitingCard, frame?: SetScanFrame): Promise<ScanResult | null> {
   const result = await lookUp(card, false, frame);
   if (result === 'waiting') setWaiting([...waiting, card], card);
-  return result === 'added';
+  return typeof result === 'string' ? null : result;
 }
 
 // ponytail: polls every 10 s instead of listening for the connection (no NetInfo here); add expo-network if this

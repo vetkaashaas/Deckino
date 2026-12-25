@@ -1041,7 +1041,7 @@ async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result
         if !lookup.has_all_printings()? {
             bail!("Every paper printing isn't on this PC yet: run Scryfall Sync first.");
         }
-        let (photos, _) = store.scan_queue(|path, _| {
+        let (mut photos, _) = store.scan_queue(|path, _| {
             let identity = store.try_load_identity(path)?;
             let labelled =
                 matches!(identity.status.as_str(), CardIdentityStatus::CONFIRMED | CardIdentityStatus::CORRECTED)
@@ -1056,6 +1056,9 @@ async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result
             };
             (labelled && wanted).then_some(identity)
         })?;
+        // A valid annotation without corners means "No card" or "Cut off". Only missing or invalid
+        // annotations should still count as needing corners.
+        photos.retain(|item| !item.photo.is_annotated || item.corners.is_some());
         let groups = lookup.shared_art_printings(photos.iter().filter_map(|item| item.label.printing_id.as_deref()))?;
         Ok((photos, groups))
     })

@@ -44,6 +44,7 @@ class RealPhoto:
     # The training classes of the labelled printing, one per printed face, as artwork.py names them. A label names
     # the printing, not the side photographed, so every face is a candidate and training picks the nearest.
     artwork_ids: tuple[str, ...]
+    printing_id: str = ""
 
 
 def face_artwork_id(illustration_id: str | None, printing_id: str, face_index: int) -> str:
@@ -83,13 +84,14 @@ def load_real_photos(data_root: Path) -> list[RealPhoto]:
         if not annotation_path.is_file():
             return None
         annotation = json.loads(annotation_path.read_text(encoding="utf-8"))
-        if not annotation.get("CardPresent") or any(not annotation.get(name) for name in CORNER_NAMES):
+        if (not annotation.get("CardPresent") or annotation.get("CardCutOff")
+                or any(not annotation.get(name) for name in CORNER_NAMES)):
             return None
         image_path = identity_path.parent / identity["ImageFile"]
-        if not image_path.is_file():
+        if image_path.parent != identity_path.parent or not image_path.is_file():
             return None
         return RealPhoto(image_path, tuple((annotation[name]["X"], annotation[name]["Y"]) for name in CORNER_NAMES),
-                         identity["OracleId"].lower(), tuple(faces[printing]))
+                         identity["OracleId"].lower(), tuple(faces[printing]), printing)
 
     if len(identity_paths) > 16:
         from concurrent.futures import ThreadPoolExecutor
@@ -141,7 +143,10 @@ class RealPhotoPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
     """Two views of each photo. The photo is already a real camera frame, so only light extra damage."""
 
     def __init__(self, photos: list[RealPhoto], data_root: Path | None = None,
-                 gpu_augment: bool = False) -> None:
+                 gpu_augment: bool = False, references: dict[str, int] | None = None,
+                 scans: Dataset | None = None) -> None:
+        self.references = references or {}
+        self.scans = scans
         self.photos = photos
         self.cache_root = (data_root / "training" / "camera" / PHONE_FRAME_CACHE_DIR) if data_root is not None else None
         self.gpu_augment = gpu_augment
@@ -167,6 +172,11 @@ class RealPhotoPairDataset(Dataset[tuple[Tensor, Tensor, int]]):
                 for _ in range(2)
             ]
             first, second = fast_phone_recognition_crops_u8(frame, jittered)
+            # Keep photo/photo pairs for unknown sides and for half the unambiguous examples.
+            if self.scans is not None and len(photo.artwork_ids) == 1 and random.random() < .5:
+                reference = self.references.get(photo.artwork_ids[0])
+                if reference is not None:
+                    second = self.scans[reference]
             return first, second, index
 
         def view() -> Tensor:

@@ -32,17 +32,28 @@ export default function SharedScanScreen() {
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
   const { currency } = usePreferences();
-  const uploads = useRef(false);
-  uploads.current = useTrainingUploads(); // read when the scan ends, without scanning again when it changes
+  const uploadEnabled = useTrainingUploads();
+  const uploads = useRef(uploadEnabled);
+  useEffect(() => {
+    uploads.current = uploadEnabled;
+  }, [uploadEnabled]);
+
+  // Clearing a handled share removes the URI. Keep its result until the next share arrives.
+  const [previousUri, setPreviousUri] = useState(sharedUri);
+  if (sharedUri !== previousUri) {
+    setPreviousUri(sharedUri);
+    if (sharedUri !== null) {
+      setScan(null);
+      setError(null);
+      setUploadStatus(null);
+    }
+  }
 
   useEffect(() => {
     if (sharedUri === null) {
       return;
     }
     let cancelled = false;
-    setScan(null);
-    setError(null);
-    setUploadStatus(null);
     void (async () => {
       try {
         const result = await scanStill(sharedUri);
@@ -52,8 +63,10 @@ export default function SharedScanScreen() {
         setScan(result);
         const corners = result.extraction.corners;
         const identified = result.identification;
-        if (corners === null || identified === null) {
-          setUploadStatus('No card extracted, nothing uploaded');
+        if (!result.extraction.accepted || corners === null || identified === null) {
+          setUploadStatus(
+            result.extraction.artworkRetry ? 'Uncertain outline, nothing uploaded' : 'No card extracted, nothing uploaded',
+          );
           return;
         }
         if (!uploads.current) {
@@ -98,7 +111,7 @@ export default function SharedScanScreen() {
 
   const identified = scan?.identification ?? null;
   const setFrame =
-    scan !== null && scan.extraction.corners !== null
+    scan !== null && scan.extraction.accepted && scan.extraction.corners !== null
       ? { image: scan.image, corners: scan.extraction.corners }
       : undefined;
   const printing = useScannedPrinting(identified?.oracleId ?? null, identified?.illustrationId ?? null, setFrame);

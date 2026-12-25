@@ -531,8 +531,8 @@ def _quantization_parity(vectors: np.ndarray, searched: np.ndarray, dtype: str, 
 
 def export_artwork_mobile(artifacts_root: Path, output_root: Path | None = None, model_version: str | None = None,
                           index_dtype: str = "float16", seed: int = 20260925,
-                          app_score_threshold: float = APP_SCORE_THRESHOLD,
-                          app_margin_threshold: float = APP_MARGIN_THRESHOLD) -> dict[str, Any]:
+                          app_score_threshold: float | None = None,
+                          app_margin_threshold: float | None = None) -> dict[str, Any]:
     if index_dtype not in INDEX_DTYPES:
         raise ValueError(f"Index dtype must be one of {INDEX_DTYPES}")
     try:
@@ -623,7 +623,16 @@ def export_artwork_mobile(artifacts_root: Path, output_root: Path | None = None,
     recognizer_parity.update(crop_max_abs_error=crop_error, crop_atol=CROP_ATOL)
     if not recognizer_parity["passed"]:
         raise ValueError(f"recognizer.onnx does not reproduce the full-index decision: {recognizer_parity}")
-    app_thresholds = {"score_threshold": float(app_score_threshold), "margin_threshold": float(app_margin_threshold)}
+    camera = thresholds.get("camera_thresholds", {})
+    source = "held-out camera calibration" if camera else "provisional camera floor"
+    if app_score_threshold is not None or app_margin_threshold is not None:
+        source = "manual override"
+    app_thresholds = {
+        "score_threshold": float(camera.get("score_threshold", APP_SCORE_THRESHOLD)
+                                 if app_score_threshold is None else app_score_threshold),
+        "margin_threshold": float(camera.get("margin_threshold", APP_MARGIN_THRESHOLD)
+                                  if app_margin_threshold is None else app_margin_threshold),
+    }
     # Replay cases for the app's TypeScript: top-K prototypes in, decision out; and the phone crop.
     fixture["top_k_cases"] = []
     for query in [case["embedding"] for case in fixture["embedding_cases"]] + \
@@ -692,7 +701,7 @@ def export_artwork_mobile(artifacts_root: Path, output_root: Path | None = None,
                        "grid_transform": "deckino_training.artwork_mobile.recognition_grid_transform",
                        "reference": "deckino_training.artwork_mobile.phone_recognition_crop"},
         "app_decision": {**app_thresholds, "rule": "decide_top_k over the recognizer's top prototypes",
-                         "source": "provisional camera floor; re-check with probe-artwork-camera",
+                         "source": source,
                          "calibrated_score_threshold": thresholds["score_threshold"],
                          "calibrated_margin_threshold": thresholds["margin_threshold"]},
         "app_files": ["recognizer.onnx", "app-labels.json", "mobile-manifest.json"],

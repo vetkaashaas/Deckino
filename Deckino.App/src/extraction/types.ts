@@ -25,6 +25,8 @@ export interface ExtractionResult {
   corners: NormalizedPoint[] | null;
   geometryValid: boolean;
   accepted: boolean;
+  /** A second outline competed, but presence and orientation passed. Naming only. */
+  artworkRetry: boolean;
   rejectionReason: ExtractionRejection | null;
   presence: number;
   presenceThreshold: number;

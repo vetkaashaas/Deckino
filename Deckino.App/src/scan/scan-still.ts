@@ -74,19 +74,20 @@ export async function scanStill(sourceUri: string): Promise<StillScan> {
     EXTRACTOR_INPUT_SIZE,
   );
   const extraction = await runExtractor(extractor, pixels, width, height, 0);
-  if (extraction.accepted && extraction.corners !== null) {
-    // One photo has no frame budget, so it always gets the refined corners (the camera's
-    // high-accuracy setting); they are drawn, recognized and uploaded. If the refiner
-    // cannot run, the extractor's corners still scan, as on the camera.
+  let canIdentify = extraction.accepted;
+  if ((extraction.accepted || extraction.artworkRetry) && extraction.corners !== null) {
+    // A trusted outline can still scan if refinement fails. An artwork retry needs
+    // a completed refinement pass and never supplies corners for uploads or set identification.
     try {
       extraction.corners = (await refineFrameCorners(image, extraction.corners)).corners;
+      canIdentify = true;
     } catch (error) {
       console.warn(`Deckino refiner failed on a shared photo: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   let identification: Identification | null = null;
-  if (extraction.accepted && extraction.corners !== null) {
-    identification = await identify(recognizer, await titleLoad, image, extraction.corners);
+  if (canIdentify && extraction.corners !== null) {
+    identification = await identify(recognizer, extraction.artworkRetry ? null : await titleLoad, image, extraction.corners);
   }
   return {
     uri: saved.uri,

@@ -75,6 +75,7 @@ const CALIBRATED_SELECTION_POLICIES: &[&str] = &[
     "phone-calibrated-robust-geometry-v7",
     "phone-calibrated-robust-geometry-v8",
     "phone-calibrated-robust-geometry-v9",
+    "phone-calibrated-coverage-v10",
 ];
 
 // Everything export-artwork-mobile and recognize-index need; reports travel for review.

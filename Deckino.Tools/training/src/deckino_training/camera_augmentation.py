@@ -30,7 +30,8 @@ LEGACY_RECIPE = "legacy"
 CAMERA_RECIPE = "camera-v1"
 # camera-v1 scan views plus crops of the real camera photos labelled in the Toolbox (artwork_real_photos.py).
 CAMERA_REAL_RECIPE = "camera-real-v1"
-AUGMENTATION_RECIPES = (LEGACY_RECIPE, CAMERA_RECIPE, CAMERA_REAL_RECIPE)
+CAMERA_RETRIEVAL_RECIPE = "camera-real-v2"
+AUGMENTATION_RECIPES = (LEGACY_RECIPE, CAMERA_RECIPE, CAMERA_REAL_RECIPE, CAMERA_RETRIEVAL_RECIPE)
 DEFAULT_RECIPE = CAMERA_RECIPE
 
 LUMA = (0.299, 0.587, 0.114)

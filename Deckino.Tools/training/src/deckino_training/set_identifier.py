@@ -45,6 +45,7 @@ from .artwork_mobile import _homography
 from .camera_augmentation import CameraDegradation, _convolve_separable_gaussian, _haze, _occlude, gpu_color_jitter
 from .events import TrainingTimer, emit
 from .extraction_phone import phone_frame, phone_frame_size
+from .set_competition import SetCompetition, reference_ranking_loss, selection_key
 from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork, enable_cuda_tf32, hardlink_or_copy
 from .set_dashboard import SNAPSHOT, save_snapshot
 from .set_splits import PhotoSplit, SetPhoto, benchmark_cohort, split_photos
@@ -127,6 +128,7 @@ class PrintingFace:
     set_code: str
     collector_number: str
     name: str
+    oracle_id: str = ""
 
     @property
     def key(self) -> str:
@@ -162,9 +164,11 @@ def load_printing_faces(data_root: Path, check_files: bool = True) -> tuple[list
             SELECT scryfall_id, face_index, illustration_id, status, file_path FROM card_images
             UNION ALL
             SELECT scryfall_id, face_index, illustration_id, status, file_path FROM printing_images"""
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(cards)")}
+        oracle = "lower(c.oracle_id)" if "oracle_id" in columns else "NULL"
         rows = connection.execute(f"""
             SELECT i.scryfall_id, i.face_index, i.illustration_id, i.status, i.file_path,
-                   c.set_code, c.collector_number, c.name
+                   c.set_code, c.collector_number, c.name, {oracle}
             FROM ({images}) i JOIN cards c ON c.scryfall_id = i.scryfall_id
             WHERE c.is_paper = 1 AND i.illustration_id IS NOT NULL
               AND COALESCE(c.layout, '') <> 'art_series'
@@ -182,7 +186,7 @@ def load_printing_faces(data_root: Path, check_files: bool = True) -> tuple[list
     for art, members in groups.items():
         if len({member[0] for member in members}) < 2:
             continue
-        for printing, face, _, status, path, set_code, collector, name in members:
+        for printing, face, _, status, path, set_code, collector, name, oracle_id in members:
             if f"{printing.lower()}:{int(face)}" in seen:
                 continue
             if status != "downloaded" or not path:
@@ -192,10 +196,10 @@ def load_printing_faces(data_root: Path, check_files: bool = True) -> tuple[list
                 if norm_path not in existing_paths and not (data_root / path).is_file():
                     report["missing_file"] += 1
                 else:
-                    faces.append(PrintingFace(printing.lower(), int(face), art, path, set_code, collector, name))
+                    faces.append(PrintingFace(printing.lower(), int(face), art, path, set_code, collector, name, oracle_id or ""))
                     seen.add(faces[-1].key)
             else:
-                faces.append(PrintingFace(printing.lower(), int(face), art, path, set_code, collector, name))
+                faces.append(PrintingFace(printing.lower(), int(face), art, path, set_code, collector, name, oracle_id or ""))
                 seen.add(faces[-1].key)
     # A group whose other printings never downloaded has nothing to tell apart.
     by_art: dict[str, set[str]] = defaultdict(set)
@@ -272,6 +276,34 @@ def photo_card(frame: Image.Image, corners: Sequence[tuple[float, float]], jitte
     points = [((x + random.uniform(-jitter, jitter)) * (width - 1), (y + random.uniform(-jitter, jitter)) * (height - 1))
               for x, y in corners]
     return _warp(frame, points)
+
+
+def expo_card(image: Image.Image, corners: Sequence[tuple[float, float]]) -> Tensor:
+    """Match rectifyCard in the app, including integer sample locations and black padding."""
+    frame = phone_frame(image)
+    height, width = frame.shape[:2]
+    points = [(x * (width - 1), y * (height - 1)) for x, y in corners]
+    a, b, c, d, e, f, g, h = _homography(_corner_box(*CARD_SIZE), points)
+    y, x = np.ogrid[:CARD_SIZE[1], :CARD_SIZE[0]]
+    denominator = g * x + (h * y + 1.)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        u = (a * x + (b * y + c)) / denominator
+        v = (d * x + (e * y + f)) / denominator
+    valid = (u >= 0) & (u <= width - 1) & (v >= 0) & (v <= height - 1)
+    u, v = np.where(valid, u, 0.), np.where(valid, v, 0.)
+    x0, y0 = u.astype(np.intp), v.astype(np.intp)
+    x1, y1 = np.minimum(x0 + 1, width - 1), np.minimum(y0 + 1, height - 1)
+    fx, fy = (u - x0)[..., None], (v - y0)[..., None]
+    rgb = (frame[y0, x0] * ((1 - fx) * (1 - fy)) + frame[y0, x1] * (fx * (1 - fy))
+           + frame[y1, x0] * ((1 - fx) * fy) + frame[y1, x1] * (fx * fy))
+    rgb[~valid] = 0.
+    return torch.from_numpy((rgb * (1. / 255.)).astype(np.float32)).permute(2, 0, 1)
+
+
+def _card_width(photo: SetPhoto, size: tuple[int, int]) -> int:
+    width, height = phone_frame_size(*size)
+    points = [(x * (width - 1), y * (height - 1)) for x, y in photo.corners]
+    return round((math.dist(points[0], points[1]) + math.dist(points[2], points[3])) / 2)
 
 
 def _reference(data_root: Path, face: PrintingFace) -> Image.Image:
@@ -604,6 +636,23 @@ def _preload_matching_scans(
     return result
 
 
+def _camera_candidates(photos, faces):
+    by_printing, by_art = defaultdict(list), defaultdict(list)
+    for i, face in enumerate(faces):
+        if face.image_path:
+            by_printing[face.printing_id].append(i)
+            by_art[face.illustration_id].append(i)
+    eligible = []
+    for photo in photos:
+        candidates = sorted({i for anchor in by_printing[photo.printing_id]
+                             for i in by_art[faces[anchor].illustration_id]
+                             if not faces[i].oracle_id or faces[i].oracle_id == photo.oracle_id})
+        printings = {faces[i].printing_id for i in candidates}
+        if photo.printing_id in printings and len(printings) >= 2:
+            eligible.append((photo, candidates))
+    return eligible
+
+
 class _ValidationEvaluator:
     """Preload validation photos and only their candidate scans for per-epoch scoring."""
 
@@ -614,23 +663,9 @@ class _ValidationEvaluator:
         faces: Sequence[PrintingFace],
         workers: int,
     ) -> None:
-        by_printing: dict[str, list[int]] = defaultdict(list)
-        by_art: dict[str, list[int]] = defaultdict(list)
-        for index, face in enumerate(faces):
-            if face.image_path:
-                by_printing[face.printing_id].append(index)
-                by_art[face.illustration_id].append(index)
-        eligible: list[tuple[SetPhoto, list[int]]] = []
-        needed_faces: set[int] = set()
-        for photo in photos:
-            if photo.printing_id not in by_printing:
-                continue
-            candidates = sorted({idx for fi in by_printing[photo.printing_id] for idx in by_art[faces[fi].illustration_id]})
-            if len({faces[idx].printing_id for idx in candidates}) < 2:
-                continue
-            eligible.append((photo, candidates))
-            needed_faces.update(candidates)
-        self.eligible = eligible
+        self.eligible = _camera_candidates(photos, faces)
+        self.metrics = {}
+        needed_faces = {i for _, candidates in self.eligible for i in candidates}
         self.faces = faces
         self.face_ids = sorted(needed_faces)
         self.face_to_local = {fid: i for i, fid in enumerate(self.face_ids)}
@@ -639,21 +674,23 @@ class _ValidationEvaluator:
         if len(self.eligible) < MIN_VALIDATION_FOR_SELECTION:
             return
 
-        def load_photo(item: tuple[SetPhoto, list[int]]) -> Tensor:
+        def load_photo(item: tuple[SetPhoto, list[int]]) -> tuple[Tensor, int]:
             photo, _ = item
             with Image.open(photo.image_path) as source:
-                return TF.pil_to_tensor(photo_card(source.convert("RGB"), photo.corners))
+                return expo_card(source.convert("RGB"), photo.corners), _card_width(photo, source.size)
 
         def load_clean_scan(face_idx: int) -> Tensor:
             return TF.pil_to_tensor(_reference(data_root, faces[face_idx]).resize(CARD_SIZE, Image.Resampling.BICUBIC))
 
         if workers > 0:
             with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
-                self.photo_tensors = list(pool.map(load_photo, self.eligible))
+                crops = list(pool.map(load_photo, self.eligible))
                 self.scan_tensors = list(pool.map(load_clean_scan, self.face_ids))
         else:
-            self.photo_tensors = [load_photo(item) for item in self.eligible]
+            crops = [load_photo(item) for item in self.eligible]
             self.scan_tensors = [load_clean_scan(fid) for fid in self.face_ids]
+        self.photo_tensors = [crop for crop, _ in crops]
+        self.widths = [width for _, width in crops]
 
     @property
     def active(self) -> bool:
@@ -676,8 +713,7 @@ class _ValidationEvaluator:
             q_chunks: list[Tensor] = []
             for start in range(0, len(self.photo_tensors), 128):
                 batch = torch.stack(self.photo_tensors[start : start + 128]).to(device, non_blocking=True)
-                x = (batch.float() / 255.0 - norm_mean) / norm_std
-                q_chunks.append(model(x))
+                q_chunks.append(model((batch - norm_mean) / norm_std))
             queries = torch.cat(q_chunks).cpu()
         finally:
             if was_training:
@@ -685,7 +721,8 @@ class _ValidationEvaluator:
 
         correct = 0
         margins: list[float] = []
-        for (photo, candidates), query in zip(self.eligible, queries):
+        multi, small, accepted = [], [], []
+        for (photo, candidates), query, width in zip(self.eligible, queries, self.widths, strict=True):
             scores: dict[str, float] = {}
             for fid in candidates:
                 score = float(refs[self.face_to_local[fid]] @ query)
@@ -694,11 +731,27 @@ class _ValidationEvaluator:
             best_pid = max(scores, key=scores.__getitem__)
             if best_pid == photo.printing_id:
                 correct += 1
+            sets = {self.faces[i].printing_id: self.faces[i].set_code for i in candidates}
+            if len(set(sets.values())) > 1:
+                hit = sets[best_pid] == sets[photo.printing_id]
+                multi.append(hit)
+                if width < 180:
+                    small.append(hit)
+                confidence = 1. / sum(math.exp(CONFIDENCE_SCALE * (s - scores[best_pid])) for s in scores.values())
+                if confidence >= .90:
+                    accepted.append(hit)
             wrong_scores = [v for pid, v in scores.items() if pid != photo.printing_id]
             if wrong_scores:
                 margins.append(scores[photo.printing_id] - max(wrong_scores))
         val_top1 = correct / len(self.eligible)
         val_margin = float(np.mean(margins)) if margins else 0.0
+        self.metrics = {
+            "multi_set_photos": len(multi), "multi_set_top1": sum(multi) / len(multi) if multi else None,
+            "small_photos": len(small), "small_top1": sum(small) / len(small) if small else None,
+            "multi_set_precision": sum(accepted) / len(accepted) if accepted else None,
+            "multi_set_coverage": len(accepted) / len(multi) if multi else None,
+            "multi_set_wrong": len(accepted) - sum(accepted),
+        }
         return val_top1, val_margin
 
 
@@ -848,12 +901,19 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     if checkpoint is not None:
         early_stop = previous.get("early_stop", False)
     hard_pairs = recipe in ("hard", "combined")
+    combined = recipe == "combined"
+    if combined and checkpoint is not None and previous.get("combined_revision") != 2:
+        raise ValueError("The Combined recipe has changed. Choose Start Fresh to train Combined v2.")
     independent = (previous.get("independent_calibration", False) if checkpoint is not None else
                    min(len(split.validation), len(split.calibration)) >= MIN_VALIDATION_FOR_SELECTION)
+    if combined:
+        independent = True
     selection = split.validation if independent else split.validation + split.calibration
     val_evaluator = _ValidationEvaluator(data_root, selection, faces, workers)
     # At least two scans (one group) per batch, and the total still the batch asked for.
     real_pairs = min(REAL_PAIRS_PER_BATCH, len(photos), batch_size // 2 - 2)
+    if combined:
+        real_pairs = min(real_pairs, (batch_size // 2 - 2) // 2)
     early_stop = early_stop and val_evaluator.active
     emit("set_dataset", early_stop=early_stop, printings=len({face.printing_id for face in faces}), faces=len(faces),
          artworks=len({face.illustration_id for face in faces}), labelled_photos=len(labelled), benchmark_excluded=split.excluded,
@@ -902,6 +962,10 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
               "validation_photos": len(val_evaluator.eligible), "recipe": recipe,
               "independent_calibration": independent, "calibration_photos": len(split.calibration) if independent else 0,
               "early_stop": early_stop, "selection_metric": "real_validation" if val_evaluator.active else "train_loss"}
+    if combined:
+        config.update(combined_revision=2, competitor_slots=real_pairs,
+                      selection_metric="multi_set_goals" if val_evaluator.active else "train_loss")
+    best_key = ()
     start_epoch, best_loss, best_val_score = 0, math.inf, -math.inf
     best_epoch = 0
     if checkpoint is not None:
@@ -919,6 +983,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         scheduler.load_state_dict(checkpoint["scheduler_state"])
         start_epoch, best_loss = int(checkpoint["completed_epoch"]), float(checkpoint["best_loss"])
         best_val_score = float(checkpoint.get("best_val_score", -math.inf))
+        best_key = tuple(checkpoint.get("best_selection_key", ()))
         best_epoch = int(checkpoint.get("best_epoch", start_epoch))
         # Fresh randomness for the remaining epochs, not a replay of epoch 1's batches and augmentations.
         torch.manual_seed(seed + start_epoch)
@@ -928,7 +993,8 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     save_snapshot(output, data_root, config, split, labelled, faces, resuming=checkpoint is not None)
     _write_json(output / "configuration.json", config)
 
-    sampler = GroupBatchSampler(faces, max(2, batch_size // 2 - real_pairs), seed + start_epoch)
+    scan_budget = batch_size // 2 - real_pairs - (real_pairs if combined else 0)
+    sampler = GroupBatchSampler(faces, scan_budget, seed + start_epoch)
     loader = DataLoader(_RawScanDataset(data_root, faces), batch_sampler=sampler,
                         num_workers=workers, pin_memory=device.type == "cuda",
                         prefetch_factor=4 if workers else None, persistent_workers=workers > 0)
@@ -936,12 +1002,19 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     real_scan_frames_ram: list[Tensor | None] | None = None
     real_corners: list[tuple[tuple[float, float], ...]] = []
     real_sampler: _EndlessIndexBatches | None = None
+    competition = None
     if photos and real_pairs > 0:
         real_frames_ram = _preload_real_photo_frames(photos, workers)
         real_scan_frames_ram = _preload_matching_scans(data_root, photos, faces, workers)
         real_corners = [photo.corners for photo in photos]
         weighting = _printing_balanced_weights if recipe in ("balanced", "combined") else _set_balanced_weights
-        real_sampler = _EndlessIndexBatches(len(photos), real_pairs, weights=weighting(photos, faces))
+        weights = weighting(photos, faces)
+        if combined:
+            competition = SetCompetition(photos, faces, weights, device)
+            weights = competition.weights
+            if checkpoint is not None and checkpoint.get("mined_competitors") is not None:
+                competition.hardest.copy_(checkpoint["mined_competitors"])
+        real_sampler = _EndlessIndexBatches(len(photos), real_pairs, weights=weights)
     degrade = CameraDegradation()
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
@@ -952,6 +1025,8 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         temporary = path.with_suffix(".tmp")
         torch.save({"set_schema_version": SET_SCHEMA_VERSION, "config": config, "completed_epoch": epoch,
                     "best_epoch": best_epoch, "best_loss": best_loss, "best_val_score": best_val_score,
+                    "best_selection_key": best_key,
+                    "mined_competitors": competition.hardest if competition is not None else None,
                     "model_state": model.state_dict(),
                     "head_state": head.state_dict(), "optimizer_state": optimizer.state_dict(),
                     "scheduler_state": scheduler.state_dict()}, temporary)
@@ -968,6 +1043,10 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             break
         if epoch > start_epoch + 1:
             sampler.plan_epoch(seed + epoch - 1)
+        plan = competition.plan(sampler.batches, real_sampler) if competition is not None else None
+        if plan is not None:
+            emit("set_competitors", epoch=epoch, draws=sum(len(indices) for indices, _ in plan),
+                 ranked=sum(len(pairs) for _, pairs in plan))
         timer.begin(epoch)
         started, batches = time.monotonic(), 0
         running_loss = torch.zeros((), device=device)
@@ -981,6 +1060,12 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             max_k = max(face_art_len_cpu[idx] for idx in labels_cpu.tolist())
             scans_u8 = scans_u8_cpu.to(device, non_blocking=True)
             scans = degrade(_gpu_scan_pair_views(scans_u8))
+            pairs = plan[batches][1] if plan is not None else []
+            if pairs:
+                # One clean competitor view for ranking, plus its normal camera-degraded view.
+                slots = sorted({slot for _, slot in pairs})
+                scans[slots] = F.interpolate(scans_u8[slots].float() / 255., size=scans.shape[-2:],
+                                             mode="bicubic", align_corners=False, antialias=True).clamp_(0., 1.)
             if hard_pairs and random.random() < 0.5:
                 # Simulate a small card in a distant phone frame. Preserve one full-resolution view per pair.
                 first, second = scans.chunk(2)
@@ -993,7 +1078,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
             labels = torch.cat((labels, labels))
             photo_indices_list: list[int] | None = None
             if real_sampler is not None and real_frames_ram is not None:
-                photo_indices_list = real_sampler.next_batch()
+                photo_indices_list = plan[batches][0] if plan is not None else real_sampler.next_batch()
                 for p_idx in photo_indices_list:
                     p_len = photo_max_art_len_cpu[p_idx]
                     if p_len > max_k:
@@ -1027,6 +1112,10 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
                     + CONTRASTIVE_WEIGHT * _supervised_contrastive_loss(embeddings_f32, labels, 0.07))
             if hard_pairs:
                 loss = loss + _hard_pair_loss(embeddings_f32, labels, batch_arts, class_printings[labels])
+            if pairs:
+                start = 2 * len(labels_cpu)
+                competition.observe(logits[start:start + real_pairs], photo_indices_gpu)
+                loss = loss + reference_ranking_loss(embeddings_f32, len(labels_cpu), real_pairs, pairs)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
@@ -1054,10 +1143,17 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         if val_evaluator.active:
             val_top1, val_margin = val_evaluator.evaluate(model, device, norm_mean, norm_std)
             val_score = val_top1 + 0.25 * val_margin
-            improved = val_score > best_val_score + 1e-6
+            val_fields = {"val_top1": round(val_top1, 4), "val_margin": round(val_margin, 4)}
+            if combined:
+                key = selection_key(val_evaluator.metrics, val_top1, val_margin)
+                improved = key > best_key
+                if improved:
+                    best_key = key
+                val_fields.update(val_evaluator.metrics, selected=improved)
+            else:
+                improved = val_score > best_val_score + 1e-6
             if improved:
                 best_val_score = val_score
-            val_fields = {"val_top1": round(val_top1, 4), "val_margin": round(val_margin, 4)}
         else:
             improved = loss_improved
         if improved:
@@ -1212,21 +1308,7 @@ def _fit_confidence_scale(raw_rows: Sequence[tuple[SetPhoto, list[tuple[str, flo
 
 def _real_raw_scores(model: EmbeddingNetwork, photos: Sequence[SetPhoto], references: Tensor, faces: Sequence[PrintingFace],
                      device: torch.device) -> list[tuple[SetPhoto, list[tuple[str, float]]]]:
-    by_printing: dict[str, list[int]] = defaultdict(list)
-    by_art: dict[str, list[int]] = defaultdict(list)
-    for index, face in enumerate(faces):
-        by_printing[face.printing_id].append(index)
-        by_art[face.illustration_id].append(index)
-    eligible: list[tuple[SetPhoto, list[int]]] = []
-    for photo in photos:
-        if photo.printing_id not in by_printing:
-            continue
-        candidates = sorted({index for face in by_printing[photo.printing_id]
-                             for index in by_art[faces[face].illustration_id]})
-        # Only its own printing left (the others' images gone): nothing to tell apart, as in the synthetic scores.
-        if len({faces[index].printing_id for index in candidates}) < 2:
-            continue
-        eligible.append((photo, candidates))
+    eligible = _camera_candidates(photos, faces)
     raw_rows: list[tuple[SetPhoto, list[tuple[str, float]]]] = []
     norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
     norm_std = torch.tensor(NORMALIZE_STD, dtype=torch.float32, device=device).view(1, 3, 1, 1)
@@ -1235,11 +1317,10 @@ def _real_raw_scores(model: EmbeddingNetwork, photos: Sequence[SetPhoto], refere
         tensors = []
         for photo, _ in chunk:
             with Image.open(photo.image_path) as source:
-                card = photo_card(source.convert("RGB"), photo.corners)
-            tensors.append(TF.pil_to_tensor(card))
-        batch_u8 = torch.stack(tensors).to(device, non_blocking=True)
+                tensors.append(expo_card(source.convert("RGB"), photo.corners))
+        batch = torch.stack(tensors).to(device, non_blocking=True)
         with torch.inference_mode():
-            queries = model((batch_u8.float() / 255 - norm_mean) / norm_std).float().cpu()
+            queries = model((batch - norm_mean) / norm_std).float().cpu()
         for (photo, candidates), query in zip(chunk, queries):
             scores: dict[str, float] = {}
             for index in candidates:
@@ -1433,24 +1514,23 @@ class ShippedSetModel:
              printing_ids: Sequence[str]) -> list[dict[str, Any]]:
         """The printings best first (those this run has references for), on the photo's card as the phone sees it."""
         with Image.open(image_path) as source:
-            card = photo_card(source.convert("RGB"), corners)
+            card = expo_card(source.convert("RGB"), corners)
         return self.rank_card(card, printing_ids)
 
-    def rank_card(self, card: Image.Image, printing_ids: Sequence[str]) -> list[dict[str, Any]]:
-        embedding = self.session.run(["embedding"], {"card": TF.to_tensor(card).unsqueeze(0).numpy()})[0][0]
+    def rank_card(self, card: Image.Image | Tensor, printing_ids: Sequence[str]) -> list[dict[str, Any]]:
+        inputs = card if isinstance(card, Tensor) else TF.to_tensor(card)
+        embedding = self.session.run(["embedding"], {"card": inputs.unsqueeze(0).contiguous().numpy()})[0][0]
         candidates = [index for printing in printing_ids for index in self.by_printing.get(printing.lower(), [])]
         return (_rank(torch.from_numpy(embedding), self.references, candidates, self.faces, scale=self.confidence_scale)
                 if candidates else [])
 
 
-def _benchmark_card(photo: SetPhoto) -> tuple[Image.Image, dict[str, Any]]:
+def _benchmark_card(photo: SetPhoto) -> tuple[Tensor, dict[str, Any]]:
     """Card sampling density and edge contrast after the phone resize, independent of predictions."""
     with Image.open(photo.image_path) as source:
-        width, height = phone_frame_size(*source.size)
-        points = [(x * (width - 1), y * (height - 1)) for x, y in photo.corners]
-        card_width = round((math.dist(points[0], points[1]) + math.dist(points[2], points[3])) / 2)
-        card = photo_card(source.convert("RGB"), photo.corners)
-    gray = np.asarray(card.convert("L"), dtype=np.float32)
+        card_width = _card_width(photo, source.size)
+        card = expo_card(source.convert("RGB"), photo.corners)
+    gray = np.asarray(TF.to_pil_image(card).convert("L"), dtype=np.float32)
     # Interior only, so the card outline and the warp's padding cannot dominate the focus proxy.
     gray = gray[16:-16, 16:-16]
     laplace = (4 * gray[1:-1, 1:-1] - gray[:-2, 1:-1] - gray[2:, 1:-1]
@@ -1501,7 +1581,8 @@ def score_set_benchmark(training_root: Path, version: str, output: Path,
         described.setdefault(face.printing_id, face)
 
     def candidates(printing_id: str) -> list[str]:
-        return sorted({printing for art in arts_of.get(printing_id, ()) for printing in printings_of[art]})
+        return sorted({printing for art in arts_of.get(printing_id, ()) for printing in printings_of[art]
+                       if described[printing].oracle_id == described[printing_id].oracle_id})
 
     def describe(printing_id: str | None) -> str | None:
         face = described.get(printing_id or "")

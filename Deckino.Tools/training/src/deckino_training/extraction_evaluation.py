@@ -20,7 +20,7 @@ from .extraction import (CORNER_ORDER, LEGACY_COORDINATE_TRANSFORM, NORMALIZE_ME
                          _write_json, _write_jsonl, read_manifest, unletterbox)
 from .extraction_network import corner_anchor_policy_for_config, decode_geometry, offset_range_for_config
 
-CHECKPOINT_SELECTION_POLICY = "phone-calibrated-robust-geometry-v9"
+CHECKPOINT_SELECTION_POLICY = "phone-calibrated-coverage-v10"
 # Worst-corner error is capped so a single catastrophic photo cannot dominate
 # the continuous selection score.
 ROBUST_ERROR_CAP = .1
@@ -398,18 +398,29 @@ def robust_geometry_error(predictions: Sequence[dict[str, Any]]) -> float | None
                           for item in positive]))
 
 
+def checkpoint_operating_point(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Calibrate raw and EMA alike. Keep exploratory points explicit when infeasible."""
+    report = calibration_report(predictions, selection=True)
+    if not report["constraints_met"]:
+        return {**selection_operating_point(predictions), "serving_constraints_met": False}
+    return {"presence_threshold": report["presence_threshold"],
+            "ambiguity_margin_threshold": report["ambiguity_margin_threshold"],
+            "metrics": report["selected_metrics"], "constraints_met": True,
+            "serving_constraints_met": report["raw_constraints_met"]}
+
+
 def selection_key(predictions: Sequence[dict[str, Any]],
-                  operating: dict[str, Any] | None = None) -> tuple[bool, float, float, float, float, float, float]:
-    """Rank the safe operating point first, then continuous geometry, then coverage counts."""
-    operating = operating if operating is not None else selection_operating_point(predictions)
-    forced = summarize(predictions, 0., 0.)
+                  operating: dict[str, Any] | None = None) -> tuple:
+    operating = operating if operating is not None else checkpoint_operating_point(predictions)
     metrics = operating["metrics"]
-    robust = robust_geometry_error(predictions)
-    return (bool(operating["constraints_met"]), -robust if robust is not None else -1e9,
-            metrics["correct_warp_coverage"] or 0., forced["all_four_within_4_percent"] or 0.,
-            forced["orientation_accuracy"] or 0.,
-            -forced["p95_corner_error"] if forced["p95_corner_error"] is not None else -1e9,
-            -forced["mean_corner_error"] if forced["mean_corner_error"] is not None else -1e9)
+    robust = metrics["robust_geometry_error"]
+    # With fewer than 20 positives, one photo changes coverage by over five points.
+    geometry = -robust if robust is not None else -1e9
+    return (bool(operating["constraints_met"]), bool(operating.get("serving_constraints_met")),
+            geometry if metrics["positives"] < 20 else 0.,
+            metrics["correct_warp_coverage"] or 0., -(metrics["negative_acceptance_rate"] or 0.),
+            -(metrics["negative_false_positive_rate"] or 0.), geometry,
+            metrics["all_four_within_4_percent"] or 0., metrics["orientation_accuracy"] or 0.)
 
 
 def _legacy_calibrate(predictions: Sequence[dict[str, Any]]) -> tuple[float, bool]:
@@ -425,10 +436,11 @@ def _legacy_calibrate(predictions: Sequence[dict[str, Any]]) -> tuple[float, boo
     return selected, best[0] >= 0
 
 
-def calibration_report(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
+def calibration_report(predictions: Sequence[dict[str, Any]], *, selection: bool = False) -> dict[str, Any]:
     positives = sum(item["actual_present"] for item in predictions)
     negatives = len(predictions) - positives
-    report = {"policy": "accepted-precision, negative-acceptance, correct-warp-coverage",
+    report = {"policy": "raw-and-accepted-false-positives, precision, recall, correct-warp-coverage",
+              "maximum_raw_false_positive_rate": .01, "raw_constraints_met": False,
               "validation_positives": positives, "validation_negatives": negatives,
               "minimum_accepted_precision": .99, "maximum_negative_acceptance": .01,
               "provisional": negatives < 200, "candidates_evaluated": 0, "constraints_met": False,
@@ -443,35 +455,66 @@ def calibration_report(predictions: Sequence[dict[str, Any]]) -> dict[str, Any]:
     thresholds = sorted({.5, 0., 1., *scores, *((a + b) / 2 for a, b in zip(scores, scores[1:]))})
     margins = sorted({0., *(max(0., float(item.get("ambiguity_margin", 1e9))) for item in predictions)})
     margin_thresholds = sorted({0., *margins, *((a + b) / 2 for a, b in zip(margins, margins[1:]))})
-    # Every (presence, margin) cutoff pair, counted at once: summarize() per pair was (2n)² calls of O(n) each, 47
-    # minutes per report at 726 validation photos. Counting the same _accepted() rule as matrices picks the same
-    # cutoffs. Only the eligible pairs tied on the best coverage are kept (the full grid was 5.8 GB of JSON).
+    # Bin once. Suffix sums count every accepted pair without repeatedly multiplying
+    # large dense matrices. Keep midpoint tie breaking for final serving calibration.
+    if selection:
+        thresholds, margin_thresholds = scores, margins
     report["candidates_evaluated"] = len(thresholds) * len(margin_thresholds)
-    present = np.array([float(item["presence_probability"]) for item in predictions])[:, None] >= np.array(thresholds)
-    present &= np.array([bool(item["quad_valid"]) for item in predictions])[:, None]
-    margin_ok = (np.array([float(item.get("ambiguity_margin", math.inf)) for item in predictions])
-                 >= np.array(margin_thresholds)[:, None]).astype(np.float64)
     actual = np.array([bool(item["actual_present"]) for item in predictions])
+    valid = np.array([bool(item["quad_valid"]) for item in predictions])
     warped = actual & np.array([item.get("warp_error") is not None and item["warp_error"] <= .03 for item in predictions])
-    accepted = margin_ok @ present                             # [margin, threshold] counts
-    accepted_positive = margin_ok @ (present & actual[:, None])
-    successful = margin_ok @ (present & warped[:, None])
-    with np.errstate(divide="ignore", invalid="ignore"):
-        eligible = ((accepted > 0) & (accepted_positive / accepted >= .99)
-                    & ((accepted - accepted_positive) / negatives <= .01))
+    cols = np.searchsorted(thresholds, [p["presence_probability"] for p in predictions], side="right") - 1
+    rows = np.searchsorted(margin_thresholds, [p.get("ambiguity_margin", math.inf) for p in predictions],
+                           side="right") - 1
+    valid &= rows >= 0
+
+    def counts(mask):
+        grid = np.zeros((len(margin_thresholds), len(thresholds)), dtype=np.int32)
+        keep = mask & valid
+        np.add.at(grid, (rows[keep], cols[keep]), 1)
+        reverse = grid[::-1, ::-1]
+        reverse.cumsum(axis=0, out=reverse)
+        reverse.cumsum(axis=1, out=reverse)
+        return grid
+
+    accepted_positive = counts(actual)
+    accepted = accepted_positive + counts(~actual)
+    successful = counts(warped)
+    pos = np.bincount(cols[actual], minlength=len(thresholds))[::-1].cumsum()[::-1]
+    neg = np.bincount(cols[~actual], minlength=len(thresholds))[::-1].cumsum()[::-1]
+    raw_ok = (neg <= .01 * negatives) & (pos >= .98 * positives) & (pos >= .99 * (pos + neg))
+    eligible = ((accepted > 0) & (accepted_positive >= .99 * accepted)
+                & (accepted - accepted_positive <= .01 * negatives))
+    # Fall back to a post-geometry point if raw rejection would sacrifice recall.
+    if (eligible & raw_ok).any():
+        eligible &= raw_ok
+        report["raw_constraints_met"] = True
     best, tied = None, []
     if eligible.any():
         # Coverage ratios share the denominator, so ranking (successful, accepted positive) counts ranks them too.
-        key = np.where(eligible, successful * (positives + 1) + accepted_positive, -1)
+        key = np.where(eligible, successful.astype(np.int64) * (positives + 1) + accepted_positive, -1)
         rows, columns = np.nonzero(key == key.max())
+        if selection:
+            i = np.lexsort((-columns, accepted[rows, columns]))[0]
+            presence, margin = thresholds[columns[i]], margin_thresholds[rows[i]]
+            report.update(presence_threshold=presence, ambiguity_margin_threshold=margin,
+                          calibrated=True, constraints_met=True, status="selected",
+                          selected_metrics=summarize(predictions, presence, margin))
+            return report
         tied = [(thresholds[column], margin_thresholds[row]) for row, column in zip(rows, columns)]
         best = (int(successful[rows[0], columns[0]]) / positives, int(accepted_positive[rows[0], columns[0]]) / positives)
     if best is not None:
         report["tied_candidates"] = len(tied)
         presence, margin = _middle_of_ties(predictions, tied, best)
+        middle = summarize(predictions, presence, margin)
+        if report["raw_constraints_met"] and (middle["negative_false_positive_rate"] > .01
+                or middle["presence_recall"] < .98 or (middle["presence_precision"] or 0.) < .99):
+            presence, margin = max(tied)
         report.update(presence_threshold=presence, ambiguity_margin_threshold=margin,
                       calibrated=True, constraints_met=True, status="selected")
     else:
+        if selection:
+            return report
         threshold, _ = _legacy_calibrate(predictions)
         report.update(presence_threshold=threshold, status="constraints_unmet_legacy_fallback")
     report["selected_metrics"] = summarize(predictions, report["presence_threshold"],

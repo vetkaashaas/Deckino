@@ -22,7 +22,8 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from torchvision.transforms import functional as TF
 
-from .camera_augmentation import (AUGMENTATION_RECIPES, CAMERA_REAL_RECIPE, DEFAULT_RECIPE, LEGACY_RECIPE,
+from .camera_augmentation import (AUGMENTATION_RECIPES, CAMERA_REAL_RECIPE, CAMERA_RETRIEVAL_RECIPE,
+                                  DEFAULT_RECIPE, LEGACY_RECIPE,
                                   CameraDegradation, gpu_color_jitter, gpu_random_erasing)
 from .events import TrainingTimer, emit
 from .model import (
@@ -757,9 +758,10 @@ def train_artwork(
         raise ValueError("epochs must be positive and paired artwork batch size must be at least two")
     if augmentation not in AUGMENTATION_RECIPES:
         raise ValueError(f"Augmentation must be one of {AUGMENTATION_RECIPES}")
-    if augmentation == CAMERA_REAL_RECIPE and batch_size < 4:
+    retrieval = augmentation == CAMERA_RETRIEVAL_RECIPE
+    if (retrieval or augmentation == CAMERA_REAL_RECIPE) and batch_size < 4:
         # One scan pair and one real pair is the smallest batch that still holds both.
-        raise ValueError("camera-real-v1 needs a batch size of at least 4")
+        raise ValueError(f"{augmentation} needs a batch size of at least 4")
     torch.manual_seed(seed)
     random.seed(seed)
     np.random.seed(seed)
@@ -768,10 +770,27 @@ def train_artwork(
     device = _device(device_name, cuda_device_index)
     enable_cuda_tf32(device)
     real_pairs = _real_pairs(batch_size)
-    real_photos, real_candidates = (
-        _real_training_photos(root, prototypes, artifacts_root / model_version / "real-photos.json",
-                              resume_path is not None, real_pairs)
-        if augmentation == CAMERA_REAL_RECIPE else ([], None))
+    best_retrieval = ()
+    negatives = {}
+    scan_plan, photo_plan = [], []
+    references = {}
+    if retrieval:
+        from .artwork_camera_training import camera_split, plan_batches, validation_run
+        split, real_photos = camera_split(root, prototypes)
+        real_pairs = min(len(real_photos), 8, max(1, batch_size // 8))
+        classes = {p.artwork_id: i for i, p in enumerate(prototypes)}
+        references = {p.artwork_id: i for i, p in enumerate(prototypes) if len(p.oracle_ids) == 1}
+        candidates = [[classes[key] for key in p.artwork_ids
+                       if key in classes and p.oracle_id in prototypes[classes[key]].oracle_ids] for p in real_photos]
+        width = max(map(len, candidates))
+        real_candidates = torch.tensor([row + row[:1] * (width - len(row)) for row in candidates])
+        emit("artwork_real_photos", training=len(real_photos), validation=len(split.validation),
+             calibration=len(split.calibration), held_out=split.excluded, fingerprint=split.fingerprint)
+    elif augmentation == CAMERA_REAL_RECIPE:
+        real_photos, real_candidates = _real_training_photos(
+            root, prototypes, artifacts_root / model_version / "real-photos.json", resume_path is not None, real_pairs)
+    else:
+        real_photos, real_candidates = [], None
     # ponytail: no channels-last or cudnn.benchmark: with torch 2.4 / CUDA 11.8 they made epochs ~40% slower on the
     # laptop's RTX 4070 (405-429 s against 288 s, 2026-11-17); retry them after a torch/CUDA upgrade.
     model = EmbeddingNetwork(embedding_dim, pretrained=pretrained).to(device)
@@ -805,6 +824,9 @@ def train_artwork(
         # Real pairs take scan pairs' places, so an epoch over the scans takes more steps.
         "scan_pairs_per_batch": max(1, batch_size // 2 - (real_pairs if real_photos else 0)),
     }
+    if retrieval:
+        config.update(camera_split=split.fingerprint, validation_photos=len(split.validation),
+                      calibration_photos=len(split.calibration), selection="camera-retrieval")
     if resume_path is not None:
         checkpoint = torch.load(resume_path, map_location="cpu", weights_only=False)
         if checkpoint.get("artifact_schema_version") != ARTWORK_ARTIFACT_SCHEMA_VERSION:
@@ -823,6 +845,11 @@ def train_artwork(
         if saved_config.get("augmentation", LEGACY_RECIPE) != augmentation:
             raise ValueError(f"Checkpoint was trained with '{saved_config.get('augmentation', LEGACY_RECIPE)}' "
                              f"augmentation; resuming with '{augmentation}' would mix recipes")
+        if retrieval:
+            if saved_config.get("camera_split") != split.fingerprint:
+                raise ValueError("Camera split changed. Start a new run or restore the original snapshot.")
+            best_retrieval = tuple(checkpoint["best_retrieval"])
+            negatives = checkpoint["mined_negatives"]
         model.load_state_dict(checkpoint["model_state"])
         head.load_state_dict(checkpoint["head_state"])
         optimizer.load_state_dict(checkpoint["optimizer_state"])
@@ -847,29 +874,30 @@ def train_artwork(
     loader = DataLoader(
         PairedArtworkDataset(root, prototypes, augmentation, gpu_color_jitter=use_gpu_color_jitter),
         # Real photo pairs take their places in the batch, so it stays the size the GPU profile was tested at.
-        batch_size=config["scan_pairs_per_batch"],
-        shuffle=True,
+        **({"batch_sampler": scan_plan} if retrieval else
+           {"batch_size": config["scan_pairs_per_batch"], "shuffle": True, "drop_last": True}),
         num_workers=workers,
         pin_memory=device.type == "cuda",
         prefetch_factor=4 if workers else None,
-        drop_last=True,
         # On Windows each epoch would otherwise start every worker again, each importing torch.
         persistent_workers=workers > 0,
     )
     real_batches = None
     if real_photos:
         from .artwork_real_photos import RealPhotoPairDataset
-        real_batches = _endless(DataLoader(
-            RealPhotoPairDataset(real_photos, data_root=root, gpu_augment=True),
-            batch_size=real_pairs,
-            shuffle=True,
+        real_loader = DataLoader(
+            RealPhotoPairDataset(real_photos, data_root=root, gpu_augment=True, references=references,
+                                 scans=PrototypeViewsDataset(root, prototypes) if retrieval else None),
+            **({"batch_sampler": photo_plan} if retrieval else
+               {"batch_size": real_pairs, "shuffle": True, "drop_last": True}),
             # A few crops per step; two workers keep up without another full pool of torch processes.
             num_workers=min(2, workers),
             pin_memory=device.type == "cuda",
             prefetch_factor=4 if workers else None,
-            drop_last=True,
             persistent_workers=workers > 0,
-        ))
+        )
+        if not retrieval:
+            real_batches = _endless(real_loader)
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")
     degrade = None if augmentation == LEGACY_RECIPE else CameraDegradation()
     norm_mean = torch.tensor(NORMALIZE_MEAN, dtype=torch.float32, device=device).view(1, 3, 1, 1)
@@ -894,6 +922,10 @@ def train_artwork(
             prof_counts = 0
             prof_data = prof_degrade = prof_backbone = prof_head_bwd = prof_opt = 0.0
             step_iter_end = time.perf_counter()
+            if retrieval:
+                plan_batches(scan_plan, photo_plan, len(prototypes), len(real_photos),
+                             config["scan_pairs_per_batch"], real_pairs, negatives, seed + epoch)
+                real_batches = iter(real_loader)
             for first, second, artwork_labels in loader:
                 step_num = batches + 1
                 do_prof = profile_epoch and 10 < step_num <= 60
@@ -978,6 +1010,16 @@ def train_artwork(
             scheduler.step()
             epoch_loss = float(total_loss.item()) / max(1, batches)
             improved = epoch_loss < best_loss - 1e-5
+            if retrieval:
+                improved = False
+                if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
+                    key, metrics, negatives = validation_run(
+                        model, root, prototypes, real_photos, split.validation, device, batch_size, workers)
+                    improved = key > best_retrieval
+                    if improved:
+                        best_retrieval = key
+                    emit("artwork_camera_validation", epoch=epoch, selected=improved,
+                         mined_negatives=len(negatives), **metrics)
             if improved:
                 best_loss = epoch_loss
                 best_epoch = epoch
@@ -990,6 +1032,8 @@ def train_artwork(
                 model, head, optimizer, scheduler, config, epoch, best_loss,
                 best_epoch, epochs_without_improvement,
             )
+            if retrieval:
+                payload.update(best_retrieval=best_retrieval, mined_negatives=negatives)
             last_path = output / "last.pt"
             pending_save = save_pool.submit(
                 _write_artwork_checkpoint_payload, payload, last_path, (output / "best.pt") if improved else None
@@ -1003,7 +1047,7 @@ def train_artwork(
                 **timer.finish(),
             )
             completed_epoch = epoch
-            if epoch >= 10 and epochs_without_improvement >= 5:
+            if not retrieval and epoch >= 10 and epochs_without_improvement >= 5:
                 emit(
                     "artwork_early_stopped",
                     completed_epoch=epoch,
@@ -1078,6 +1122,29 @@ def build_index(
             for offset, item in enumerate(batch_records)
         )
         emit("index_progress", completed=min(start + batch_size, len(prototypes)), total=len(prototypes))
+    if checkpoint["config"].get("augmentation") == CAMERA_RETRIEVAL_RECIPE:
+        from .artwork_camera_training import embed, token_variants
+        variants = token_variants(root, prototypes)
+        if variants:
+            extra = embed(model, PrototypeViewsDataset(root, variants), device, batch_size, workers)
+            originals = {p.artwork_id: i for i, p in enumerate(prototypes)}
+            # Near-identical references only consume top-K slots and can swap places after fp16 packing.
+            base_rows = [originals[p.artwork_id] for p in variants]
+            base_vectors = all_vectors[base_rows].cpu().numpy()
+            variant_vectors = extra.cpu().numpy()
+            kept = []
+            by_art = {}
+            for i, item in enumerate(variants):
+                siblings = by_art.setdefault(item.artwork_id, [base_vectors[i]])
+                if any(row @ variant_vectors[i] >= .995 for row in siblings):
+                    continue
+                siblings.append(variant_vectors[i])
+                base = labels[base_rows[i]]
+                labels.append({**base, "index": len(labels), "printing_id": item.printing_id,
+                               "face_index": item.face_index, "variant": True})
+                kept.append(i)
+            all_vectors = torch.cat((all_vectors, extra[kept]))
+            emit("artwork_token_variants", references=len(kept))
     matrix = all_vectors.cpu().numpy().astype(np.float32, copy=False)
     output_root.mkdir(parents=True, exist_ok=True)
     vector_path = output_root / "index.f32"
@@ -1111,6 +1178,7 @@ def build_index(
             "config": {
                 "embedding_dim": int(matrix.shape[1]),
                 "augmentation": checkpoint.get("config", {}).get("augmentation", LEGACY_RECIPE),
+                "camera_split": checkpoint["config"].get("camera_split"),
             },
             "model_state": {key: value.detach().cpu() for key, value in model.state_dict().items()},
         },
@@ -1142,8 +1210,11 @@ def _load_index(index_root: Path) -> tuple[dict[str, Any], list[dict[str, Any]],
     return metadata, labels, vectors
 
 
-def _thresholds(scores: np.ndarray, margins: np.ndarray, correct: np.ndarray) -> dict[str, Any]:
+def _thresholds(scores: np.ndarray, margins: np.ndarray, correct: np.ndarray,
+                minimum_score: float | None = None) -> dict[str, Any]:
     score_grid = np.linspace(-0.2, 0.95, 116)
+    if minimum_score is not None:
+        score_grid = np.arange(round(minimum_score * 100), 96) / 100.
     margin_grid = np.linspace(0.0, 0.30, 61)
     n_samples = len(scores)
     n_s, n_m = len(score_grid), len(margin_grid)
@@ -1177,6 +1248,9 @@ def _thresholds(scores: np.ndarray, margins: np.ndarray, correct: np.ndarray) ->
 
     best: tuple[float, float, float, float] | None = None
     qualified_mask = (precisions >= STRICT_PRECISION) & (coverages >= STRICT_COVERAGE)
+    if minimum_score is not None:
+        # At the camera floor prefer as many safe answers as possible, including below the coverage goal.
+        qualified_mask = precisions >= STRICT_PRECISION
     if qualified_mask.any():
         for i, j in zip(*np.nonzero(qualified_mask)):
             candidate = (float(coverages[i, j]), float(precisions[i, j]),
@@ -1399,7 +1473,7 @@ def evaluate_index(
     overall = _metrics(test_predictions, thresholds)
     groups: dict[str, Any] = {}
     oracle_counts = Counter(
-        oracle_id for item in labels for oracle_id in item.get("oracle_ids", [item["oracle_id"]])
+        oracle_id for item in labels if not item.get("variant") for oracle_id in item.get("oracle_ids", [item["oracle_id"]])
     )
     group_members = {
         "singleton_artwork": [item for item in test_predictions if oracle_counts[item["actual_oracle_id"]] == 1],
@@ -1452,8 +1526,15 @@ def evaluate_index(
         "ambiguous_artworks": sum(bool(item.get("ambiguous", False)) for item in labels),
         "ambiguous_policy": "indexed_for_detection_but_rejected_without_a_unique_oracle",
     }
+    if checkpoint["config"].get("augmentation") == CAMERA_RETRIEVAL_RECIPE:
+        from .artwork_camera_training import calibrate
+        report["camera"] = calibrate(model, root, [p for p in records if p.role == "prototype"],
+                                     checkpoint["config"]["camera_split"], vectors, labels,
+                                     device, batch_size, workers)
+        report["token_variants"] = sum(bool(label.get("variant")) for label in labels)
     _write_json(output_path, report)
     _write_json(output_path.with_name("artwork-thresholds.json"), {
+        **({"camera_thresholds": report["camera"]} if "camera" in report else {}),
         "artifact_schema_version": ARTWORK_ARTIFACT_SCHEMA_VERSION,
         "dataset_version": records[0].dataset_version,
         "checkpoint_model_version": checkpoint["model_version"],

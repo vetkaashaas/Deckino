@@ -257,7 +257,7 @@ fn camera_values(score: &BenchmarkScore, kind: usize) -> Option<(Vec<Goal>, Div)
         _ => {
             let outcome = |s: &str| cards.clone().filter(|r| r.end_to_end.outcome == s).count();
             let rejected = rows.iter().filter(|r| !r.card_present && r.is_right()).count();
-            let missed = n - found;
+            let missed = cards.clone().filter(|r| !r.extractor.found && r.end_to_end.outcome == "none").count();
             let unnamed = cards.clone().filter(|r| r.extractor.found && r.end_to_end.outcome == "none").count();
             let overall = notes([
                 (

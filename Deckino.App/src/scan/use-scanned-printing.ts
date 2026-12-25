@@ -52,7 +52,7 @@ export function useScannedPrinting(
 
   const candidates = printings.data;
   if (!candidates || candidates.length === 0) return null;
-  if (setIdentification && matchedId !== null && matchedId.oracleId === oracleId) {
+  if (setIdentification && frame !== undefined && matchedId !== null && matchedId.oracleId === oracleId) {
     const matched = candidates.find((candidate) => candidate.id === matchedId.printingId);
     if (matched !== undefined) return matched;
   }

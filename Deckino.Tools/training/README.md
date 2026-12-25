@@ -76,7 +76,7 @@ progress is emitted periodically as JSON Lines.
 
 ## Artwork-prototype retrieval
 
-The artwork-retrieval workflow keeps `oracle_id` as the public result but searches one prototype per downloaded artwork internally. The Toolbox runs these commands as one evidence-first workflow: when an existing v3 checkpoint is available it measures that checkpoint first and invokes `train-artwork` only when the index misses the strict gate. On a clean installation with no prior checkpoint, the comparison stages record a bootstrap skip and `train-artwork` creates the initial artwork model from pretrained MobileNetV3-Small weights.
+The artwork-retrieval workflow keeps `oracle_id` as the public result but searches artwork prototypes, including alternate token printings in the camera-real-v2 index. The Toolbox runs these commands as one evidence-first workflow: when an existing v3 checkpoint is available it measures that checkpoint first and invokes `train-artwork` only when the index misses the strict gate. On a clean installation with no prior checkpoint, the comparison stages record a bootstrap skip and `train-artwork` creates the initial artwork model from pretrained MobileNetV3-Small weights.
 
 ```powershell
 deckino-training prepare-artwork --data-root D:\Deckino\data --dataset-version paper-art-v4
@@ -108,15 +108,35 @@ checkpoint config records the recipe and `evaluate-index` reports it as
 The strict retrieval gate is synthetic, so the Toolbox no longer skips training
 when the prior model passes it but was trained with another recipe.
 
-`--augmentation camera-real-v1` (the default, and what the Toolbox passes) adds real
-photos: an eighth of every batch (one to four pairs) is crops of camera photos labelled
-on the Identify Card page (`artwork_real_photos.py`), cut the way the phone cuts
-them. They take scan pairs' places, so the batch stays the size the GPU profile tested
-and an epoch over the scans takes a few more steps; `configuration.json` records
-`real_photo_pairs_per_batch` and `scan_pairs_per_batch`. A label names the card, not the
-printing, so each photo trains toward that card's artwork whose class centre is nearest.
-The run's photo list is saved as `real-photos.json` and reused on resume. Sync the camera
-dataset before training; it stops if there are too few labelled photos for one batch.
+`--augmentation camera-real-v2` is the Toolbox and CLI default. Start a fresh run
+after syncing the camera and benchmark folders. At batch size 64 the trainer uses
+eight camera pairs. Half the single-face pairs use the catalogue reference as the
+second view. Uncertain sides keep both photo views. The trainer mines close wrong
+cards from training queries and includes up to four in the next batches.
+
+Real photos are grouped by card, printing and related frames. Validation retrieves
+against the clean catalogue after epoch one, every five epochs and at the end.
+The best checkpoint prioritizes precision, top five, coverage and top one.
+Independent calibration uses the finished index with its float16 references,
+including distinct downloaded token faces for known unambiguous illustrations.
+The split fingerprint protects resumes and calibration. Synthetic checks still run.
+Use `camera-real-v1` only to reproduce older training.
+
+### Set identification
+
+Start **Train Combined** from a fresh run for revision 2. The 20-epoch recipe
+reserves scan slots for a different set of the same illustration whenever an
+eligible single-face camera photo has a competitor. Five or more candidate
+printings double the sampling weight. A ranking loss compares each query with
+the matching scan and its competitor. Later epochs mix mined competitors with
+random choices. The total number of images per batch stays within the GPU profile.
+
+Validation and calibration use the app's float32 bilinear crop. Selection checks
+99% precision and at most one wrong automatic set, then balances the deficits
+against 85% coverage, 95% first-set accuracy and 95% accuracy below 180 px.
+Exact printing accuracy breaks ties. Selection uses scale 30 and a 90% cutoff.
+Only the separate calibration photos fit the exported scale. Keep the locked
+benchmark for the final comparison.
 
 ### Model benchmark (held out)
 
@@ -129,7 +149,10 @@ trained on as photos either; artwork training stops until a benchmark Sync now h
 on the PC, so it knows every PC's benchmark cards (`artwork_benchmark.py`).
 
 `score-benchmark` replays the phone's pipeline (extractor, refiner, recognizer, title-read
-fallback) on the benchmark for one extractor and one artwork model; the Toolbox's Model
+fallback) on the benchmark for one extractor and one artwork model. A valid outline
+that passes presence and orientation but misses the geometry margin gets one
+refined artwork-only attempt. A recovered name leaves the finder result unchanged.
+The app excludes those frames from set inference and training uploads. The Toolbox's Model
 Benchmarks page runs it for every version, caches each score under the benchmark's labels,
 and compares two versions photo by photo.
 
@@ -188,8 +211,7 @@ are capped at 20% of sampled training examples. Only real validation photos sele
 checkpoints; synthetic evaluation is separate. Matching unfinished
 runs resume; changing the setting starts a fresh model and retains previous model
 artifacts. The selection is recorded in workflow state, dataset metadata, and reports.
-Older 192px, 256px spatial, recipe-4, recipe-6, recipe-7, recipe-8, and recipe-9 320px models remain readable for previews
-and baseline comparisons, but never resume into recipe 11. The next full run starts fresh automatically.
+Older checkpoints remain readable for previews and baseline comparisons. Recipe 12 starts a fresh run.
 
 Each real photo is its own split group: a big photo session is spread over
 train, validation and test like photos taken one at a time, never sent whole to
@@ -340,21 +362,19 @@ real capture-condition counts. Treat large class gaps as dataset-quality warning
 starting a long run. Untagged (`unlabeled`) photos are counted but are not a gap: tags are
 optional, so requiring every validation/test photo to carry one kept the warning on forever.
 
-Checkpoint selection uses `phone-calibrated-robust-geometry-v9`: skip the five frozen-backbone
-warm-up epochs, require 90% presence recall and at most 2 (or 3%) accepted validation
-negatives when both classes exist, then rank the
-continuous `robust_geometry_error` (the mean over positives of each photo's worst-corner
-error, capped at 10% of the diagonal; invalid geometry scores the cap), then
-correct-warp coverage, all-four accuracy, orientation, p95, and mean error. With about
-70 validation positives, pass/fail coverage moved in 1.4% steps on single photos; the
-continuous score ranks by actual accuracy instead. A later epoch replaces the selected one
-while its geometry error stays within 0.002 of the best seen (single epochs bounce by about
-that much), so the settled low-learning-rate epochs win over a lucky mid-run dip.
-Orientation accuracy is measured from the final decoded semantic corner sequence by
-the best cyclic match to the annotation, rather than comparing two independently
-anchored intermediate orientation classes.
-Serving calibration happens only after selection and jointly chooses presence and
-ambiguity-margin thresholds. Fewer than 200 validation negatives remains provisional.
+Recipe 12 mines training positives with low geometry margins or low presence as
+well as invalid or inaccurate corners. High-presence negatives count even with
+invalid geometry. The sampling budget stays fixed.
+
+`phone-calibrated-coverage-v10` skips the five warm-up epochs on full runs.
+Raw and EMA weights compete at jointly calibrated presence and ambiguity cutoffs.
+The target is at least 98% raw recall, 99% raw and accepted precision and at most
+1% raw and accepted false positives. An infeasible raw gate is reported explicitly.
+Among eligible weights, correct warp coverage leads, followed by fewer false finds
+and lower robust corner error. With fewer than 20 positives, continuous geometry
+leads because one photo moves coverage by more than five points. Ties keep the
+earlier checkpoint. Final calibration uses the middle of equivalent cutoffs.
+Fewer than 200 validation negatives remains provisional.
 The inspected test set is a development regression benchmark; it cannot support a
 fresh blind qualification claim. Preview testing and Corner Annotator suggestions
 automatically use the newest valid `extractor-run-<timestamp>` directory under
@@ -561,10 +581,10 @@ What the app actually ships (`app_files` in the manifest):
   noisy index queries.
 - `app-labels.json`: oracle ids and names, each prototype's oracle(s), ambiguous
   prototypes (about 2.5 MB instead of the 15 MB `labels.json`).
-- `app_decision` in the manifest: the camera score floor the app applies. The
-  calibrated thresholds come from synthetic Scryfall views and accept almost
-  anything on a real frame, so the export defaults to a provisional 0.5
-  (`--app-score-threshold` / `--app-margin-threshold` to change it).
+- `app_decision` stores the independently fitted camera score and runner-up margin.
+  Calibration keeps the 0.50 minimum because positive crops cannot establish empty-frame
+  safety. Older models default to 0.50 and zero margin. Explicit overrides are available
+  with `--app-score-threshold` and `--app-margin-threshold`.
 
 The crop comes straight from the phone's upright 480x640 frame with one homography
 and bilinear sampling; `phone_recognition_crop` is the reference, and

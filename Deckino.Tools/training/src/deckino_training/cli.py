@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
                                        help="Default: current-artwork.json, else the newest artifact with an index")
     artwork_mobile_parser.add_argument("--index-dtype", choices=("float16", "int8", "float32"), default="float16")
     artwork_mobile_parser.add_argument("--app-score-threshold", type=float, default=None,
-                                       help="Score floor the app applies to camera crops (default 0.5, provisional)")
+                                       help="Override the calibrated camera score floor (older models default to 0.5)")
     artwork_mobile_parser.add_argument("--app-margin-threshold", type=float, default=None)
 
     artwork_probe_parser = subparsers.add_parser(
@@ -162,10 +162,10 @@ def build_parser() -> argparse.ArgumentParser:
     artwork_train_parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto")
     artwork_train_parser.add_argument("--seed", type=int, default=20260823)
     artwork_train_parser.add_argument("--cuda-device-index", type=int)
-    artwork_train_parser.add_argument("--augmentation", choices=("legacy", "camera-v1", "camera-real-v1"),
-                                      default="camera-real-v1",
+    artwork_train_parser.add_argument("--augmentation", choices=("legacy", "camera-v1", "camera-real-v1", "camera-real-v2"),
+                                      default="camera-real-v2",
                                       help="Training-view recipe; camera-v1 adds phone-camera degradations, "
-                                           "camera-real-v1 also trains on the labelled camera photos")
+                                           "camera-real-v2 trains on labelled camera photos and selects by camera retrieval")
 
     augmentation_preview_parser = subparsers.add_parser(
         "preview-artwork-augmentation",
@@ -463,13 +463,10 @@ def run(arguments: argparse.Namespace) -> int:
         return 0
     if arguments.command == "export-artwork-mobile":
         from .artwork_mobile import export_artwork_mobile
-        from .artwork_mobile import APP_MARGIN_THRESHOLD, APP_SCORE_THRESHOLD
         export_artwork_mobile(arguments.artifacts_root, arguments.output, arguments.model_version,
                               arguments.index_dtype,
-                              app_score_threshold=APP_SCORE_THRESHOLD if arguments.app_score_threshold is None
-                              else arguments.app_score_threshold,
-                              app_margin_threshold=APP_MARGIN_THRESHOLD if arguments.app_margin_threshold is None
-                              else arguments.app_margin_threshold)
+                              app_score_threshold=arguments.app_score_threshold,
+                              app_margin_threshold=arguments.app_margin_threshold)
         return 0
     if arguments.command == "probe-artwork-camera":
         from .artwork_camera_probe import probe_artwork_camera

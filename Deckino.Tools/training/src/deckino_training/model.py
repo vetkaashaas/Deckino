@@ -75,8 +75,8 @@ def build_train_transform(recipe: str = "legacy", normalize: bool = True) -> Cal
     ``normalize=False`` returns [0, 1] RGB tensors, for previews. Artwork training splits the camera recipes into
     camera_framing() in the workers and CameraDegradation on the GPU.
     """
-    from .camera_augmentation import CAMERA_REAL_RECIPE, CAMERA_RECIPE, LEGACY_RECIPE, CameraDegradation
-    if recipe in (CAMERA_RECIPE, CAMERA_REAL_RECIPE):
+    from .camera_augmentation import AUGMENTATION_RECIPES, LEGACY_RECIPE, CameraDegradation
+    if recipe in AUGMENTATION_RECIPES and recipe != LEGACY_RECIPE:
         framing, degrade = camera_framing(), CameraDegradation()
 
         def view(image: Image.Image) -> Tensor:

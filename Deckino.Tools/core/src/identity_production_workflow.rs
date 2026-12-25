@@ -107,9 +107,9 @@ impl IdentityProductionWorkflowService {
     pub const EPOCHS: i32 = 30;
     pub const EMBEDDING_DIMENSION: i32 = 512;
     pub const LEARNING_RATE: &str = "3e-4";
-    // Training-view recipe (training/src/deckino_training/camera_augmentation.py). camera-real-v1 also trains on
+    // Training-view recipe (training/src/deckino_training/camera_augmentation.py). camera-real-v2 also trains on
     // the camera photos labelled on the Identify Card page, so sync the camera dataset before training.
-    pub const AUGMENTATION_RECIPE: &str = "camera-real-v1";
+    pub const AUGMENTATION_RECIPE: &str = "camera-real-v2";
 
     pub fn new(paths: TrainingPaths, runner: Arc<PythonProcessRunner>, exporter: Arc<TrainingResultExporter>) -> Self {
         Self { paths, runner, exporter }
@@ -824,7 +824,7 @@ impl IdentityProductionWorkflowService {
         report["completed_epoch"] = json!(state.completed_epoch);
         report["retrieval_evaluation"] = json!(state.retrieval);
         report["baseline_qualified"] = json!(state.qualified);
-        report["camera_evaluated"] = json!(false);
+        report["camera_evaluated"] = json!(report["retrieval_evaluation"]["camera"].is_object());
         report["camera_qualified"] = Value::Null;
         report["expected_recognition"] =
             json!({ "oracle_id": state.expected_oracle_id, "card_name": state.expected_card_name });

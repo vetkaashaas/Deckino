@@ -15,7 +15,7 @@ const CORNER_NAMES = [
 ] as const;
 
 export function outputsFromTensors(
-  tensors: Array<Float32Array | number[]>,
+  tensors: (Float32Array | number[])[],
   manifest: MobileExtractorManifest,
 ): GeometryOutputs {
   'worklet';
@@ -37,7 +37,7 @@ export function outputsFromTensors(
 }
 
 export function interpretExtractor(
-  tensors: Array<Float32Array | number[]>,
+  tensors: (Float32Array | number[])[],
   manifest: MobileExtractorManifest,
   thresholds: ExtractorThresholds,
   frameWidth: number,
@@ -81,6 +81,11 @@ export function interpretExtractor(
           })),
     geometryValid: decoded.geometryValid,
     accepted: decision === 'accepted',
+    artworkRetry:
+      decision === 'ambiguous_card_geometry' &&
+      manifest.refiner != null &&
+      manifest.has_semantic_corners &&
+      decoded.semanticMargin >= thresholds.ambiguity_margin_threshold,
     rejectionReason: decision === 'accepted' ? null : decision,
     presence: decoded.presence,
     presenceThreshold: thresholds.presence_threshold,

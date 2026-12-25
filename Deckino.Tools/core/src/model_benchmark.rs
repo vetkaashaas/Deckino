@@ -295,7 +295,7 @@ pub fn fingerprint(paths: &TrainingPaths, cancel: &CancellationToken) -> Result<
     let mut hash = Sha256::new();
     // What score-benchmark measures: bumped when it measures more, so the scores made before are made again.
     hash.update(
-        "scorer 2
+        "scorer 3
 ",
     );
     for (relative, path) in files {
@@ -334,7 +334,7 @@ pub fn cached_scores(paths: &TrainingPaths, fingerprint: &str) -> HashMap<(Strin
 /// Set scores live beside the pairs', in a folder named for what score-set-benchmark measures: bumped when it measures
 /// more, so the scores made before are made again.
 fn set_cache_path(paths: &TrainingPaths, fingerprint: &str, version: &str) -> PathBuf {
-    paths.training_root.join("benchmark-scores").join(fingerprint).join("set-3").join(format!("{version}.json"))
+    paths.training_root.join("benchmark-scores").join(fingerprint).join("set-4").join(format!("{version}.json"))
 }
 
 /// The set scores already made under `fingerprint`, by version.

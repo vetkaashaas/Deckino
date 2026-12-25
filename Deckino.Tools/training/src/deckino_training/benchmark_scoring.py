@@ -23,7 +23,7 @@ from .artwork_camera_probe import CORNER_NAMES, _phone_frame, load_phone_recogni
 from .events import emit
 from .extraction import unletterbox
 from .extraction_mobile import refine_on_frame
-from .extraction_phone import _decode, _letterbox, _sigmoid
+from .extraction_phone import _decode, _letterbox, decode_phone_geometry
 from .extraction_refiner import _diagonal, _pixels
 from .title_ocr import CardNames, TitleMatcher, TitleReader, _write_json, ensure_model
 
@@ -155,12 +155,17 @@ def score_benchmark(training_root: Path, database: Path, extractor_version: str,
             continue
         height, width = frame.shape[:2]
         values = extractor.run(manifest["output_names"], {"image": _letterbox(frame, input_size)[None]})
-        letterboxed, rejection = _decode({name: value.astype(np.float64) for name, value
-                                          in zip(manifest["output_names"], values)}, manifest, thresholds)
+        outputs = {name: value.astype(np.float64) for name, value
+                   in zip(manifest["output_names"], values, strict=True)}
+        letterboxed, rejection = _decode(outputs, manifest, thresholds)
+        retry = False
+        if rejection == "ambiguous_card_geometry" and refiner is not None and manifest.get("has_semantic_corners"):
+            _, details = decode_phone_geometry(outputs, manifest)
+            retry = details["semantic_ambiguity_margin"] >= thresholds["ambiguity_margin_threshold"]
         corners = (None if letterboxed is None else
                    unletterbox(letterboxed, width, height, input_size, manifest["coordinate_transform"]))
         found = rejection is None
-        if found and refiner is not None:
+        if (found or retry) and refiner is not None:
             corners = refine_on_frame(refiner, frame, corners)["corners"]
         drawn = [{"x": annotation[name]["X"], "y": annotation[name]["Y"]} for name in CORNER_NAMES] if label else None
         corner_error, capped_error = None, None
@@ -184,15 +189,20 @@ def score_benchmark(training_root: Path, database: Path, extractor_version: str,
                        "margin": _right_card_margin(decision, label)}
 
         oracle, method = identify(frame, corners) if found else (None, None)
+        if retry:
+            # A retry cannot change the standalone finder score or invoke OCR.
+            candidate = recognizer.recognize(frame, corners, recognizer.app_thresholds)
+            if not candidate["rejected"]:
+                oracle, method = candidate["oracle_id"], "embeddings"
         if label:
             outcome = "right" if oracle == label else "wrong" if oracle else "none"
         else:
-            outcome = "right" if not found else "wrong" if oracle else "none"
+            outcome = "wrong" if oracle else "none" if found else "right"
         relative = path.relative_to(benchmark_root)
         rows.append({"photo": relative.as_posix(), "session": "/".join(relative.parent.parts),
                      "card_present": label is not None, "oracle_id": label,
                      "card_name": display.get(label, label) if label else None,
-                     "extractor": {"found": found, "rejection_reason": rejection, "corners": corners,
+                     "extractor": {"found": found, "artwork_retry": retry, "rejection_reason": rejection, "corners": corners,
                                    "corner_error": corner_error, "capped_error": capped_error},
                      "artwork": artwork,
                      "end_to_end": {"outcome": outcome, "oracle_id": oracle,
@@ -207,6 +217,8 @@ def score_benchmark(training_root: Path, database: Path, extractor_version: str,
         "end_to_end_right": _fraction(outcomes.count("right"), len(rows)),
         "end_to_end_wrong": _fraction(outcomes.count("wrong"), len(rows)),
         "end_to_end_none": _fraction(outcomes.count("none"), len(rows)),
+        "artwork_retries_named": sum(not row["extractor"]["found"] and row["end_to_end"]["outcome"] == "right"
+                                     for row in cards),
         "ocr_rescues": sum(row["end_to_end"]["outcome"] == "right"
                            and (row["end_to_end"]["method"] or "").startswith("ocr-") for row in rows),
         "extractor_found": _fraction(sum(row["extractor"]["found"] for row in cards), len(cards)),

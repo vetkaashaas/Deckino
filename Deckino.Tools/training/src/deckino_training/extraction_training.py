@@ -29,11 +29,10 @@ from .extraction_network import (ARCHITECTURE, CORNER_ANCHOR_POLICY, DECODER_CHA
                                  OFFSET_RANGE, TOP_K_CORNERS, TRAINING_RECIPE,
                                  CardExtractor, geometry_loss, readable_orientation_class)
 from .extraction_evaluation import (CHECKPOINT_SELECTION_POLICY, _corner_errors, predict, selection_key,
-                                    selection_operating_point, summarize, write_failures)
+                                    checkpoint_operating_point, summarize, write_failures)
 from .model import enable_cuda_tf32
 
 MAX_AMP_OVERFLOW_RETRIES = 16
-SELECTION_TOLERANCE = .002  # geometry error a later epoch may give up and still replace the selected one
 AMP_INITIAL_LOSS_SCALE = 2048.
 SAMPLING_POLICY = {"real_positive_fraction": .75, "natural_fraction": .25,
                    "group_balanced_fraction": .30, "orientation_balanced_fraction": .45,
@@ -42,9 +41,9 @@ SAMPLING_POLICY = {"real_positive_fraction": .75, "natural_fraction": .25,
                    "maximum_synthetic_fraction": .2, "replacement": True,
                    # A share of positives comes from the training photos the model currently gets worst (a corner
                    # off by more than 2%, or no usable outline), re-measured every few epochs.
-                   "hard_positive_fraction": .15, "hard_corner_error": .02, "hard_refresh_epochs": 5,
-                   # Likewise a share of no-card photos comes from those the model currently takes for a card (a
-                   # usable outline at 50%+ presence): rooms and pets are rare in the pool but decide selection.
+                   "hard_positive_fraction": .15, "hard_geometry_margin": .4, "hard_corner_error": .02, "hard_refresh_epochs": 5,
+                   # Likewise a share of no-card photos comes from those the model currently takes for a card (50%+ presence
+                   # even without a usable outline): rooms and pets are rare in the pool but decide selection.
                    "hard_negative_fraction": .3, "hard_negative_presence": .5}
 
 
@@ -600,12 +599,11 @@ def _training_reports(output, history, best, development_only, append_row: dict[
     selected = next((item for item in reversed(history) if item["selected"]), history[-1])
     _write_json(output / "checkpoint-selection.json", {
         "policy": CHECKPOINT_SELECTION_POLICY,
-        "ranking": "provisionally-safe correct-warp coverage; forced geometry coverage; all-four; orientation; p95; mean",
-        "later_epoch_tolerance": SELECTION_TOLERANCE,
+        "ranking": "calibrated gates, correct warp coverage, false finds, robust geometry",
         "raw_or_ema": selected.get("selected_weight_source"),
         "best_key": best, "development_only": development_only,
         "selected_epoch": selected["epoch"], "selected_phase": "main",
-        "below_target": best is None or not best[0],
+        "below_target": best is None or not best[1],
     })
 
 
@@ -646,7 +644,6 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda", init_scale=AMP_INITIAL_LOSS_SCALE)
     generator = torch.Generator().manual_seed(seed)
     start, best, updates, history = 1, None, 0, []
-    best_error: float | None = None  # lowest geometry error seen in the selected key's constraint class
     overflow_retries = 0
     ema: ModelEma | None = None
     if checkpoint:
@@ -663,7 +660,6 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
         scaler.load_state_dict(checkpoint["scaler_state"])
         _restore_random(checkpoint, generator)
         start, best = checkpoint["epoch"] + 1, checkpoint["best_selection_key"]
-        best_error = checkpoint.get("best_geometry_error")
         updates, history = checkpoint["optimizer_updates"], checkpoint["history"]
         overflow_retries = checkpoint.get("amp_overflow_retries", 0)
         # A run stopped in the warm-up has selected nothing yet, so it has no best.pt to restore.
@@ -730,10 +726,16 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                     [model], hard_mining_loader, real_mining_records, device, config,
                     phases=["Finding hard training photos"], compute_diagnostics=False,
                 )[0]
+                # Mine training frames only. A low margin can discard a well-localised
+                # card, and the raw presence gate counts negatives even with invalid quads.
+                last_point = history[-1].get("raw_selection_operating_point") if history else None
+                margin_floor = max(SAMPLING_POLICY["hard_geometry_margin"],
+                                   (last_point or {}).get("ambiguity_margin_threshold", 0.))
                 hard_ids = {item["sample_id"] for item in measured if item["actual_present"] and (
-                            not item["quad_valid"] or max(item["corner_errors"]) > SAMPLING_POLICY["hard_corner_error"])}
+                            not item["quad_valid"] or max(item["corner_errors"]) > SAMPLING_POLICY["hard_corner_error"]
+                            or item["ambiguity_margin"] < margin_floor
+                            or item["presence_probability"] < (last_point or {}).get("presence_threshold", .5))}
                 hard_negative_ids = {item["sample_id"] for item in measured if not item["actual_present"]
-                                     and item["quad_valid"]
                                      and item["presence_probability"] >= SAMPLING_POLICY["hard_negative_presence"]}
                 sampler.hard = [index for index, item in enumerate(training) if item.sample_id in hard_ids]
                 sampler.hard_negatives = [index for index, item in enumerate(training) if item.sample_id in hard_negative_ids]
@@ -802,11 +804,11 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
             else:
                 raw_predictions = []
                 ema_predictions = [] if ema is not None else None
-            raw_operating = selection_operating_point(raw_predictions) if has_validation else None
+            raw_operating = checkpoint_operating_point(raw_predictions) if has_validation else None
             raw_key = selection_key(raw_predictions, operating=raw_operating) if has_validation else None
             candidates = [("raw", model, raw_predictions, raw_key, raw_operating)]
             if ema is not None and ema_predictions is not None:
-                ema_operating = selection_operating_point(ema_predictions) if has_validation else None
+                ema_operating = checkpoint_operating_point(ema_predictions) if has_validation else None
                 ema_key = selection_key(ema_predictions, operating=ema_operating) if has_validation else None
                 candidates.append(("ema", ema.model, ema_predictions, ema_key, ema_operating))
             selected_source, selected_model, predictions, key, operating = max(
@@ -817,17 +819,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
             # Warm-up epochs (frozen backbone) never become best.pt: an untrained epoch can meet the selection
             # constraints when trained epochs narrowly miss them, and win on that alone (17 Nov kept epoch 2).
             selectable = epoch > 5 or epochs <= 5
-            # A later epoch takes over while its geometry error stays within SELECTION_TOLERANCE of the best seen: on
-            # ~130 validation photos single epochs bounce by about that much, so the strict best was a lucky mid-run dip
-            # (18 Nov kept epoch 89 at 0.0229 while the settled final epochs averaged 0.0244, better than its block's
-            # 0.0248). Measured against the best ever, not the last pick, so the choice can't drift worse step by step.
-            improved = False
-            if selectable and key is not None:
-                error = -key[1]
-                if best is None or key[0] > best[0]:
-                    improved, best_error = True, error
-                elif key[0] == best[0] and error <= best_error + SELECTION_TOLERANCE:
-                    improved, best_error = True, min(best_error, error)
+            improved = selectable and key is not None and (best is None or key > best)
             if improved:
                 best = key
             scheduler.step()
@@ -843,7 +835,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                    "selection_operating_point": operating,
                    "raw_selection_operating_point": raw_operating,
                    "ema_selection_operating_point": candidates[1][4] if len(candidates) > 1 else None,
-                   "selection_constraints_met": key[0] if key else None,
+                   "selection_constraints_met": key[1] if key else None,
                    "development_only": not validation_has_both_classes,
                    "sampled_real": sampled_real, "sampled_synthetic": sampled_synthetic,
                    "sampled_real_positive": sampled_positive, "sampled_real_negative": sampled_negative}
@@ -856,7 +848,7 @@ def train(manifest: Path, artifacts_root: Path, model_version: str, epochs: int,
                      "main_completed_epochs": completed,
                      "model_state": model_state_cpu, "optimizer_state": optimizer_state_cpu,
                      "scheduler_state": scheduler.state_dict(), "scaler_state": scaler.state_dict(),
-                     "best_selection_key": best, "best_geometry_error": best_error, "optimizer_updates": updates,
+                     "best_selection_key": best, "optimizer_updates": updates,
                      "amp_overflow_retries": overflow_retries,
                      "ema_model_state": ema_state_cpu,
                      "history": history, **_random_state(generator)}

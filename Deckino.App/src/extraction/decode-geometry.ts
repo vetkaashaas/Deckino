@@ -29,7 +29,7 @@ interface Peak {
 
 interface Candidate {
   corners: number[][];
-  cells: Array<[number, number]>;
+  cells: [number, number][];
   score: number;
 }
 
@@ -43,6 +43,7 @@ export interface DecodedGeometry {
   geometryValid: boolean;
   presence: number;
   ambiguityMargin: number;
+  semanticMargin: number;
   candidateScore: number;
 }
 
@@ -440,6 +441,7 @@ export function decodeGeometry(
       geometryValid: false,
       presence,
       ambiguityMargin: -1e9,
+      semanticMargin: -1e9,
       candidateScore: -1e9,
     };
   }
@@ -526,6 +528,7 @@ export function decodeGeometry(
       geometryValid: false,
       presence,
       ambiguityMargin: -1e9,
+      semanticMargin: -1e9,
       candidateScore: -1e9,
     };
   }
@@ -594,6 +597,7 @@ export function decodeGeometry(
     geometryValid: true,
     presence,
     ambiguityMargin: Math.min(geometryMargin, semanticMargin),
+    semanticMargin,
     candidateScore: selected.score,
   };
 }

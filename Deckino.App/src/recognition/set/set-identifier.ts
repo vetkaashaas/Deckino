@@ -60,7 +60,7 @@ async function runEmbedding(session: InferenceSession, card: Float32Array): Prom
 
 /**
  * Perspective-warps the card quadrilateral into a 320x448 planar RGB float32 tensor in [0, 1], matching
- * `set_identifier.py`'s `_warp` + `TF.to_tensor` (bilinear sampling, black outside bounds).
+ * `set_identifier.py`'s `expo_card` (bilinear sampling, black outside bounds).
  */
 export function rectifyCard(image: RgbImage, corners: readonly NormalizedPoint[], outWidth = CARD_WIDTH, outHeight = CARD_HEIGHT): Float32Array {
   const { data, width, height } = image;

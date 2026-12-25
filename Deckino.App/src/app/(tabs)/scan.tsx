@@ -186,6 +186,7 @@ interface ExtractorJob {
 }
 
 interface RecognitionJob {
+  artworkRetry: boolean;
   image: RgbImage | null;
   snapshot: RawFrameSnapshot | null;
   corners: NormalizedPoint[];
@@ -874,7 +875,7 @@ export default function ScanScreen() {
         }
         let corners = job.corners;
         let refinedIn: number | null = null;
-        if (highAccuracyRef.current) {
+        if (job.artworkRetry || highAccuracyRef.current) {
           const refineStarted = Date.now();
           try {
             corners = (await refineFrameCorners(image, job.corners)).corners;
@@ -885,7 +886,13 @@ export default function ScanScreen() {
             setRefinerError(`refiner failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
-        const identified = await identify(recognizer, titleRef.current, image, corners);
+        // A competing outline may name a card, but must never trigger OCR or a set override.
+        if (job.artworkRetry && refinedIn === null) {
+          const miss = voterRef.current(null, Date.now());
+          setLock((current) => (sameLock(current, miss) ? current : miss));
+          continue;
+        }
+        const identified = await identify(recognizer, job.artworkRetry ? null : titleRef.current, image, corners);
         const recognized = identified.recognition;
         const decision = recognized.decision;
         if (showHudRef.current) {
@@ -913,7 +920,7 @@ export default function ScanScreen() {
             announce();
             if (timeline) timeline.named ??= Date.now();
             const card = { oracleId, name, illustrationId };
-            const lookup = scanToTray(card, guess?.oracleId === oracleId ? { image, corners } : undefined);
+            const lookup = scanToTray(card, !job.artworkRetry && guess?.oracleId === oracleId ? { image, corners } : undefined);
             uploader.current?.begin(card, lookup);
           }
           setVisitNote(visit.note);
@@ -946,7 +953,7 @@ export default function ScanScreen() {
         // Locked cards and unidentified card-shaped frames feed the Toolbox review queues.
         // A locked frame counts only when this frame itself names the locked card: the
         // lock outlives a card swap by a few frames, and those must not be labelled with it.
-        if (uploader.current !== null) {
+        if (!job.artworkRetry && uploader.current !== null) {
           const locked =
             lockState.status === 'locked' && guess !== null && guess.oracleId === lockState.guess.oracleId
               ? lockState.guess.oracleId
@@ -1038,12 +1045,12 @@ export default function ScanScreen() {
           setOverlayPoints(mapCornersToView(result.corners, job));
         }
 
-        // Identify the card only on a safe quad, without waiting for it: the next
-        // extraction starts at once and a slower recognition keeps only the newest
-        // quad. Every frame without a safe quad is a miss for the voter.
-        if (result.accepted && result.corners !== null) {
+        // Keep only the newest frame. Retry a competing outline once through the
+        // refiner and artwork model, under the same temporal vote requirement.
+        if ((result.accepted || result.artworkRetry) && result.corners !== null) {
           if (job.recognitionImage !== null || job.recognitionSnapshot !== null) {
             latestRecognition.current = {
+              artworkRetry: result.artworkRetry,
               image: job.recognitionImage,
               snapshot: job.recognitionSnapshot,
               corners: result.corners,

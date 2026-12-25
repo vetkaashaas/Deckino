@@ -21,8 +21,7 @@ use crate::shell::PageEntry;
 use crate::ui::{self, IconName, Tone};
 use crate::{events, rt, theme};
 
-const DESCRIPTION: &str =
-    "Keep camera photos and corner annotations local while replicating them to a private Railway bucket.";
+const DESCRIPTION: &str = "Sync photos and their corner, card and set annotations with a private Railway bucket.";
 
 pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> PageEntry {
     let view = cx.new(|cx| DatasetSyncPage::new(services, window, cx));
@@ -60,6 +59,8 @@ struct DatasetSyncPage {
     busy: bool,
     is_sync_running: bool,
     safe_to_switch: bool,
+    show_connection: bool,
+    collections: Vec<(String, DatasetSyncSnapshot)>,
     // Snapshots load off the UI thread; one that finishes after a newer one is dropped.
     snapshot_requests: u64,
     snapshot_shown: u64,
@@ -83,11 +84,16 @@ impl DatasetSyncPage {
         let region = text_input(&stored_or(|c| &c.region, "auto"), window, cx);
         let access_key_id = text_input(&stored_or(|c| &c.access_key_id, ""), window, cx);
         let secret_access_key = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let subscriptions = vec![cx.subscribe_in(&access_key_id, window, |page, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Change) {
-                page.update_secret_placeholder(window, cx);
-            }
-        })];
+        let subscriptions = [&endpoint, &bucket, &region, &access_key_id, &secret_access_key]
+            .into_iter()
+            .map(|input| {
+                cx.subscribe_in(input, window, |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
 
         // StateChanged: either sync (training photos or the benchmark's) bumps its channel; the page reloads.
         let (mut training, mut benchmark) =
@@ -123,10 +129,12 @@ impl DatasetSyncPage {
             remote_files: 0,
             pending_uploads: 0,
             failed_operations: 0,
-            is_configured: false,
+            is_configured: stored.is_some(),
             busy: false,
             is_sync_running: false,
             safe_to_switch: false,
+            show_connection: stored.is_none(),
+            collections: Vec::new(),
             snapshot_requests: 0,
             snapshot_shown: 0,
             _follow: follow,
@@ -140,7 +148,7 @@ impl DatasetSyncPage {
     fn update_secret_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = if !self.unsaved_secret.is_empty() {
             "Typed, not saved yet · type to replace"
-        } else if !self.access_key_id.read(cx).value().is_empty() {
+        } else if self.is_configured {
             "Saved · type to replace"
         } else {
             ""
@@ -159,7 +167,7 @@ impl DatasetSyncPage {
                 let (training, benchmark) = (&services.camera_dataset_sync, &services.benchmark_dataset_sync);
                 let mut conflicts = training.get_conflicts()?;
                 conflicts.extend(benchmark.get_conflicts()?);
-                anyhow::Ok((merged(training.get_snapshot()?, benchmark.get_snapshot()?), conflicts))
+                anyhow::Ok((training.get_snapshot()?, benchmark.get_snapshot()?, conflicts))
             })
             .await;
             let _ = this.update(cx, |page, cx| {
@@ -174,17 +182,22 @@ impl DatasetSyncPage {
 
     fn show_snapshot(
         &mut self,
-        loaded: anyhow::Result<(DatasetSyncSnapshot, Vec<DatasetSyncConflict>)>,
+        loaded: anyhow::Result<(DatasetSyncSnapshot, DatasetSyncSnapshot, Vec<DatasetSyncConflict>)>,
         busy: bool,
         cx: &mut Context<Self>,
     ) {
-        let (snapshot, conflicts) = match loaded {
+        let (training, benchmark, conflicts) = match loaded {
             Ok(loaded) => loaded,
             Err(error) => {
+                self.safe_to_switch = false;
+                self.status = "Could not check sync status. Refresh before switching PCs.".into();
                 events::report_error(cx, &self.services.log, "datasetSync.refresh", &error);
+                cx.notify();
                 return;
             }
         };
+        let snapshot = merged(training.clone(), benchmark.clone());
+        self.collections = vec![("Training".into(), training), ("Benchmark".into(), benchmark)];
         self.is_configured = snapshot.is_configured;
         self.is_sync_running = snapshot.is_running;
         if !busy || snapshot.is_running {
@@ -259,8 +272,20 @@ impl DatasetSyncPage {
         !self.busy && self.selected_conflict.is_some()
     }
 
+    fn connection_complete(&self, cx: &App) -> bool {
+        let secret = self.secret_access_key.read(cx).value();
+        [&self.endpoint, &self.bucket, &self.region, &self.access_key_id]
+            .into_iter()
+            .all(|input| !input.read(cx).value().trim().is_empty())
+            && if secret.is_empty() {
+                self.is_configured || !self.unsaved_secret.trim().is_empty()
+            } else {
+                !secret.trim().is_empty()
+            }
+    }
+
     fn save_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || !self.connection_complete(cx) {
             return;
         }
         let typed = self.secret_access_key.read(cx).value().to_string();
@@ -293,6 +318,7 @@ impl DatasetSyncPage {
             let _ = this.update_in(cx, |page, window, cx| {
                 match result {
                     Ok(()) => {
+                        page.is_configured = true;
                         page.unsaved_secret.clear();
                         page.secret_access_key.update(cx, |input, cx| input.set_value("", window, cx));
                         page.status = "Connection verified and stored securely for this Windows user.".into();
@@ -356,12 +382,44 @@ impl DatasetSyncPage {
     }
 
     fn resolve_conflict(&mut self, keep_local: bool, cx: &mut Context<Self>) {
+        let Some(conflict) = self.conflicts.iter().find(|c| Some(&c.object_key) == self.selected_conflict.as_ref())
+        else {
+            return;
+        };
+        let key = conflict.object_key.clone();
+        let local = conflict.local_sha256.clone();
+        let remote = conflict.remote_sha256.clone();
+        let (origin, destination) = if keep_local { ("this PC", "the server") } else { ("the server", "this PC") };
+        let answer = events::ask(
+            cx,
+            "Resolve one conflict",
+            format!("Replace the copy of {} on {destination} with the version from {origin}?", conflict.relative_path),
+            "Overwrite copy",
+            Some("Cancel"),
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await.unwrap_or(false) {
+                let _ = this.update(cx, |page, cx| {
+                    if page
+                        .conflicts
+                        .iter()
+                        .any(|c| c.object_key == key && c.local_sha256 == local && c.remote_sha256 == remote)
+                    {
+                        page.apply_conflict(key, keep_local, cx);
+                    } else {
+                        page.status = "Conflict changed. Review the latest copies before trying again.".into();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    fn apply_conflict(&mut self, object_key: String, keep_local: bool, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let Some(object_key) = self.selected_conflict.clone() else {
-            return;
-        };
+
         self.busy = true;
         cx.notify();
         let services = self.services.clone();
@@ -397,7 +455,7 @@ impl DatasetSyncPage {
     fn render_connection(&self, cx: &mut Context<Self>) -> Div {
         ui::section(
             Some("Railway bucket connection"),
-            Some("Credentials stay encrypted for the current Windows user. Downloads run only on demand."),
+            Some("All fields are required. Credentials stay encrypted for this Windows user."),
             vec![],
         )
         .child(
@@ -432,26 +490,29 @@ impl DatasetSyncPage {
         .child(
             h_flex().mt(px(16.)).child(
                 ui::secondary_button("save-connection", "Verify and save connection", Some(IconName::PlugZap))
-                    .disabled(self.busy)
+                    .disabled(self.busy || !self.connection_complete(cx))
                     .on_click(cx.listener(|page, _, window, cx| page.save_connection(window, cx))),
             ),
         )
     }
 
     fn render_conflicts(&self, cx: &mut Context<Self>) -> Div {
+        if self.conflicts.is_empty() {
+            return ui::muted("No outstanding conflicts.");
+        }
         let can_resolve = self.can_resolve_conflict();
         let actions = vec![
             Button::new("keep-remote")
                 .small()
-                .rounded(px(999.))
-                .label("Keep remote")
+                .rounded(px(8.))
+                .label("Replace local copy")
                 .disabled(!can_resolve)
                 .on_click(cx.listener(|page, _, _, cx| page.resolve_conflict(false, cx)))
                 .into_any_element(),
             Button::new("keep-local")
                 .small()
-                .rounded(px(999.))
-                .label("Keep local")
+                .rounded(px(8.))
+                .label("Replace server copy")
                 .disabled(!can_resolve)
                 .on_click(cx.listener(|page, _, _, cx| page.resolve_conflict(true, cx)))
                 .into_any_element(),
@@ -461,13 +522,6 @@ impl DatasetSyncPage {
             Some("Different local and remote content is never overwritten silently."),
             actions,
         );
-        if self.conflicts.is_empty() {
-            return section.child(ui::empty_state(
-                IconName::Image,
-                "No conflicts",
-                Some("Local and remote copies agree."),
-            ));
-        }
         section.child(v_flex().id("conflicts").max_h(px(320.)).overflow_y_scroll().gap(px(4.)).children(
             self.conflicts.iter().enumerate().map(|(index, conflict)| {
                 let selected = self.selected_conflict.as_deref() == Some(conflict.object_key.as_str());
@@ -513,7 +567,16 @@ impl DatasetSyncPage {
                             .text_size(px(12.))
                             .text_color(theme::text_dim())
                             .truncate()
-                            .child(conflict.object_key.clone()),
+                            .child(format!(
+                                "{}  ·  Local {}  ·  Server {}  ·  Detected UTC",
+                                if self.services.benchmark_dataset_sync.owns_key(&conflict.object_key) {
+                                    "Benchmark"
+                                } else {
+                                    "Training"
+                                },
+                                conflict.local_sha256.chars().take(12).collect::<String>(),
+                                conflict.remote_sha256.chars().take(12).collect::<String>()
+                            )),
                     )
             }),
         ))
@@ -522,12 +585,22 @@ impl DatasetSyncPage {
 
 impl Render for DatasetSyncPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tone, safety_label) = if self.is_sync_running {
-            (Tone::Accent, "SYNC IN PROGRESS")
+        let (tone, safety_label) = if self.collections.is_empty() {
+            (Tone::Neutral, "Checking status")
+        } else if !self.is_configured {
+            (Tone::Warning, "Connection needed")
+        } else if self.is_sync_running {
+            (Tone::Accent, "Syncing")
         } else if self.safe_to_switch {
-            (Tone::Success, "SAFE TO SWITCH COMPUTERS")
+            (Tone::Success, "Safe to switch computers")
+        } else if !self.conflicts.is_empty() {
+            (Tone::Warning, "Resolve conflicts before switching")
+        } else if self.failed_operations > 0 {
+            (Tone::Danger, "Retry failed sync before switching")
+        } else if self.pending_uploads > 0 {
+            (Tone::Warning, "Uploads pending · stay on this PC")
         } else {
-            (Tone::Warning, "WAIT BEFORE SWITCHING")
+            (Tone::Warning, "Sync before switching computers")
         };
         let sync_button = ui::run_button(
             "sync-now",
@@ -544,13 +617,29 @@ impl Render for DatasetSyncPage {
                 "Dataset Sync",
                 DESCRIPTION,
                 Some(ui::status_pill(tone, safety_label)),
-                vec![sync_button],
+                vec![
+                    ui::secondary_button(
+                        "connection-settings",
+                        if self.show_connection { "Hide connection" } else { "Connection settings" },
+                        Some(IconName::Settings),
+                    )
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.show_connection = !p.show_connection;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                    sync_button,
+                ],
             ))
             .child(
                 ui::section(None, None, vec![])
                     .child(ui::stats(vec![
                         ui::stat_tile("Local files", n0(self.local_files), None),
-                        ui::stat_tile("Remote files", n0(self.remote_files), None),
+                        ui::stat_tile(
+                            "Remote files",
+                            if self.is_configured { n0(self.remote_files) } else { "—".into() },
+                            None,
+                        ),
                         ui::stat_tile("Pending uploads", n0(self.pending_uploads), None),
                         ui::stat_tile("Failed operations", n0(self.failed_operations), None),
                     ]))
@@ -565,18 +654,60 @@ impl Render for DatasetSyncPage {
                                 div()
                                     .text_size(px(13.))
                                     .text_color(theme::text_dim())
-                                    .child(format!("Last successful sync {}", self.last_sync_label)),
+                                    .child(format!("Last successful sync  ·  {}", self.last_sync_label)),
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_start()
-                    .gap(px(16.))
-                    .child(self.render_connection(cx).flex_1().min_w(px(440.)))
-                    .child(self.render_conflicts(cx).flex_1().min_w(px(440.))),
-            )
+            .when(self.show_connection && !self.is_configured, |el| el.child(self.render_connection(cx)))
+            .when(self.is_configured, |el| {
+                el.child(
+                    ui::section(
+                        Some("Collections"),
+                        Some("Local changes upload automatically. Sync now also downloads remote changes."),
+                        vec![],
+                    )
+                    .children(self.collections.iter().map(|(name, s)| {
+                        let state = if s.is_running {
+                            "Syncing"
+                        } else if s.safe_to_switch() {
+                            "Safe to switch"
+                        } else if s.conflict_count > 0 {
+                            "Resolve conflicts"
+                        } else if s.failed_operations > 0 {
+                            "Retry sync"
+                        } else if s.pending_uploads > 0 {
+                            "Uploading pending files"
+                        } else {
+                            "Sync required"
+                        };
+                        h_flex()
+                            .flex_wrap()
+                            .gap(px(12.))
+                            .py(px(8.))
+                            .border_b_1()
+                            .border_color(theme::hairline())
+                            .child(ui::heading(name.clone(), 15.).w(px(106.)))
+                            .child(
+                                ui::muted(format!(
+                                    "{} local  ·  {} remote  ·  {} pending  ·  {} failed  ·  {} conflicts",
+                                    n0(s.local_files),
+                                    n0(s.remote_files),
+                                    n0(s.pending_uploads),
+                                    n0(s.failed_operations),
+                                    n0(s.conflict_count)
+                                ))
+                                .flex_1(),
+                            )
+                            .child(ui::muted(state).text_color(ui::tone_color(if s.safe_to_switch() {
+                                Tone::Success
+                            } else {
+                                Tone::Warning
+                            })))
+                    })),
+                )
+                .when(!self.conflicts.is_empty(), |el| el.child(self.render_conflicts(cx)))
+            })
+            .when(self.show_connection && self.is_configured, |el| el.child(self.render_connection(cx)))
     }
 }
 

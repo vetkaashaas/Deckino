@@ -87,6 +87,7 @@ impl ModelPublishService {
     pub async fn publish(
         &self,
         kind: &str,
+        confirmed_version: &str,
         progress: &(dyn Fn(&str) + Send + Sync),
         cancel: &CancellationToken,
         report_uploaded: Option<&(dyn Fn(i32) + Sync)>,
@@ -95,6 +96,10 @@ impl ModelPublishService {
             kind_spec(kind).ok_or_else(|| anyhow!("Unknown model kind '{kind}'. (Parameter 'kind')"))?;
         let version = read_string(&self.paths.training_root.join(pointer), "model_version")?
             .ok_or_else(|| anyhow!("No current {kind} model ({pointer}). Import one first."))?;
+        // The local pointer may have changed while the confirmation dialog was open.
+        if version != confirmed_version {
+            bail!("The current {kind} model changed. Refresh Model Sync and confirm the new version.");
+        }
         let (folder, schema) = if kind == "set" {
             // Set runs already export printing.onnx and printing-embeddings.* beside the checkpoint: no mobile export
             // script is needed, and publishing works from any PC with the run.
@@ -105,10 +110,7 @@ impl ModelPublishService {
                 .and_then(|node| node.get(schema_field).and_then(Value::as_i64))
                 .map(|schema| schema as i32)
                 .ok_or_else(|| {
-                    anyhow!(
-                        "{version} is missing {schema_field} in printing-embeddings.json ({}).",
-                        folder.display()
-                    )
+                    anyhow!("{version} is missing {schema_field} in printing-embeddings.json ({}).", folder.display())
                 })?;
             (folder, schema)
         } else {

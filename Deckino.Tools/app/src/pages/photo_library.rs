@@ -28,9 +28,70 @@ use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
-const DESCRIPTION: &str = "Review every imported camera photo, annotation status, and owned working file.";
+const DESCRIPTION: &str = "Review photos and their annotations.";
 const PAGE_SIZE: usize = 60;
-const FILTERS: [&str; 3] = ["All", "Annotated", "Unannotated"];
+const FILTERS: [&str; 6] = ["All", "Corners done", "Needs corners", "Needs card", "Needs set", "Unknown"];
+#[derive(Default)]
+struct Review {
+    step: &'static str,
+    name: String,
+    printing: Option<String>,
+}
+
+struct LibraryScan {
+    photos: Vec<CameraPhoto>,
+    reviews: HashMap<PathBuf, Review>,
+}
+
+fn review(
+    store: &CameraAnnotationStore,
+    photo: &CameraPhoto,
+    labels: &mut Vec<(String, Option<String>)>,
+    paths: &mut Vec<PathBuf>,
+) -> &'static str {
+    use deckino_core::camera_annotation::CardIdentityStatus;
+    if !photo.is_annotated || photo.has_invalid_annotation {
+        return "Needs corners";
+    }
+    let Some(annotation) = store.try_load(&photo.annotation_path) else { return "Unknown" };
+    if annotation.card_cut_off {
+        return "Cut off";
+    }
+    if !annotation.card_present {
+        return "No card";
+    }
+    let Some(id) = store.try_load_identity(&photo.image_path) else {
+        return if photo.identity_path().exists() { "Unknown" } else { "Needs card" };
+    };
+    match id.status.as_str() {
+        CardIdentityStatus::NOT_A_CARD => "No card",
+        CardIdentityStatus::UNREADABLE => "Unreadable",
+        CardIdentityStatus::CONFIRMED | CardIdentityStatus::CORRECTED if id.reviewed_utc.is_some() => {
+            if let Some(oracle) = &id.oracle_id {
+                let reviewed = id.printing_reviewed_utc.is_some()
+                    && id.printing_proxy_utc.is_none()
+                    && id.printing_unreadable_utc.is_none();
+                labels.push((
+                    oracle.to_ascii_lowercase(),
+                    id.printing_id.as_ref().filter(|_| reviewed).map(|p| p.to_ascii_lowercase()),
+                ));
+                paths.push(photo.image_path.clone());
+            }
+            if id.printing_proxy_utc.is_some() {
+                "Proxy"
+            } else if id.printing_unreadable_utc.is_some() {
+                "Set unclear"
+            } else if id.printing_id.is_none() {
+                "Needs card"
+            } else if id.printing_reviewed_utc.is_some() {
+                "Set reviewed"
+            } else {
+                "Needs set"
+            }
+        }
+        _ => "Needs card",
+    }
+}
 /// Thumbnails kept in memory; past this only the current page's stay.
 const THUMBNAIL_CACHE: usize = 240;
 /// Thumbnails decoded at once (a photo decodes at up to 2048 px).
@@ -56,6 +117,8 @@ struct PhotoLibraryPage {
     /// The Benchmark tab: the model benchmark's photos instead of the training photos.
     benchmark: bool,
     all_photos: Vec<CameraPhoto>,
+    reviews: HashMap<PathBuf, Review>,
+    show_delete: bool,
     /// Keys (`selection_key`) of the ticked photos, across pages and filters.
     selected: HashSet<String>,
     page_items: Vec<CameraPhoto>,
@@ -87,14 +150,42 @@ fn selection_key(path: &Path) -> String {
 }
 
 /// The library's scan, off the UI thread: every photo and how many image files could not be read.
-async fn scan(store: Arc<CameraAnnotationStore>) -> anyhow::Result<(Vec<CameraPhoto>, usize)> {
-    rt::spawn(async move { tokio::task::spawn_blocking(move || store.scan_photos()).await? }).await
+async fn scan(services: Arc<Services>, store: Arc<CameraAnnotationStore>) -> anyhow::Result<(LibraryScan, usize)> {
+    rt::spawn(async move {
+        tokio::task::spawn_blocking(move || {
+            let (photos, skipped) = store.scan_photos()?;
+            let mut ids = Vec::new();
+            let mut paths = Vec::new();
+            let mut reviews: HashMap<_, _> = photos
+                .iter()
+                .map(|photo| {
+                    let step = review(&store, photo, &mut ids, &mut paths);
+                    (photo.image_path.clone(), Review { step, ..Default::default() })
+                })
+                .collect();
+            match services.card_catalogue_lookup.photo_labels(&ids) {
+                Ok(labels) => {
+                    for (path, (name, printing)) in paths.into_iter().zip(labels) {
+                        if let Some(review) = reviews.get_mut(&path) {
+                            review.name = name;
+                            review.printing = printing;
+                        }
+                    }
+                }
+                Err(error) => {
+                    services.log.error("ui", "Could not look up photo labels. Showing filenames.", Some(&error))
+                }
+            }
+            Ok((LibraryScan { photos, reviews }, skipped))
+        })
+        .await?
+    })
+    .await
 }
 
 impl PhotoLibraryPage {
     fn new(services: Arc<Services>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search file names (several: space or comma)"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Card, set or file"));
         // Typing commits after a pause; leaving the field or Enter commits at once.
         let subscriptions = vec![cx.subscribe_in(&search, window, |page, state, event: &InputEvent, _, cx| {
             let value = state.read(cx).value().to_string();
@@ -119,6 +210,8 @@ impl PhotoLibraryPage {
             selected: HashSet::new(),
             page_items: Vec::new(),
             active_filter: "All",
+            reviews: HashMap::new(),
+            show_delete: false,
             search,
             search_text: String::new(),
             search_commit: Task::ready(()),
@@ -167,6 +260,8 @@ impl PhotoLibraryPage {
         self.selected.clear();
         self.current_page = 1;
         self.all_photos.clear();
+        self.reviews.clear();
+        self.show_delete = false;
         self.rebuild_page(cx);
         self.refresh(cx);
     }
@@ -181,10 +276,11 @@ impl PhotoLibraryPage {
             cx,
             "Move to benchmark",
             format!(
-                "Move {} photos to the model benchmark?\n\n\
+                "{}\n\nMove {} photos to the model benchmark?\n\n\
                  They leave the training photos on every computer (through sync) and no trainer will ever use them. \
                  Photos that already have drawn corners or a reviewed card stay: a trained model may have seen them. \
-                 Label the moved photos with the Benchmark switch on Corner Annotator and Identify Card.",
+                 Label the moved photos with the Benchmark switch on Mark corners and Identify Card.",
+                self.selection_scope(),
                 n0(selected.len())
             ),
             "Move to benchmark",
@@ -192,7 +288,14 @@ impl PhotoLibraryPage {
         );
         cx.spawn(async move |this, cx| {
             if answer.await.unwrap_or(false) {
-                let _ = this.update(cx, |page, cx| page.move_selected(cx));
+                let _ = this.update(cx, |page, cx| {
+                    if page.selection_matches(&selected) {
+                        page.move_selected(cx);
+                    } else {
+                        page.status = "Selection changed. Review the photos before moving them.".into();
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
@@ -221,7 +324,7 @@ impl PhotoLibraryPage {
             let outcome = match moved {
                 Ok(result) => {
                     let _ = this.update(cx, |page, _| page.selected.clear());
-                    scan(store).await.map(|(photos, _)| (result, photos))
+                    scan(services.clone(), store).await.map(|(photos, _)| (result, photos))
                 }
                 Err(error) => Err(error),
             };
@@ -259,18 +362,20 @@ impl PhotoLibraryPage {
             return;
         }
         self.busy = true;
+        self.status = "Refreshing library…".into();
         cx.notify();
         // set_tab waits for `busy`, so the tab can't change while this scans.
+        let services = self.services.clone();
         let store = self.store();
         cx.spawn(async move |this, cx| {
-            let scanned = scan(store).await;
+            let scanned = scan(services.clone(), store).await;
             let _ = this.update(cx, |page, cx| {
                 match scanned {
                     Ok((photos, skipped)) => {
                         let paths: HashSet<String> =
-                            photos.iter().map(|photo| selection_key(&photo.image_path)).collect();
+                            photos.photos.iter().map(|photo| selection_key(&photo.image_path)).collect();
                         page.selected.retain(|path| paths.contains(path));
-                        let count = photos.len();
+                        let count = photos.photos.len();
                         page.show_photos(photos, cx);
                         page.status = if skipped == 0 {
                             format!("Loaded {} camera photos.", n0(count))
@@ -292,7 +397,10 @@ impl PhotoLibraryPage {
     }
 
     /// RefreshAsyncCore after the scan: the page stays where it was as far as it still exists.
-    fn show_photos(&mut self, photos: Vec<CameraPhoto>, cx: &mut Context<Self>) {
+    fn show_photos(&mut self, scan: LibraryScan, cx: &mut Context<Self>) {
+        let photos = scan.photos;
+        self.reviews = scan.reviews;
+        self.show_delete = false;
         // A photo replaced in place (a sync download, Keep remote) gets a new thumbnail: the C# URL carried its
         // write time and size for the same reason. A photo gone from the library drops its thumbnail too, or a later
         // file at the same path would show it.
@@ -308,6 +416,13 @@ impl PhotoLibraryPage {
             .filter_map(|(_, thumbnail)| thumbnail)
             .collect();
         images::release(stale, cx);
+        if !self.selected.is_empty() {
+            self.selected = photos
+                .iter()
+                .map(|photo| selection_key(&photo.image_path))
+                .filter(|key| self.selected.contains(key))
+                .collect();
+        }
         self.all_photos = photos;
         // A photo that failed may be readable now.
         self.thumbnails.retain(|_, thumbnail| thumbnail.is_some());
@@ -332,8 +447,8 @@ impl PhotoLibraryPage {
                 tokio::task::spawn_blocking(move || import.import(&paths, None)).await?
             })
             .await;
-            let outcome: anyhow::Result<(CameraImportResult, Vec<CameraPhoto>)> = match imported {
-                Ok(result) => scan(store).await.map(|(photos, _)| (result, photos)),
+            let outcome: anyhow::Result<(CameraImportResult, LibraryScan)> = match imported {
+                Ok(result) => scan(services.clone(), store).await.map(|(photos, _)| (result, photos)),
                 Err(error) => Err(error),
             };
             let message = this
@@ -369,6 +484,14 @@ impl PhotoLibraryPage {
         .detach();
     }
 
+    fn show_unfiltered(&mut self, filter: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_commit = Task::ready(());
+        self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        self.search_text.clear();
+        self.show_delete = false;
+        self.set_filter(filter, cx);
+    }
+
     fn set_filter(&mut self, filter: &'static str, cx: &mut Context<Self>) {
         self.active_filter = filter;
         self.current_page = 1;
@@ -396,17 +519,43 @@ impl PhotoLibraryPage {
     }
 
     fn toggle_selected(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.show_delete = false;
         let key = selection_key(path);
         if !self.selected.remove(&key) {
             self.selected.insert(key);
         }
-        cx.notify();
+        if self.active_filter == "Selected" {
+            self.rebuild_page(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn selection_matches(&self, confirmed: &[CameraPhoto]) -> bool {
+        confirmed.len() == self.selected.len()
+            && confirmed.iter().all(|photo| self.selected.contains(&selection_key(&photo.image_path)))
+    }
+
+    fn selected_on_page(&self) -> usize {
+        self.page_items.iter().filter(|p| self.selected.contains(&selection_key(&p.image_path))).count()
+    }
+
+    fn selection_scope(&self) -> String {
+        let visible = self.selected_on_page();
+        format!(
+            "{}  ·  {} selected  ·  {} on page  ·  {} off page or filtered",
+            if self.benchmark { "Benchmark" } else { "Training" },
+            n0(self.selected.len()),
+            n0(visible),
+            n0(self.selected.len().saturating_sub(visible))
+        )
     }
 
     fn select_all_matching(&mut self, cx: &mut Context<Self>) {
         if !self.has_matches() {
             return;
         }
+        self.show_delete = false;
         for index in self.filtered_photos() {
             self.selected.insert(selection_key(&self.all_photos[index].image_path));
         }
@@ -418,14 +567,20 @@ impl PhotoLibraryPage {
             return;
         }
         self.selected.clear();
-        cx.notify();
+        self.show_delete = false;
+        if self.active_filter == "Selected" {
+            self.set_filter("All", cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn delete_annotations(&mut self, cx: &mut Context<Self>) {
         if !self.has_selection() {
             return;
         }
-        let annotations = self.selected_photos().iter().filter(|photo| photo.annotation_path.exists()).count();
+        let selected = self.selected_photos();
+        let annotations = selected.iter().filter(|photo| photo.annotation_path.exists()).count();
         if annotations == 0 {
             self.status = "None of the selected photos has an annotation file.".into();
             cx.notify();
@@ -435,13 +590,14 @@ impl PhotoLibraryPage {
             cx,
             "Delete annotations",
             format!(
-                "Permanently delete {} annotation files?\n\nThe photos will be kept and returned to the annotation queue.",
+                "{}\n\nPermanently delete {} annotation files?\n\nThe photos will be kept and returned to the annotation queue.",
+                self.selection_scope(),
                 n0(annotations)
             ),
             "Delete annotations",
             Some("Cancel"),
         );
-        Self::delete_when_confirmed(answer, false, false, cx);
+        Self::delete_when_confirmed(answer, selected, false, false, cx);
     }
 
     fn delete_annotations_and_identities(&mut self, cx: &mut Context<Self>) {
@@ -460,16 +616,17 @@ impl PhotoLibraryPage {
             cx,
             "Delete annotations and identities",
             format!(
-                "Permanently delete {} annotation files and {} card identities?\n\n\
-                 The photos will be kept and returned to the Corner Annotator and Identify Card queues. \
+                "{}\n\nPermanently delete {} annotation files and {} card identities?\n\n\
+                 The photos will be kept and returned to the Mark corners and Identify Card queues. \
                  Phone scans keep the phone's guesses; only their review is cleared.",
+                self.selection_scope(),
                 n0(annotations),
                 n0(identities)
             ),
             "Delete annotations + identities",
             Some("Cancel"),
         );
-        Self::delete_when_confirmed(answer, false, true, cx);
+        Self::delete_when_confirmed(answer, selected, false, true, cx);
     }
 
     fn delete_photos(&mut self, cx: &mut Context<Self>) {
@@ -482,25 +639,34 @@ impl PhotoLibraryPage {
             cx,
             "Delete photos and annotations",
             format!(
-                "Permanently delete {} photos and {} matching annotation files?\n\nThis cannot be undone.",
+                "{}\n\nPermanently delete {} photos and {} matching annotation files?\n\nThis cannot be undone.",
+                self.selection_scope(),
                 n0(selected.len()),
                 n0(annotations)
             ),
             "Delete permanently",
             Some("Cancel"),
         );
-        Self::delete_when_confirmed(answer, true, true, cx);
+        Self::delete_when_confirmed(answer, selected, true, true, cx);
     }
 
     fn delete_when_confirmed(
         answer: oneshot::Receiver<bool>,
+        confirmed: Vec<CameraPhoto>,
         delete_photos: bool,
         delete_identities: bool,
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |this, cx| {
             if answer.await.unwrap_or(false) {
-                let _ = this.update(cx, |page, cx| page.delete_selected(delete_photos, delete_identities, cx));
+                let _ = this.update(cx, |page, cx| {
+                    if page.selection_matches(&confirmed) {
+                        page.delete_selected(delete_photos, delete_identities, cx);
+                    } else {
+                        page.status = "Selection changed. Review the photos before deleting.".into();
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
@@ -531,10 +697,10 @@ impl PhotoLibraryPage {
                     .await?
             })
             .await;
-            let outcome: anyhow::Result<(CameraDeleteResult, Vec<CameraPhoto>)> = match deleted {
+            let outcome: anyhow::Result<(CameraDeleteResult, LibraryScan)> = match deleted {
                 Ok(result) => {
                     let _ = this.update(cx, |page, _| page.selected.clear());
-                    scan(store).await.map(|(photos, _)| (result, photos))
+                    scan(services.clone(), store).await.map(|(photos, _)| (result, photos))
                 }
                 Err(error) => Err(error),
             };
@@ -594,16 +760,21 @@ impl PhotoLibraryPage {
             .iter()
             .enumerate()
             .filter(|(_, photo)| match self.active_filter {
-                "Annotated" => photo.is_annotated,
-                "Unannotated" => !photo.is_annotated,
-                _ => true,
+                "Selected" => self.selected.contains(&selection_key(&photo.image_path)),
+                "Corners done" => photo.is_annotated && !photo.has_invalid_annotation,
+                "All" => true,
+                filter => self.reviews.get(&photo.image_path).map(|review| review.step).unwrap_or("Unknown") == filter,
             })
-            // The relative path ends in the file name, so a pasted name or path (as shown on a tile) both match.
             .filter(|(_, photo)| {
-                terms.is_empty() || {
-                    let path = photo.relative_path.to_lowercase();
-                    terms.iter().any(|term| path.contains(term.as_str()))
+                if terms.is_empty() {
+                    return true;
                 }
+                let path = photo.relative_path.to_lowercase();
+                terms.iter().any(|term| path.contains(term))
+                    || self.reviews.get(&photo.image_path).is_some_and(|r| {
+                        let label = format!("{} {}", r.name, r.printing.as_deref().unwrap_or_default()).to_lowercase();
+                        terms.iter().all(|term| label.contains(term))
+                    })
             })
             .map(|(index, _)| index)
             .collect()
@@ -618,6 +789,9 @@ impl PhotoLibraryPage {
     }
 
     fn rebuild_page(&mut self, cx: &mut Context<Self>) {
+        if self.active_filter == "Selected" && self.selected.is_empty() {
+            self.active_filter = "All";
+        }
         let filtered = self.filtered_photos();
         self.matching_count = filtered.len();
         self.total_pages = filtered.len().div_ceil(PAGE_SIZE).max(1);
@@ -738,53 +912,33 @@ impl PhotoLibraryPage {
         let thumbnail = self.thumbnail(&photo.image_path, cx);
         let checked = self.selected.contains(&selection_key(&photo.image_path));
         let file_name = photo.image_path.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-        let (annotation_status, status_color) = if photo.has_invalid_annotation {
-            ("Invalid annotation", theme::warning())
-        } else if photo.is_annotated {
-            ("Annotated", theme::success())
-        } else {
-            ("Unannotated", theme::lavender())
+        let review = self.reviews.get(&photo.image_path);
+        let title = review.map(|r| r.name.clone()).filter(|name| !name.is_empty()).unwrap_or(file_name);
+        let (status, tone) = match review.map(|r| r.step) {
+            _ if photo.has_invalid_annotation => ("Invalid corners", theme::warning()),
+            Some("Set reviewed") => ("✓ Fully annotated", theme::success()),
+            Some("Needs set") => ("Choose set", theme::lavender()),
+            Some("Needs card") => ("Identify card", theme::lavender()),
+            Some("Needs corners") => ("Mark corners", theme::lavender()),
+            Some(step) => (step, theme::text_muted()),
+            None => ("Unknown", theme::text_dim()),
         };
-        let condition = photo
-            .capture_condition
-            .clone()
-            .filter(|condition| !condition.trim().is_empty())
-            .unwrap_or_else(|| "No condition".into());
-        let caption =
-            v_flex()
-                .gap(px(3.))
-                .child(
-                    div()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(12.))
-                        .text_color(theme::text_dim())
-                        .truncate()
-                        .child(photo.relative_path.clone()),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(div().flex_none().text_color(status_color).child(annotation_status))
-                                .child(div().flex_none().text_color(theme::text_dim()).child("\u{a0}·\u{a0}"))
-                                .child(div().min_w_0().text_color(theme::text_muted()).truncate().child(condition)),
-                        )
-                        .child(div().flex_none().font_family(theme::MONO_FONT).text_color(theme::text_dim()).child(
-                            format!("{} × {}", n0(photo.image_width as usize), n0(photo.image_height as usize)),
-                        )),
-                )
-                .into_any_element();
+        let detail = review
+            .and_then(|r| r.printing.clone())
+            .or_else(|| photo.capture_condition.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| format!("{} × {}", photo.image_width, photo.image_height));
+        let caption = v_flex()
+            .gap(px(2.))
+            .child(ui::dim(detail.clone()).truncate().id(("photo-detail", index)).tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
+            }))
+            .child(ui::muted(status).text_color(tone))
+            .into_any_element();
         let toggle_path = photo.image_path.clone();
         ui::photo_tile(
             ("photo", index),
             thumbnail,
-            file_name,
+            title,
             checked,
             false,
             Some(caption),
@@ -836,12 +990,22 @@ impl PhotoLibraryPage {
                     .border_b_1()
                     .border_color(theme::hairline())
                     .child(
-                        div()
+                        v_flex()
                             .min_w_0()
-                            .truncate()
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(13.))
-                            .child(photo.relative_path.clone()),
+                            .when_some(
+                                self.reviews.get(&photo.image_path).filter(|r| !r.name.is_empty()),
+                                |el, review| {
+                                    el.child(ui::heading(review.name.clone(), 16.))
+                                        .children(review.printing.clone().map(ui::muted))
+                                },
+                            )
+                            .child(ui::muted(format!(
+                                "{} × {}  ·  {}",
+                                photo.image_width,
+                                photo.image_height,
+                                photo.capture_condition.as_deref().unwrap_or("No capture condition")
+                            )))
+                            .child(ui::dim(photo.relative_path.clone()).truncate()),
                     )
                     .child(
                         ui::icon_button("close-viewer", IconName::X, "Close")
@@ -883,35 +1047,14 @@ impl PhotoLibraryPage {
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .flex_none()
-            .p(px(2.))
-            .rounded_full()
-            .bg(theme::color_alpha(0x0000004D))
-            .border_1()
-            .border_color(theme::hairline())
-            .children(FILTERS.iter().map(|&filter| {
-                let active = filter == self.active_filter;
-                div()
-                    .id(filter)
-                    .flex()
-                    .items_center()
-                    .h(px(24.))
-                    .px(px(12.))
-                    .rounded_full()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .map(|el| {
-                        if active {
-                            el.bg(theme::brand_gradient()).text_color(theme::text())
-                        } else {
-                            el.text_color(theme::text_muted()).hover(|el| el.text_color(theme::text()))
-                        }
-                    })
-                    .on_click(cx.listener(move |page, _, _, cx| page.set_filter(filter, cx)))
-                    .child(filter)
-            }))
+        ui::segmented(
+            FILTERS
+                .into_iter()
+                .map(|label| {
+                    (label, self.active_filter == label, cx.listener(move |page, _, _, cx| page.set_filter(label, cx)))
+                })
+                .collect(),
+        )
     }
 }
 
@@ -935,6 +1078,7 @@ impl Render for PhotoLibraryPage {
         ];
 
         let info = h_flex()
+            .flex_wrap()
             .flex_none()
             .gap(px(18.))
             .px(px(16.))
@@ -944,11 +1088,12 @@ impl Render for PhotoLibraryPage {
             .border_1()
             .border_color(theme::hairline())
             .child(self.render_filters(cx))
+            .when(self.active_filter == "Selected", |el| el.child(ui::muted("Selected photos only")))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(160.))
-                    .child(Input::new(&self.search).small().prefix(ui::icon(IconName::Search).small())),
+                    .child(Input::new(&self.search).small().cleanable(true).prefix(ui::icon(IconName::Search).small())),
             )
             .child(
                 div()
@@ -966,29 +1111,59 @@ impl Render for PhotoLibraryPage {
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::lavender())
-                    .child(format!("{} matching", n0(self.matching_count))),
+                    .child(if self.matching_count == 1 {
+                        "1 match".to_owned()
+                    } else {
+                        format!("{} matches", n0(self.matching_count))
+                    }),
             )
-            .child(
-                Button::new("select-all")
-                    .ghost()
-                    .small()
-                    .label("Select all")
-                    .disabled(!self.has_matches())
-                    .on_click(cx.listener(|page, _, _, cx| page.select_all_matching(cx))),
-            )
-            .child(
-                Button::new("deselect-all")
-                    .ghost()
-                    .small()
-                    .label("Deselect all")
-                    .disabled(!self.has_selection())
-                    .on_click(cx.listener(|page, _, _, cx| page.clear_selection(cx))),
-            );
+            .when(self.total_pages > 1 && self.active_filter != "Selected", |el| {
+                el.child(
+                    Button::new("select-page")
+                        .ghost()
+                        .small()
+                        .label("Select this page")
+                        .disabled(!self.has_matches())
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.show_delete = false;
+                            p.selected.extend(p.page_items.iter().map(|photo| selection_key(&photo.image_path)));
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.matching_count > 0 && self.active_filter != "Selected", |el| {
+                el.child(
+                    Button::new("select-all")
+                        .ghost()
+                        .small()
+                        .label(if self.matching_count == 1 {
+                            "Select photo".to_owned()
+                        } else {
+                            format!("Select all {} matches", n0(self.matching_count))
+                        })
+                        .disabled(!self.has_matches())
+                        .on_click(cx.listener(|page, _, _, cx| page.select_all_matching(cx))),
+                )
+            });
 
-        let body = if self.page_items.is_empty() {
+        let body = if self.busy && self.page_items.is_empty() {
+            ui::muted("Reading photos and review status…").into_any_element()
+        } else if self.page_items.is_empty() && (self.active_filter != "All" || !self.search_text.is_empty()) {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(ui::muted("No photos match these filters."))
+                .child(
+                    ui::secondary_button("clear-filters", "Clear filters", Some(IconName::X))
+                        .on_click(cx.listener(|page, _, window, cx| page.show_unfiltered("All", window, cx))),
+                )
+                .into_any_element()
+        } else if self.page_items.is_empty() {
             ui::empty_state(
                 IconName::Image,
-                "No photos match this filter",
+                "No photos yet",
                 Some(if self.benchmark {
                     "Move unlabelled phone scans here from the Training photos tab, or drop photos or folders \
                      (named after the shooting conditions) to import them."
@@ -1062,59 +1237,93 @@ impl Render for PhotoLibraryPage {
             Button::new(id)
                 .danger()
                 .small()
-                .rounded(px(999.))
+                .rounded(px(8.))
                 .icon(ui::icon(IconName::Trash))
                 .label(label)
                 .disabled(!has_selection)
         };
+        let reviewing = self.active_filter == "Selected";
+        let hidden = selected_count.saturating_sub(self.selected_on_page());
         let footer = h_flex()
             .flex_none()
-            .justify_between()
+            .items_end()
             .gap(px(12.))
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .when(selected_count == 0, |el| el.invisible())
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::violet())
-                            .child(format!("{} selected", n0(selected_count))),
-                    )
-                    .child(
-                        Button::new("clear-selection")
-                            .ghost()
-                            .small()
-                            .label("Clear")
-                            .disabled(!has_selection)
-                            .on_click(cx.listener(|page, _, _, cx| page.clear_selection(cx))),
-                    )
-                    .when(!self.benchmark, |el| {
-                        el.child(
-                            Button::new("move-to-benchmark")
-                                .primary()
-                                .small()
-                                .rounded(px(999.))
-                                .icon(ui::icon(IconName::FlaskConical))
-                                .label("Move to benchmark")
-                                .disabled(!has_selection)
-                                .on_click(cx.listener(|page, _, _, cx| page.move_to_benchmark(cx))),
+            .when(selected_count == 0, |el| el.child(div().flex_1()))
+            .when(selected_count > 0, |el| {
+                el.child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::lavender())
+                                .child(if hidden > 0 {
+                                    format!("{} selected · {} outside this page", n0(selected_count), n0(hidden))
+                                } else {
+                                    format!("{} selected", n0(selected_count))
+                                }),
                         )
-                    })
-                    .child(
-                        delete_button("delete-annotations", "Delete annotations")
-                            .on_click(cx.listener(|page, _, _, cx| page.delete_annotations(cx))),
-                    )
-                    .child(
-                        delete_button("delete-annotations-identities", "Delete annotations + identities")
-                            .on_click(cx.listener(|page, _, _, cx| page.delete_annotations_and_identities(cx))),
-                    )
-                    .child(
-                        delete_button("delete-photos", "Delete photos + annotations")
-                            .on_click(cx.listener(|page, _, _, cx| page.delete_photos(cx))),
-                    ),
-            )
+                        .child(
+                            Button::new("review-selection")
+                                .small()
+                                .label(if reviewing { "Show all photos" } else { "Review selected" })
+                                .disabled(!has_selection)
+                                .on_click(cx.listener(move |p, _, window, cx| {
+                                    p.show_unfiltered(if reviewing { "All" } else { "Selected" }, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("clear-selection")
+                                .ghost()
+                                .small()
+                                .label("Deselect all")
+                                .disabled(!has_selection)
+                                .on_click(cx.listener(|page, _, _, cx| page.clear_selection(cx))),
+                        )
+                        .when(!self.benchmark, |el| {
+                            el.child(
+                                Button::new("move-to-benchmark")
+                                    .primary()
+                                    .small()
+                                    .rounded(px(8.))
+                                    .icon(ui::icon(IconName::FlaskConical))
+                                    .label("Move to benchmark")
+                                    .disabled(!has_selection)
+                                    .on_click(cx.listener(|page, _, _, cx| page.move_to_benchmark(cx))),
+                            )
+                        })
+                        .child(
+                            ui::secondary_button(
+                                "delete-options",
+                                if self.show_delete { "Hide delete options" } else { "Delete…" },
+                                None,
+                            )
+                            .disabled(!has_selection)
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                p.show_delete = !p.show_delete;
+                                cx.notify();
+                            })),
+                        )
+                        .when(self.show_delete, |el| {
+                            el.child(
+                                delete_button("delete-annotations", "Delete annotations")
+                                    .on_click(cx.listener(|page, _, _, cx| page.delete_annotations(cx))),
+                            )
+                            .child(
+                                delete_button("delete-annotations-identities", "Delete annotations + identities")
+                                    .on_click(cx.listener(|page, _, _, cx| page.delete_annotations_and_identities(cx))),
+                            )
+                            .child(
+                                delete_button("delete-photos", "Delete photos + annotations")
+                                    .on_click(cx.listener(|page, _, _, cx| page.delete_photos(cx))),
+                            )
+                        }),
+                )
+            })
             .child(
                 Pagination::new("photo-pages")
                     .small()

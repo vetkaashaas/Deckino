@@ -34,7 +34,7 @@ use crate::{events, rt};
 use dashboard::Panel;
 
 const DISPLAY_NAME: &str = "Set Identifier";
-const DESCRIPTION: &str = "Review training photos and train the model to tell apart printings that share an artwork.";
+const DESCRIPTION: &str = "Distinguish printings that share the same artwork.";
 
 pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> PageEntry {
     let page = cx.new(|cx| SetTrainingPage::new(services, window, cx));
@@ -58,7 +58,7 @@ pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> Page
 enum Update {
     Line(String, Option<Value>),
     Status(String),
-    Profile(Option<CudaTrainingProfile>, bool),
+    Profile(Option<CudaTrainingProfile>, bool, Option<&'static str>),
     Snapshot(SetIdentifierSnapshot),
     Recipe(SetRecipe, usize, usize),
 }
@@ -86,11 +86,13 @@ struct SetTrainingPage {
     status: SharedString,
     profile: Option<CudaTrainingProfile>,
     environment_ready: bool,
+    blocker: Option<&'static str>,
     checked: bool,
     snapshot: Option<SetIdentifierSnapshot>,
     recipe: SetRecipe,
     early_stop: bool,
     sequence: Option<(usize, usize)>,
+    queued_recipes: Vec<SetRecipe>,
     /// current-set.json, read with the snapshot: never from render.
     current_model: Option<String>,
     current_scores: Option<Value>,
@@ -102,6 +104,7 @@ struct SetTrainingPage {
     report_cancel: Option<CancellationToken>,
     search: Entity<InputState>,
     coverage_page: usize,
+    coverage_filter: usize,
     _search_subscription: Subscription,
     is_busy: bool,
     cancel: Option<CancellationToken>,
@@ -124,11 +127,13 @@ impl SetTrainingPage {
             status: "Checking for an NVIDIA GPU…".into(),
             profile: None,
             environment_ready: false,
+            blocker: None,
             checked: false,
             snapshot: None,
             recipe: SetRecipe::default(),
             early_stop: false,
             sequence: None,
+            queued_recipes: Vec::new(),
             current_model: None,
             current_scores: None,
             visible: false,
@@ -139,6 +144,7 @@ impl SetTrainingPage {
             report_cancel: None,
             search,
             coverage_page: 1,
+            coverage_filter: 0,
             _search_subscription: subscription,
             is_busy: false,
             cancel: None,
@@ -182,8 +188,10 @@ impl SetTrainingPage {
     }
 
     fn check_requirements(&mut self, cx: &mut Context<Self>) {
+        self.environment_ready = false;
         self.start("Checking Python, CUDA, and disk space…", cx, |services, feed, cancel| async move {
-            let readiness = services.training_environment.check(&|line, parsed| feed.line(line, parsed), &cancel).await?;
+            let readiness =
+                services.training_environment.check(&|line, parsed| feed.line(line, parsed), &cancel).await?;
             let profile = match (readiness.gpu_index, &readiness.gpu_name, readiness.vram_mib) {
                 (Some(index), Some(name), Some(vram)) => {
                     Some(TrainingEnvironmentService::create_training_profile(index, name, vram))
@@ -191,12 +199,8 @@ impl SetTrainingPage {
                 _ => None,
             };
             let ready = readiness.ready();
-            feed.send(Update::Profile(profile.clone(), ready));
-            Ok(match (profile, ready) {
-                (Some(profile), true) => format!("Ready to train on {}.", profile.gpu_name),
-                (None, _) => "No NVIDIA GPU here: train the set identifier on the laptop.".into(),
-                _ => "The training runtime isn't ready: install it on Embedding Training.".into(),
-            })
+            feed.send(Update::Profile(profile, ready, super::runner::training_blocker(&readiness)));
+            Ok("Requirements checked".into())
         });
     }
 
@@ -238,6 +242,7 @@ impl SetTrainingPage {
         self.stop_dashboard();
         self.panel = Panel::Activity;
         self.training = true;
+        self.queued_recipes = recipes.clone();
         let profile = self.profile.clone();
         let early_stop = self.early_stop_enabled();
         self.start("Training the set identifier…", cx, move |services, feed, cancel| async move {
@@ -360,6 +365,7 @@ impl SetTrainingPage {
                 }
                 page.is_busy = false;
                 page.sequence = None;
+                page.queued_recipes.clear();
                 page.cancel = None;
                 page.refresh_snapshot(cx);
                 if page.training {
@@ -383,7 +389,8 @@ impl SetTrainingPage {
                 self.log.update(cx, |log, cx| log.push(display_line(&line, parsed.as_ref()), cx));
             }
             Update::Status(status) => self.status = status.into(),
-            Update::Profile(profile, ready) => {
+            Update::Profile(profile, ready, blocker) => {
+                self.blocker = blocker;
                 self.profile = profile;
                 self.environment_ready = ready;
             }
@@ -394,6 +401,7 @@ impl SetTrainingPage {
             Update::Snapshot(snapshot) => {
                 if !snapshot.unfinished && snapshot.export_path.is_some() {
                     self.current_model = snapshot.model_version.clone();
+                    self.current_scores = snapshot.evaluation.clone();
                 }
                 self.snapshot = Some(snapshot);
             }
@@ -432,7 +440,7 @@ fn training_status(event: &Value) -> Option<String> {
 }
 
 /// The share right on one evaluation section, and how many it was scored on.
-fn section_tile(evaluation: Option<&Value>, key: &str, label: &str) -> AnyElement {
+fn score_row(evaluation: Option<&Value>, key: &str, label: &str) -> AnyElement {
     let section = evaluation.and_then(|evaluation| evaluation.get(key));
     let count = section.and_then(|s| s.get("count")).and_then(Value::as_i64).unwrap_or(0);
     let top1 = section.and_then(|s| s.get("top1")).and_then(Value::as_f64);
@@ -440,8 +448,13 @@ fn section_tile(evaluation: Option<&Value>, key: &str, label: &str) -> AnyElemen
         Some(top1) if count > 0 => format!("{:.1}%", top1 * 100.),
         _ => "–".into(),
     };
-    let caption = if count > 0 { format!("of {} right", n0(count)) } else { "none yet".into() };
-    ui::stat_tile(label.to_string(), value, Some(&caption))
+    let caption = if count > 0 { n0(count) } else { "—".into() };
+    h_flex()
+        .gap(px(8.))
+        .child(ui::muted(label.to_owned()).flex_1())
+        .child(ui::dim(caption))
+        .child(ui::heading(value, 15.).w(px(65.)).text_right())
+        .into_any_element()
 }
 
 impl Render for SetTrainingPage {
@@ -451,7 +464,16 @@ impl Render for SetTrainingPage {
         let queue = !self.is_busy && self.services.coordinator.is_busy();
         let can_train = !self.is_busy && self.environment_ready && self.profile.is_some() && self.snapshot.is_some();
         let unfinished = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.unfinished);
+        let recipe = self.snapshot.as_ref().filter(|s| s.unfinished).map_or(self.recipe, |s| s.recipe);
+        let verb = if queue && can_train {
+            "Queue"
+        } else if unfinished {
+            "Resume"
+        } else {
+            "Train"
+        };
         let mut actions = vec![
+            ui::benchmark_button(events::BenchmarkModel::Set, self.current_model.clone()),
             ui::icon_button("set-open-folder", IconName::FolderOpen, "Open the training folder")
                 .on_click(cx.listener(|page, _, _, _| events::open_folder(&page.services.paths.artifacts_root)))
                 .into_any_element(),
@@ -468,96 +490,94 @@ impl Render for SetTrainingPage {
                     .into_any_element(),
             );
         }
-        actions.push(ui::run_button(
-            "set-train",
-            self.is_busy,
-            if queue { IconName::ListPlus } else { IconName::Play },
-            if queue {
-                "Queue"
-            } else if unfinished {
-                "Resume"
-            } else {
-                "Train"
-            },
-            !can_train,
-            false,
-            cx.listener(|page, _, _, cx| page.train(cx)),
-            cx.listener(|page, _, _, _| {
-                if let Some(cancel) = &page.cancel {
-                    cancel.cancel();
+        if self.is_busy && !self.training {
+            actions.push(ui::cancel_check(cx.listener(|p, _, _, _| {
+                if let Some(token) = &p.cancel {
+                    token.cancel();
                 }
-            }),
-        ));
-
+            })));
+        } else {
+            actions.push(ui::run_button(
+                "set-train",
+                self.is_busy,
+                if queue && can_train { IconName::ListPlus } else { IconName::Play },
+                format!("{verb} {}", recipe.label()),
+                !can_train,
+                false,
+                cx.listener(|page, _, _, cx| page.train(cx)),
+                cx.listener(|page, _, _, _| {
+                    if let Some(cancel) = &page.cancel {
+                        cancel.cancel();
+                    }
+                }),
+            ));
+        }
         let snapshot = self.snapshot.as_ref();
         let evaluation = snapshot
             .and_then(|snapshot| snapshot.evaluation.as_ref())
-            .filter(|_| self.training || snapshot.is_some_and(|s| s.model_version == self.current_model))
+            .filter(|_| snapshot.is_some_and(|s| s.model_version == self.current_model))
             .or(self.current_scores.as_ref());
-        let current = self.current_model.clone();
-        let gpu = match (&self.profile, self.environment_ready) {
-            (Some(profile), true) => (Tone::Success, format!("{} · batch {}", profile.gpu_name, profile.batch_size)),
-            (Some(profile), false) => (Tone::Warning, format!("{}: install the runtime on Embedding Training", profile.gpu_name)),
-            (None, _) => (Tone::Warning, "No NVIDIA GPU: train on the laptop and pull the run on Model Sync".into()),
+        let detail = match (&self.profile, self.environment_ready) {
+            (Some(profile), true) => format!("{} · batch {}", profile.gpu_name, profile.batch_size),
+            (Some(_), false) => self.blocker.unwrap_or("Run Check requirements to verify setup.").into(),
+            (None, _) => "No compatible NVIDIA GPU detected. You can pull a trained model in Model Sync.".into(),
         };
-        let summary = ui::section(None, None, vec![])
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(snapshot.map_or_else(|| "Reading the last run…".to_string(), |s| s.summary.clone())),
-            )
-            .child(ui::muted(format!(
-                "Current set model: {}",
-                current.unwrap_or_else(|| "none yet (Set Annotation preselects the labelled printing)".into())
-            )))
-            .child(ui::muted(gpu.1).text_color(ui::tone_color(gpu.0)))
-            .when_some(snapshot.filter(|s| s.completed_epoch > 0), |el, snapshot| {
-                el.child(ui::dim(format!(
-                    "Epoch {} of {EPOCHS}{}",
-                    snapshot.completed_epoch,
-                    snapshot.batch_size.map(|batch| format!(" · batch {batch}")).unwrap_or_default()
-                )))
-            })
-            .gap(px(6.));
-        let scores = ui::section(Some("Printing picked right"), Some("Among the printings that share the card's artwork"), vec![])
-            .child(ui::stats(vec![
-                section_tile(evaluation, "synthetic", "Scryfall scans"),
-                section_tile(evaluation, "real_validation", "Held-out photos"),
-                section_tile(evaluation, "benchmark", "Benchmark photos"),
-            ]));
-        let stages = ui::section(Some("Stages"), None, vec![]).child(ui::step_list(
-            "set-stages",
-            &snapshot.map(|snapshot| to_stages(&snapshot.stages)).unwrap_or_default(),
-        ));
-        let recipe = snapshot.filter(|s| s.unfinished).map_or(self.recipe, |s| s.recipe);
-        let mut recipes = ui::section(Some("Training recipe"), None, vec![]);
-        if unfinished || self.is_busy {
+        let readiness = ui::training_readiness(
+            self.is_busy && !self.training,
+            self.profile.is_some() && self.environment_ready,
+            detail,
+        );
+        let model_detail = match evaluation.and_then(|v| v["recipe"].as_str()) {
+            Some(name) => format!("Recipe · {}", ui::recipe_label(name)),
+            None => "Set identifier".to_string(),
+        };
+        let summary = ui::current_model(self.current_model.as_deref(), model_detail, vec![]);
+        let scores = v_flex()
+            .gap(px(2.))
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(crate::theme::hairline())
+            .child(ui::heading("Exact printing accuracy", 15.))
+            .child(score_row(evaluation, "synthetic", "Scryfall scans"))
+            .child(score_row(evaluation, "real_validation", "Held-out photos"))
+            .child(score_row(evaluation, "benchmark", "Benchmark photos"));
+        let mut recipes = ui::section(None, None, vec![])
+            .py(px(12.))
+            .child(ui::heading(if unfinished || self.training { "Run recipe" } else { "Next training recipe" }, 17.));
+        if unfinished || self.training {
             let prefix = match self.sequence {
                 Some((index, count)) if count > 1 => format!("Recipe {index} of {count} · "),
                 _ => String::new(),
             };
             recipes = recipes.child(ui::muted(format!("{prefix}{}", recipe.label())));
+            if let Some((index, _)) = self.sequence
+                && index < self.queued_recipes.len()
+            {
+                let remaining = self.queued_recipes[index..].iter().map(|r| r.label()).collect::<Vec<_>>().join(" → ");
+                recipes = recipes.child(ui::dim(format!("Up next  ·  {remaining}")));
+            }
         } else {
-            recipes = recipes.child(ui::segmented(
-                SetRecipe::ALL
-                    .into_iter()
-                    .map(|option| {
-                        (
-                            option.label(),
-                            recipe == option,
-                            cx.listener(
-                                move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                    page.recipe = option;
-                                    cx.notify();
-                                },
-                            ),
-                        )
-                    })
-                    .collect(),
-            ));
+            for row in SetRecipe::ALL.chunks(3) {
+                recipes = recipes.child(ui::segmented(
+                    row.iter()
+                        .copied()
+                        .map(|option| {
+                            (
+                                option.label(),
+                                recipe == option,
+                                cx.listener(
+                                    move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                        page.recipe = option;
+                                        cx.notify();
+                                    },
+                                ),
+                            )
+                        })
+                        .collect(),
+                ));
+            }
         }
-        let recipes = recipes.gap(px(6.)).child(ui::dim(match recipe {
+        let recipes = recipes.gap(px(7.)).child(ui::dim(match recipe {
             SetRecipe::Baseline => "Whole card with set balancing.",
             SetRecipe::Balanced => "Reduce repeat photos and give rare sets more weight.",
             SetRecipe::Details => "Keep the whole card and enlarge the symbol, art corners and footer.",
@@ -577,11 +597,12 @@ impl Render for SetTrainingPage {
         if self.early_stop_enabled() {
             recipes = recipes.child(ui::dim("From epoch 12, stop after 5 epochs without validation improvement."));
         }
-        if !self.is_busy {
+        if !self.training {
             let mut buttons = h_flex().flex_wrap().gap(px(6.));
             if !unfinished {
                 buttons = buttons.child(
-                    ui::secondary_button("set-train-all", "Train All Recipes", Some(IconName::ListPlus))
+                    ui::secondary_button("set-train-all", "Train all recipes", Some(IconName::ListPlus))
+                        .tooltip("Run Baseline, Balanced, Details, Hard pairs and Combined in order")
                         .disabled(!can_train)
                         .on_click(cx.listener(|page, _, _, cx| page.confirm_sequence(&SetRecipe::ALL, cx))),
                 );
@@ -606,13 +627,23 @@ impl Render for SetTrainingPage {
         }
         let scores = scores.when_some(evaluation.filter(|e| e["recipe"].is_string()), |el, report| {
             el.child(ui::dim(format!(
-                "Scored recipe {} · {} calibration photos · confidence scale {:.1}",
-                report["recipe"].as_str().unwrap_or_default(),
-                report["calibration_photos"].as_u64().unwrap_or_default(),
-                report["confidence_scale"].as_f64().unwrap_or(30.0)
+                "{} calibration photos · confidence scale {}",
+                report["calibration_photos"].as_u64().map_or_else(|| "—".to_string(), |n| n0(n as usize)),
+                report["confidence_scale"].as_f64().map_or_else(|| "—".to_string(), |n| format!("{n:.1}"))
             )))
         });
-        let column = v_flex().gap(px(16.)).child(summary).child(recipes).child(scores).child(stages);
+        let summary = summary.when(evaluation.is_some(), |el| el.child(scores));
+        let column = v_flex()
+            .gap(px(10.))
+            .when(self.training, |el| el.child(ui::heading(self.status.clone(), 16.)))
+            .when_some(snapshot.filter(|s| s.unfinished), |el, s| {
+                el.when(!self.training, |el| el.child(ui::muted(s.summary.clone()))).when(s.completed_epoch > 0, |el| {
+                    el.child(ui::dim(format!("Epoch {} of {EPOCHS}", s.completed_epoch)))
+                })
+            })
+            .child(summary)
+            .child(readiness)
+            .child(recipes);
 
         ui::page("set-training", false)
             .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, actions))

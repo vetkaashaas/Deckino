@@ -22,7 +22,6 @@ use deckino_core::training_run_sync::TrainingRunSyncService;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -36,8 +35,7 @@ use crate::{events, rt, theme};
 
 pub(super) const MAXIMUM_LOG_LINES: usize = 400;
 const AUTOMATIC_FULL_CARD_LIMIT: i64 = 5000;
-const DESCRIPTION: &str =
-    "Train the card finder, the model that finds a card's four corners, from your annotated photos.";
+const DESCRIPTION: &str = "Train the model to find all four corners of a card in a photo.";
 const RUN_OPERATION: &str = "run full extraction workflow";
 const DIAGNOSTIC_OPERATION: &str = "run extraction diagnostic";
 const SYNTHETIC_OFF: &str = "Synthetic cards are off; no full-card cache is needed.";
@@ -48,7 +46,7 @@ pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> Pag
     let opened = page.clone();
     PageEntry {
         key: "extractionTraining",
-        name: "Extraction Training".into(),
+        name: "Card finder".into(),
         icon: IconName::Focus,
         view: page.into(),
         opened: Some(Rc::new(move |_, cx| opened.update(cx, |page, cx| page.refresh(cx)))),
@@ -118,8 +116,10 @@ struct ExtractionTrainingPage {
     diagnostic_summary: SharedString,
     is_busy: bool,
     environment_ready: bool,
+    checking: bool,
     gpu_summary: SharedString,
     handoff_summary: SharedString,
+    current_extractor: Option<String>,
     selected_profile: Option<CudaTrainingProfile>,
     cancel: Option<CancellationToken>,
     unfinished_run: bool,
@@ -143,7 +143,8 @@ impl ExtractionTrainingPage {
                 match loaded {
                     Ok((Ok(snapshot), handoff)) => {
                         page.apply_snapshot(snapshot);
-                        page.handoff_summary = handoff.into();
+                        page.handoff_summary = handoff.0.into();
+                        page.current_extractor = handoff.1;
                     }
                     Ok((Err(error), _)) | Err(error) => page.status = format!("{error:#}").into(),
                 }
@@ -164,12 +165,14 @@ impl ExtractionTrainingPage {
             diagnostic_overlay: None,
             rectified_preview: None,
             recognition_crop_preview: None,
-            diagnostic_crop_status: "Run a preview to create the rectified crops.".into(),
-            diagnostic_summary: "No diagnostic has been run.".into(),
+            diagnostic_crop_status: "Run a preview to see the straightened card and artwork crop.".into(),
+            diagnostic_summary: "".into(),
             is_busy: false,
             environment_ready: false,
+            checking: false,
             gpu_summary: "CUDA profile not checked.".into(),
             handoff_summary: NO_HANDOFF.into(),
+            current_extractor: None,
             selected_profile: None,
             cancel: None,
             unfinished_run: false,
@@ -177,7 +180,7 @@ impl ExtractionTrainingPage {
     }
 
     fn can_run(&self) -> bool {
-        !self.is_busy && self.environment_ready
+        !self.is_busy && !self.checking && self.environment_ready
     }
 
     fn can_run_diagnostic(&self) -> bool {
@@ -191,6 +194,8 @@ impl ExtractionTrainingPage {
         if self.is_busy {
             return;
         }
+        self.checking = true;
+        cx.notify();
         let services = self.services.clone();
         let include_synthetic_cards = self.include_synthetic_cards;
         let job = rt::spawn(async move {
@@ -205,28 +210,33 @@ impl ExtractionTrainingPage {
             let assets =
                 if include_synthetic_cards { Some(services.card_images.inspect(&cancel).await?) } else { None };
             let snapshot = services.extraction_workflow.inspect()?;
-            Ok((readiness.ready(), profile, assets, snapshot, handoff_summary(&services)))
+            Ok((readiness, profile, assets, snapshot, handoff_summary(&services)))
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             let _ = this.update(cx, |page, cx| {
+                page.checking = false;
                 match result {
-                    Ok((ready, profile, assets, snapshot, handoff)) => {
-                        page.environment_ready = ready && profile.is_some();
-                        page.gpu_summary = match &profile {
-                            None => "A compatible NVIDIA CUDA profile is not ready.".into(),
-                            Some(profile) => {
-                                let batch = if profile.vram_mib >= 7680 {
-                                    profile.batch_size.min(32)
-                                } else {
-                                    profile.batch_size.min(16)
-                                };
-                                format!(
-                                    "{} · {} MiB · extraction batch {batch}",
-                                    profile.gpu_name,
-                                    n0(profile.vram_mib)
-                                )
-                                .into()
+                    Ok((readiness, profile, assets, snapshot, handoff)) => {
+                        page.environment_ready = readiness.ready() && profile.is_some();
+                        page.gpu_summary = if let Some(reason) = super::runner::training_blocker(&readiness) {
+                            reason.into()
+                        } else {
+                            match &profile {
+                                None => "No compatible NVIDIA GPU detected.".into(),
+                                Some(profile) => {
+                                    let batch = if profile.vram_mib >= 7680 {
+                                        profile.batch_size.min(32)
+                                    } else {
+                                        profile.batch_size.min(16)
+                                    };
+                                    format!(
+                                        "{} · {} MiB · extraction batch {batch}",
+                                        profile.gpu_name,
+                                        n0(profile.vram_mib)
+                                    )
+                                    .into()
+                                }
                             }
                         };
                         page.selected_profile = profile;
@@ -246,10 +256,13 @@ impl ExtractionTrainingPage {
                         if !page.is_busy {
                             page.apply_snapshot(snapshot);
                         }
-                        page.handoff_summary = handoff.into();
+                        page.handoff_summary = handoff.0.into();
+                        page.current_extractor = handoff.1;
                     }
                     Err(error) => {
                         page.status = format!("{error:#}").into();
+                        page.environment_ready = false;
+                        page.gpu_summary = "Requirements check failed. See the activity log.".into();
                         page.services.log.error(
                             "extraction-refresh",
                             "Could not refresh extraction readiness.",
@@ -329,8 +342,7 @@ impl ExtractionTrainingPage {
 
     fn pick_diagnostic_image(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            if let Some(path) = events::pick_file("Choose an owned camera photograph", &[".jpg", ".jpeg", ".png"]).await
-            {
+            if let Some(path) = events::pick_file("Choose a card photo", &[".jpg", ".jpeg", ".png"]).await {
                 let _ = this.update(cx, |page, cx| {
                     page.diagnostic_image_path = path.display().to_string();
                     cx.notify();
@@ -373,7 +385,7 @@ impl ExtractionTrainingPage {
     fn clear_unfinished_run(&mut self, cx: &mut Context<Self>) {
         let answer = events::ask(
             cx,
-            "Clear unfinished run",
+            "Start fresh",
             "Train will start a new run from your latest annotations instead of resuming. The unfinished run's checkpoints and logs stay on disk.",
             "Clear run",
             Some("Cancel"),
@@ -536,69 +548,34 @@ impl ExtractionTrainingPage {
     }
 
     fn render_train(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let column_width = if window.viewport_size().width < px(1400.) { 360. } else { 440. };
-        let options = ui::section(None, None, vec![])
-            .child(
-                Switch::new("include-synthetic-cards")
-                    .label("Include synthetic cards")
-                    .checked(self.include_synthetic_cards)
-                    .disabled(self.is_busy)
-                    .on_click(
-                        cx.listener(|this, checked: &bool, _, cx| this.set_include_synthetic_cards(*checked, cx)),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap(px(2.))
-                    .mt(px(10.))
-                    .child(small_muted(self.asset_summary.clone()))
-                    .child(small_muted(self.gpu_summary.clone())),
-            )
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .mt(px(10.))
-                    .pt(px(10.))
-                    .border_t_1()
-                    .border_color(theme::hairline())
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).child("Current card finder"),
-                            )
-                            .child(small_muted(self.handoff_summary.clone()).truncate()),
-                    )
-                    .child(
-                        ui::icon_button(
-                            "open-handoff-folder",
-                            IconName::FolderOpen,
-                            "Open the handoff folder, to share runs between PCs",
-                        )
-                        .on_click(cx.listener(|this, _, _, _| this.open_handoff_folder())),
-                    ),
-            );
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .gap(px(16.))
-            .child(
-                v_flex()
-                    .id("extraction-train-column")
-                    .flex_none()
-                    .w(px(column_width))
-                    .min_h_0()
-                    .gap(px(16.))
-                    .overflow_y_scroll()
-                    .child(options)
-                    .child(
-                        ui::section(Some("Stages"), None, vec![])
-                            .child(ui::step_list("extraction-stages", &self.stages)),
-                    ),
-            )
-            .child(div().flex_1().min_w_0().min_h_0().child(self.log.clone()))
+        let current = ui::current_model(
+            self.current_extractor.as_deref(),
+            self.handoff_summary.clone(),
+            vec![
+                ui::icon_button(
+                    "open-handoff-folder",
+                    IconName::FolderOpen,
+                    "Open the handoff folder, to share runs between PCs",
+                )
+                .on_click(cx.listener(|this, _, _, _| this.open_handoff_folder()))
+                .into_any_element(),
+            ],
+        );
+        let readiness = ui::training_readiness(self.checking, self.environment_ready, self.gpu_summary.clone());
+        let config =
+            ui::section(Some(if self.unfinished_run { "Run settings" } else { "Next training run" }), None, vec![])
+                .child(
+                    Switch::new("include-synthetic-cards")
+                        .label("Include synthetic cards")
+                        .checked(self.include_synthetic_cards)
+                        .disabled(self.is_busy)
+                        .on_click(
+                            cx.listener(|this, checked: &bool, _, cx| this.set_include_synthetic_cards(*checked, cx)),
+                        ),
+                )
+                .child(ui::muted(self.asset_summary.clone()).mt(px(8.)));
+        let options = v_flex().gap(px(12.)).child(current).child(readiness).child(config);
+        ui::split(options, ui::job_detail("extraction-stages", &self.stages, self.log.clone()), window)
             .into_any_element()
     }
 
@@ -617,7 +594,7 @@ impl ExtractionTrainingPage {
             .text_size(px(14.))
             .map(|field| {
                 if self.diagnostic_image_path.is_empty() {
-                    field.text_color(theme::text_dim()).child("Choose an owned camera photograph")
+                    field.text_color(theme::text_dim()).child("Choose a card photo")
                 } else {
                     field.child(div().truncate().child(self.diagnostic_image_path.clone()))
                 }
@@ -633,7 +610,7 @@ impl ExtractionTrainingPage {
             .min_h_0()
             .gap(px(16.))
             .child(
-                ui::section(Some("Rectification diagnostic"), Some(&self.diagnostic_summary), vec![])
+                ui::section(Some("Card straightening preview"), Some(&self.diagnostic_summary), vec![])
                     .child(
                         h_flex()
                             .gap(px(8.))
@@ -647,7 +624,7 @@ impl ExtractionTrainingPage {
                                 .on_click(cx.listener(|this, _, _, cx| this.pick_diagnostic_image(cx))),
                             )
                             .child(
-                                ui::primary_button("run-diagnostic", "Rectify preview", Some(IconName::Scan))
+                                ui::primary_button("run-diagnostic", "Run preview", Some(IconName::Scan))
                                     .disabled(!self.can_run_diagnostic())
                                     .on_click(cx.listener(|this, _, _, cx| this.run_diagnostic(cx))),
                             ),
@@ -665,27 +642,39 @@ impl ExtractionTrainingPage {
                         ),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(320.))
-                    .gap(px(16.))
-                    .child(preview("Prediction + ground truth", &self.diagnostic_overlay))
-                    .child(preview("315 × 440 + identity crop", &self.rectified_preview))
-                    .child(preview("224 × 224 inspection crop", &self.recognition_crop_preview)),
-            )
+            .when(!self.diagnostic_image_path.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h(px(180.))
+                        .gap(px(16.))
+                        .child(preview("Prediction + ground truth", &self.diagnostic_overlay))
+                        .child(preview("315 × 440 + identity crop", &self.rectified_preview))
+                        .child(preview("224 × 224 inspection crop", &self.recognition_crop_preview)),
+                )
+            })
             .into_any_element()
     }
 }
 
 impl Render for ExtractionTrainingPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.status.clone();
+        let status = if self.checking || (!self.environment_ready && !self.is_busy && self.status.starts_with("Ready"))
+        {
+            "Activity log".into()
+        } else {
+            self.status.clone()
+        };
         self.log.update(cx, |log, _| log.title = status);
         let mut actions = vec![
+            ui::benchmark_button(events::BenchmarkModel::Finder, self.current_extractor.clone()),
             ui::icon_button("open-extraction-folder", IconName::FolderOpen, "Open workspace folder")
                 .on_click(cx.listener(|this, _, _, _| this.open_extraction_folder()))
+                .into_any_element(),
+            ui::secondary_button("check-requirements", "Check requirements", Some(IconName::Stethoscope))
+                .disabled(self.is_busy || self.checking)
+                .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
                 .into_any_element(),
         ];
         if self.unfinished_run {
@@ -702,22 +691,34 @@ impl Render for ExtractionTrainingPage {
             "extraction-train",
             self.is_busy,
             if queue { IconName::ListPlus } else { IconName::Play },
-            if queue { "Queue" } else { "Train" },
+            if queue {
+                "Queue"
+            } else if self.unfinished_run {
+                "Resume"
+            } else {
+                "Train"
+            },
             !self.can_run(),
             !self.is_busy,
             cx.listener(|this, _, _, cx| this.run_full(cx)),
             cx.listener(|this, _, _, _| this.cancel()),
         ));
-        let header = ui::page_header("Card Extraction", DESCRIPTION, None, actions);
-        let tabs = TabBar::new("extraction-tabs")
-            .pill()
-            .selected_index(if self.tab == ExtractionTab::Train { 0 } else { 1 })
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                this.tab = if *index == 0 { ExtractionTab::Train } else { ExtractionTab::Diagnostic };
-                cx.notify();
-            }))
-            .child(Tab::new().label("Train").prefix(ui::icon(IconName::Play)))
-            .child(Tab::new().label("Diagnostic").prefix(ui::icon(IconName::Scan)));
+        let header = ui::page_header("Card finder", DESCRIPTION, None, actions);
+        let tabs = ui::segmented(
+            [("Training", ExtractionTab::Train), ("Preview", ExtractionTab::Diagnostic)]
+                .into_iter()
+                .map(|(label, tab)| {
+                    (
+                        label,
+                        self.tab == tab,
+                        cx.listener(move |page, _, _, cx| {
+                            page.tab = tab;
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect(),
+        );
         let body = match self.tab {
             ExtractionTab::Train => self.render_train(window, cx),
             ExtractionTab::Diagnostic => self.render_diagnostic(cx),
@@ -809,23 +810,21 @@ async fn share_run(
     feed.status(snapshot.summary.clone());
 }
 
-fn handoff_summary(services: &Services) -> String {
+fn handoff_summary(services: &Services) -> (String, Option<String>) {
     let Some(pointer) = services.training_result_exporter.read_current_extraction_pointer() else {
-        return NO_HANDOFF.into();
+        return (NO_HANDOFF.into(), None);
     };
     if pointer.model_version.trim().is_empty() {
-        return NO_HANDOFF.into();
+        return (NO_HANDOFF.into(), None);
     }
     let architecture =
         pointer.architecture.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| "extractor".into());
-    let mut summary = format!("{} · {architecture}", pointer.model_version);
+    let mut summary = architecture;
     if let Some(size) = pointer.input_size {
         summary += &format!(" · {size} px");
     }
-    if let Some(source) = pointer.source_zip.filter(|value| !value.trim().is_empty()) {
-        summary += &format!(" · {source}");
-    }
-    summary
+
+    (summary, Some(pointer.model_version))
 }
 
 /// The diagnostic's verdict line and what it says about the crops.
@@ -950,16 +949,22 @@ pub(super) fn to_stages(stages: &[ProductionStageResult]) -> Vec<ui::Stage> {
         .iter()
         .map(|stage| ui::Stage {
             id: Some(stage.id.clone().into()),
-            name: stage.name.clone().into(),
+            name: match stage.name.as_str() {
+                "GPU profile & extractor CUDA smoke" | "GPU profile & CUDA smoke" => "Check that the GPU can train",
+                "Verify SHA-256 checksums" => "Verify the exported files",
+                "Evaluate & calibrate geometry" => "Measure and tune corner accuracy",
+                "Extraction & rectification diagnostics" => "Check detection and straightening",
+                "Train or resume full extractor" => "Train the card finder",
+                "Train full-resolution corner refiner" => "Fine-tune corners at full resolution",
+                other => other,
+            }
+            .to_owned()
+            .into(),
             status: format!("{:?}", stage.status).into(),
             detail: stage.detail.clone().into(),
             ..Default::default()
         })
         .collect()
-}
-
-fn small_muted(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(12.)).text_color(theme::text_muted()).child(text.into())
 }
 
 /// C#'s P1: 0.8734 → "87.3%".

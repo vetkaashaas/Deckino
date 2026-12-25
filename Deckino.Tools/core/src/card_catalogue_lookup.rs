@@ -73,6 +73,24 @@ impl CardCatalogueLookup {
         Self { database, paths, prototype_printings: Mutex::new(HashMap::new()), search_names: Mutex::new(None) }
     }
 
+    /// One indexed catalogue lookup for a library scan. Only reviewed printings are supplied here.
+    pub fn photo_labels(&self, ids: &[(String, Option<String>)]) -> Result<Vec<(String, Option<String>)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let connection = self.database.open()?;
+        let mut query = connection.prepare(
+            "SELECT COALESCE(o.name, ''), COALESCE(s.name, upper(c.set_code)) || ' #' || c.collector_number
+             FROM json_each(?1) AS item
+             LEFT JOIN oracle_cards o ON o.oracle_id = json_extract(item.value, '$[0]')
+             LEFT JOIN cards c ON c.scryfall_id = json_extract(item.value, '$[1]') AND c.oracle_id = o.oracle_id
+             LEFT JOIN sets s ON s.code = c.set_code
+             ORDER BY item.key",
+        )?;
+        let rows = query.query_map([serde_json::to_string(ids)?], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The face of the printing the model matched (its prototype) when that model's labels are on this computer,
     /// else the newest printing's front.
     pub async fn find(

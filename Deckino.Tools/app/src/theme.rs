@@ -20,41 +20,39 @@ pub fn purple_deep() -> Hsla {
     color(0x440780)
 }
 pub fn violet() -> Hsla {
-    color(0xB059FF)
+    color(0xBB94FF)
 }
 pub fn lavender() -> Hsla {
     color(0xC79BF2)
 }
 pub fn background() -> Hsla {
-    color(0x0B0610)
+    color(0x100E15)
 }
 pub fn surface() -> Hsla {
-    color(0x160D1F)
+    color(0x191620)
 }
-/// rgba(20, 11, 28, 0.78)
+/// Opaque panel surface for consistent contrast across nested layouts.
 pub fn glass() -> Hsla {
-    color_alpha(0x140B1CC7)
+    surface()
 }
 /// rgba(255, 255, 255, 0.10)
 pub fn hairline() -> Hsla {
     color_alpha(0xFFFFFF1A)
 }
-/// rgba(121, 17, 203, 0.18)
 pub fn tint() -> Hsla {
-    color_alpha(0x7911CB2E)
+    color_alpha(0xAD82FA20)
 }
-/// rgba(121, 17, 203, 0.32)
 pub fn tint_strong() -> Hsla {
-    color_alpha(0x7911CB52)
+    color_alpha(0xAD82FA38)
 }
 pub fn text() -> Hsla {
     color(0xFFFFFF)
 }
 pub fn text_muted() -> Hsla {
-    color(0xB9AFC4)
+    color(0xD2CCDC)
 }
 pub fn text_dim() -> Hsla {
-    color(0x7D7287)
+    color(0xBAB3C9)
 }
 pub fn success() -> Hsla {
     color(0x5BE3A1)

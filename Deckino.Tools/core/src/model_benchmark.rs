@@ -23,6 +23,7 @@ use crate::training_result_exporter::sha256_file;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct BenchmarkScore {
+    pub scored_utc: Option<String>,
     pub extractor_version: String,
     pub artwork_version: String,
     pub counts: BenchmarkCounts,
@@ -84,6 +85,8 @@ pub struct RowExtractor {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RowArtwork {
+    pub in_top5: Option<bool>,
+    pub accepted: Option<bool>,
     pub name: Option<String>,
     pub correct: bool,
     pub margin: Option<f64>,
@@ -101,6 +104,7 @@ pub struct RowOutcome {
 /// One set identifier version on the benchmark's photos of cards with several printings whose printing was checked.
 #[derive(Clone, Debug, Deserialize)]
 pub struct SetBenchmarkScore {
+    pub scored_utc: Option<String>,
     pub set_version: String,
     pub recipe: Option<String>,
     pub confidence_scale: Option<f64>,
@@ -142,6 +146,10 @@ impl SetBenchmarkSummary {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SetBenchmarkRow {
+    pub task: Option<String>,
+    pub set_correct: Option<bool>,
+    pub card_width_px: Option<f64>,
+    pub candidates: Option<usize>,
     pub photo: String,
     pub card_name: Option<String>,
     /// "SOC #330".
@@ -182,7 +190,12 @@ impl SetBenchmarkRow {
     /// What the set model said, in a few words.
     pub fn answer(&self) -> String {
         match (&self.predicted_printing, self.confidence) {
-            (Some(printing), Some(confidence)) => format!("said {printing} ({:.0}%)", confidence * 100.),
+            (Some(printing), Some(confidence)) => {
+                let percent = confidence * 100.;
+                let display =
+                    if confidence < 0.9 && percent >= 89.995 { "<90%".to_owned() } else { format!("{percent:.2}%") };
+                format!("Best guess {printing} ({display})")
+            }
             _ => "no answer (printings missing)".into(),
         }
     }

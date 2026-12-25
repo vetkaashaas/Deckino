@@ -34,8 +34,8 @@ use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
-const DISPLAY_NAME: &str = "Corner Annotator";
-const DESCRIPTION: &str = "Label new camera photos or review and adjust saved card annotations.";
+const DISPLAY_NAME: &str = "Mark corners";
+const DESCRIPTION: &str = "";
 
 // Where the card is (on-surface, in-hand, binder, stack), then the situations the card finder struggles with.
 // Training splits CaptureCondition on commas into these tags; on-surface is the baseline the others compare to.
@@ -47,7 +47,7 @@ pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> Pag
     let opened = page.clone();
     PageEntry {
         key: "annotator",
-        name: "Annotator".into(),
+        name: DISPLAY_NAME.into(),
         icon: IconName::VectorSquare,
         view: page.into(),
         opened: Some(Rc::new(move |window, cx| {
@@ -127,6 +127,7 @@ struct AnnotatorPage {
     queue_count: usize,
     is_busy: bool,
     is_loading_workspace: bool,
+    hide_preview: bool,
     /// Always on; a model failure turns it off until the page is refreshed.
     use_model_suggestions: bool,
     extractor_version: String,
@@ -175,11 +176,12 @@ impl AnnotatorPage {
             current_file_name: "No unannotated photos".into(),
             current_relative_path: String::new(),
             status: "Import folders or refresh the queue to begin.".into(),
-            geometry_status: "Add the TopLeft corner.".into(),
+            geometry_status: "Add the top left corner.".into(),
             geometry_is_valid: false,
             queue_count: 0,
             is_busy: false,
             is_loading_workspace: false,
+            hide_preview: false,
             use_model_suggestions: true,
             extractor_version: "Loading…".into(),
             model_warmup: Task::ready(()),
@@ -213,7 +215,14 @@ impl AnnotatorPage {
     }
 
     fn next_corner_name(&self) -> &'static str {
-        CameraAnnotationStore::CORNER_ORDER.get(self.points.len()).copied().unwrap_or("All corners placed")
+        match CameraAnnotationStore::CORNER_ORDER.get(self.points.len()).copied() {
+            Some("TopLeft") => "top left",
+            Some("TopRight") => "top right",
+            Some("BottomLeft") => "bottom left",
+            Some("BottomRight") => "bottom right",
+            Some(other) => other,
+            None => "All corners placed",
+        }
     }
 
     fn review_position(&self) -> String {
@@ -310,7 +319,7 @@ impl AnnotatorPage {
                         Some(_) if review => {
                             format!("Reviewing saved annotation for {}.", page.current_file_name)
                         }
-                        Some(_) => format!("Ready to annotate {}.", page.current_file_name),
+                        Some(_) => "Check the corners before saving.".into(),
                     },
                     Err(error) if review => format!("Could not load saved annotations: {error:#}"),
                     Err(error) => format!("Could not refresh the annotation queue: {error:#}"),
@@ -589,7 +598,7 @@ impl AnnotatorPage {
                         let points = saved.points().into_iter().flatten().collect();
                         self.replace_points(points, cx);
                     }
-                    None => self.geometry_status = "Add the TopLeft corner.".into(),
+                    None => self.geometry_status = "Add the top left corner.".into(),
                 }
             }
         }
@@ -721,7 +730,7 @@ impl AnnotatorPage {
                         page.status = if page.is_reviewing {
                             format!("Reviewing saved annotation for {}.", page.current_file_name)
                         } else {
-                            format!("Ready to annotate {}.", page.current_file_name)
+                            "Check the corners before saving.".into()
                         };
                         page.begin_prefetch(cx);
                     }
@@ -993,10 +1002,10 @@ impl AnnotatorPage {
                             self.replace_points(corners, cx);
                             self.suggestion_is_warning = !result.would_be_accepted;
                             self.suggestion_status = if result.would_be_accepted {
-                                format!("Suggested by {version} · confidence {confidence}. Review, adjust, then save.")
+                                format!("Suggested corners · Card detected {confidence}")
                             } else {
                                 format!(
-                                    "Low-confidence suggestion from {version} · confidence {confidence} · {}. Review carefully before saving.",
+                                    "Check corners from {version} · Card detected {confidence} · {}. Review carefully before saving.",
                                     friendly_reason(result.rejection_reason.as_deref())
                                 )
                             };
@@ -1004,7 +1013,7 @@ impl AnnotatorPage {
                             // refiner. A low-confidence one keeps its warning; snapping corners in the wrong place won't
                             // help it.
                             if result.would_be_accepted {
-                                snap_after = Some(format!("Suggested by {version} · confidence {confidence}. "));
+                                snap_after = Some(format!("Suggested corners · Card detected {confidence}. "));
                             }
                         }
                         _ => {
@@ -1123,7 +1132,7 @@ impl AnnotatorPage {
                         self.push_undo();
                         self.replace_points(corners, cx);
                         self.suggestion_status = format!(
-                            "{prefix}Snapped to the card edges (largest move {} of the card diagonal). Corners the refiner was unsure about were left in place. Review, then save; Undo restores your points.",
+                            "{prefix}Largest adjustment {} of the card diagonal.",
                             percent(result.maximum_shift)
                         );
                     }
@@ -1438,8 +1447,7 @@ impl AnnotatorPage {
     fn render_toolbars(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let toolbar = || {
             h_flex()
-                .absolute()
-                .bottom(px(18.))
+                .flex_none()
                 .gap(px(4.))
                 .p(px(4.))
                 .rounded_full()
@@ -1450,7 +1458,6 @@ impl AnnotatorPage {
         };
         let edit = toolbar()
             .id("annotator-edit-toolbar")
-            .left(px(18.))
             .child(
                 ui::icon_button("annotator-undo", IconName::Undo2, "Undo (Ctrl+Z)")
                     .disabled(!self.can_undo())
@@ -1481,7 +1488,6 @@ impl AnnotatorPage {
             );
         let zoom = toolbar()
             .id("annotator-zoom-toolbar")
-            .right(px(18.))
             .child(
                 ui::icon_button("annotator-zoom-out", IconName::ZoomOut, "Zoom out (−)")
                     .on_click(cx.listener(|page, _, _, cx| page.zoom_by(1. / BUTTON_STEP, cx))),
@@ -1506,7 +1512,7 @@ impl AnnotatorPage {
         [edit.into_any_element(), zoom.into_any_element()]
     }
 
-    fn render_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let placing = self.points.len() < 4 && self.photo_image.is_some();
         let geometry_text =
             if placing { format!("Place next: {}", self.next_corner_name()) } else { self.geometry_status.clone() };
@@ -1520,7 +1526,7 @@ impl AnnotatorPage {
         // The status line only while corners are missing or wrong: a valid outline shows in the preview.
         let preview = ui::section(None, None, vec![])
             .flex_1()
-            .min_h(px(480.))
+.min_h(px(if self.preview.is_some() && window.viewport_size().height >= px(820.) {232.}else{148.}))
             .gap(px(12.))
             .when(!self.geometry_is_valid, |el| el.child(
                 h_flex()
@@ -1543,13 +1549,16 @@ impl AnnotatorPage {
                     "Place four corners to see the card straightened",
                 )
                 // Light, so the card's black border stands out and an uneven one is easy to spot.
-                .bg(theme::color(0xD8D8DE))
+                .when(self.preview.is_some(), |el|el.bg(theme::color(0xD8D8DE)))
                 .flex_1()
                 .w_full(),
             );
 
-        let suggestion = (self.is_suggesting || self.suggestion_is_warning).then(|| {
-            // Only a suggestion that went wrong says so; the points on the photo show the rest.
+        let suggestion = (self.is_suggesting
+            || self.suggestion_is_warning
+            || (self.has_photo() && self.suggestion_status.starts_with("Suggested corners")))
+        .then(|| {
+            // Keep proposed points distinct from a saved annotation.
             h_flex()
                 .items_start()
                 .gap(px(8.))
@@ -1559,7 +1568,10 @@ impl AnnotatorPage {
                 })
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(13.))
+                        .min_w_0()
+                        .flex_1()
+                        .whitespace_normal()
                         .text_color(if self.suggestion_is_warning { theme::warning() } else { theme::text_muted() })
                         .child(if self.is_suggesting {
                             "Suggesting corners…".to_string()
@@ -1579,56 +1591,77 @@ impl AnnotatorPage {
                 .on_click(cx.listener(move |page, _, _, cx| page.toggle_tag(&label, cx)))
         });
 
-        let controls = ui::section(None, None, vec![])
+        let controls = v_flex()
+            .flex_none()
             .children(suggestion)
-            .child(div().mb(px(4.)).text_size(px(12.)).text_color(theme::text_muted()).child("Conditions"))
-            .child(h_flex().flex_wrap().gap(px(4.)).children(chips))
+            .child(div().mb(px(4.)).text_size(px(13.)).text_color(theme::text_muted()).child("Conditions"))
+            .child(h_flex().flex_wrap().gap(px(4.)).children(chips));
+        let footer = v_flex()
+            .flex_none()
+            .gap(px(6.))
+            .mt(px(12.))
             .child(
-                v_flex()
+                ui::primary_button("annotator-save", "Save & next", Some(IconName::Check))
+                    .w_full()
+                    .disabled(!self.can_save())
+                    .on_click(cx.listener(|page, _, _, cx| page.save(Label::Card, cx))),
+            )
+            .child(
+                h_flex()
                     .gap(px(6.))
-                    .mt(px(12.))
                     .child(
-                        ui::primary_button("annotator-save", "Save & next", Some(IconName::Check))
-                            .w_full()
-                            .disabled(!self.can_save())
-                            .on_click(cx.listener(|page, _, _, cx| page.save(Label::Card, cx))),
+                        ui::secondary_button("annotator-skip", "Skip", Some(IconName::SkipForward))
+                            .flex_1()
+                            .disabled(!self.can_use_photo())
+                            .on_click(cx.listener(|page, _, _, cx| page.skip(cx))),
                     )
                     .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .child(
-                                ui::secondary_button("annotator-skip", "Skip", Some(IconName::SkipForward))
-                                    .flex_1()
-                                    .disabled(!self.can_use_photo())
-                                    .on_click(cx.listener(|page, _, _, cx| page.skip(cx))),
-                            )
-                            .child(
-                                ui::secondary_button("annotator-no-card", "No card", Some(IconName::SquareX))
-                                    .flex_1()
-                                    .disabled(!self.can_use_photo())
-                                    .on_click(cx.listener(|page, _, _, cx| page.save(Label::NoCard, cx))),
-                            )
-                            .child(
-                                ui::secondary_button("annotator-cut-off", "Cut off", Some(IconName::Crop))
-                                    .flex_1()
-                                    .disabled(!self.can_use_photo())
-                                    .tooltip("A card whose corners can't all be placed: kept, but left out of training")
-                                    .on_click(cx.listener(|page, _, _, cx| page.save(Label::CutOff, cx))),
-                            ),
+                        ui::secondary_button("annotator-no-card", "No card", Some(IconName::SquareX))
+                            .flex_1()
+                            .disabled(!self.can_use_photo())
+                            .on_click(cx.listener(|page, _, _, cx| page.save(Label::NoCard, cx))),
                     )
-                    .child(ui::dim(self.status.clone()).text_color(theme::text_muted())),
-            );
+                    .child(
+                        ui::secondary_button("annotator-cut-off", "Cut off", Some(IconName::Crop))
+                            .flex_1()
+                            .disabled(!self.can_use_photo())
+                            .tooltip("A card whose corners can't all be placed: kept, but left out of training")
+                            .on_click(cx.listener(|page, _, _, cx| page.save(Label::CutOff, cx))),
+                    ),
+            )
+            .child(ui::dim(self.status.clone()).line_clamp(2).text_color(theme::text_muted()));
 
         v_flex()
             .id("annotator-rail")
             .flex_none()
-            .w(px(440.))
+            .w(px(if window.viewport_size().width < px(1260.) { 308. } else { 382. }))
             .h_full()
             .min_h_0()
-            .gap(px(12.))
-            .overflow_y_scroll()
-            .child(preview)
-            .child(controls)
+            .gap(px(8.))
+            .child(
+                h_flex().justify_between().child(ui::heading("Straightened card", 15.)).child(
+                    ui::secondary_button(
+                        "annotator-preview",
+                        if self.hide_preview { "Show preview" } else { "Hide preview" },
+                        None,
+                    )
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        p.hide_preview = !p.hide_preview;
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(
+                v_flex()
+                    .id("annotator-details")
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(8.))
+                    .overflow_y_scroll()
+                    .when(!self.hide_preview, |el| el.child(preview))
+                    .child(controls),
+            )
+            .child(footer)
     }
 }
 
@@ -1655,7 +1688,7 @@ impl Render for AnnotatorPage {
             .mr(px(8.))
             .into_any_element(),
             Switch::new("annotator-named-only")
-                .label("Named, needs corners")
+                .label("Named only")
                 .checked(self.named_only)
                 .disabled(busy)
                 .mr(px(8.))
@@ -1671,11 +1704,11 @@ impl Render for AnnotatorPage {
                 .disabled(busy)
                 .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
                 .into_any_element(),
-            ui::secondary_button("annotator-review", "Review annotated", Some(IconName::ListChecks))
+            ui::secondary_button("annotator-review", "Review saved", Some(IconName::ListChecks))
                 .disabled(busy)
                 .on_click(cx.listener(|page, _, _, cx| page.review_annotated(cx)))
                 .into_any_element(),
-            ui::primary_button("annotator-import", "Import folder", Some(IconName::FolderPlus))
+            ui::secondary_button("annotator-import", "Import folder", Some(IconName::FolderPlus))
                 .disabled(busy)
                 .on_click(cx.listener(|page, _, _, cx| page.import_folders(cx)))
                 .into_any_element(),
@@ -1710,7 +1743,12 @@ impl Render for AnnotatorPage {
                     .font_family(theme::MONO_FONT)
                     .text_size(px(12.))
                     .text_color(theme::text_dim())
-                    .child(self.current_relative_path.clone()),
+                    .child(
+                        std::path::Path::new(&self.current_relative_path)
+                            .parent()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
+                    ),
             )
             .when(!review_position.is_empty(), |el| {
                 el.child(
@@ -1718,18 +1756,15 @@ impl Render for AnnotatorPage {
                         .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::lavender())
-                        .child(review_position),
+                        .child(review_position.clone()),
                 )
             })
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::violet())
-                    .child(self.queue_summary()),
-            );
+            .when(review_position.is_empty(), |el| {
+                el.child(ui::muted(self.queue_summary()).text_color(theme::violet()))
+            });
 
-        let stage = div()
+        let stage = v_flex()
+            .gap(px(6.))
             .relative()
             .flex_1()
             .min_w_0()
@@ -1739,8 +1774,8 @@ impl Render for AnnotatorPage {
             .bg(theme::glass())
             .border_1()
             .border_color(theme::hairline())
-            .child(self.render_canvas(cx))
-            .children(self.render_toolbars(cx));
+            .child(div().flex_1().min_h_0().child(self.render_canvas(cx)))
+            .child(h_flex().justify_between().flex_none().children(self.render_toolbars(cx)));
 
         ui::page("annotator", false)
             .track_focus(&self.focus)
@@ -1753,66 +1788,26 @@ impl Render for AnnotatorPage {
                 ))
                 .flex_none(),
             )
-            .child(info)
-            .child(div().flex().flex_row().flex_1().min_h_0().gap(px(16.)).child(stage).child(self.render_rail(cx)))
+            .child(if self.is_loading_workspace { ui::muted("Loading photos and corner annotations…") } else { info })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .gap(px(16.))
+                    .child(stage)
+                    .child(self.render_rail(_window, cx)),
+            )
             .child(hint())
     }
 }
 
 fn hint() -> impl IntoElement {
-    enum Part {
-        Text(&'static str),
-        Key(&'static str),
-    }
-    use Part::{Key, Text};
-    let parts = [
-        Text("Click: place a corner ·"),
-        Text("Drag a marker: adjust ·"),
-        Text("Right-drag: pan ·"),
-        Text("Scroll: zoom ·"),
-        Key("Enter"),
-        Text("save & next ·"),
-        Key("N"),
-        Text("no card ·"),
-        Key("C"),
-        Text("cut off ·"),
-        Key("S"),
-        Text("skip ·"),
-        Key("←"),
-        Key("→"),
-        Text("browse ·"),
-        Key("Ctrl+Z"),
-        Text("undo ·"),
-        Key("R"),
-        Text("rotate ·"),
-        Key("Del"),
-        Text("clear ·"),
-        Key("E"),
-        Text("snap ·"),
-        Key("+"),
-        Key("−"),
-        Key("0"),
-        Text("zoom"),
-    ];
-    h_flex().flex_none().flex_wrap().gap(px(4.)).text_size(px(12.)).text_color(theme::text_dim()).children(
-        parts.into_iter().map(|part| match part {
-            Text(text) => div().child(text),
-            Key(key) => div()
-                .min_w(px(20.))
-                .px(px(5.))
-                .mx(px(2.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(theme::color_alpha(0xFFFFFF24))
-                .bg(theme::color_alpha(0xFFFFFF0D))
-                .font_family(theme::MONO_FONT)
-                .text_size(px(11.))
-                .line_height(px(18.))
-                .text_center()
-                .text_color(theme::text_muted())
-                .child(key),
-        }),
-    )
+    h_flex().flex_none().flex_wrap().gap(px(14.)).children(["Drag to adjust", "Right-drag to pan", "Scroll to zoom", "Enter  Save & next", "S  Skip", "Ctrl+Z  Undo"].into_iter().map(|text|ui::dim(text).whitespace_nowrap()))
+ .child(ui::secondary_button("corner-keys","All shortcuts",Some(IconName::Keyboard)).on_click(|_,_,cx|{
+ drop(events::message(cx, "Corner shortcuts","Enter   Save and continue     ·     S   Skip     ·     ← →   Browse\nN   No card     ·     C   Cut off     ·     R   Rotate\nCtrl+Z   Undo     ·     Delete   Clear     ·     E   Snap to edges\n+ / −   Zoom     ·     0   Reset zoom     ·     Right-drag   Pan"));
+ }))
 }
 
 /// A condition tag that ticks on and off (Mantine's outline Chip).

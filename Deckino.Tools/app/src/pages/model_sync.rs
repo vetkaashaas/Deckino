@@ -55,6 +55,9 @@ enum PublishProgress {
 }
 
 pub struct ModelSyncPage {
+    listing: bool,
+    tab: usize,
+    recipes: std::collections::HashMap<String, String>,
     services: Arc<Services>,
     runs: Vec<TrainingRunItem>,
     selected_run: Option<usize>,
@@ -72,7 +75,7 @@ pub struct ModelSyncPage {
     publishing_kind: Option<&'static str>,
     publish_percent: Option<i32>,
     // Published since the page opened: their rows say so until the Toolbox closes.
-    published_kinds: Vec<&'static str>,
+    published_kinds: Vec<(&'static str, String)>,
     publish_status: String,
 }
 
@@ -82,6 +85,9 @@ impl ModelSyncPage {
             services,
             runs: Vec::new(),
             selected_run: None,
+            listing: false,
+            tab: 0,
+            recipes: Default::default(),
             runs_status: NOT_CONNECTED.into(),
             is_configured: false,
             is_busy: false,
@@ -102,9 +108,15 @@ impl ModelSyncPage {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.is_configured = self.services.camera_dataset_sync.load_credentials().is_some();
         if !self.is_configured {
+            if self.tab == 0 {
+                self.tab = 1;
+            }
             self.runs_status = NOT_CONNECTED.into();
         }
-        let load = self.is_configured && !self.is_busy;
+        let load = self.is_configured && !self.is_busy && !self.listing;
+        if load {
+            self.listing = true;
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let services = this.read_with(cx, |page, _| page.services.clone())?;
@@ -140,6 +152,7 @@ impl ModelSyncPage {
 
     async fn load_runs(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> anyhow::Result<()> {
         let services = this.update(cx, |page, cx| {
+            page.listing = true;
             page.runs_status = "Listing the training runs in the bucket…".into();
             cx.notify();
             page.services.clone()
@@ -160,12 +173,27 @@ impl ModelSyncPage {
                 }
             }
             let runs = sync.list(&CancellationToken::new()).await?;
-            anyhow::Ok((runs, current_versions(&listing)))
+            let mut recipes = std::collections::HashMap::new();
+            for run in runs.in_bucket.iter().chain(&runs.local_only) {
+                if run.kind == TrainingRunSyncService::SET_KIND
+                    && std::path::Path::new(&run.model_version).file_name().and_then(|s| s.to_str())
+                        == Some(run.model_version.as_str())
+                    && let Ok(file) =
+                        std::fs::File::open(listing.paths.artifact_root(&run.model_version).join("set-evaluation.json"))
+                    && let Ok(report) = serde_json::from_reader::<_, serde_json::Value>(std::io::BufReader::new(file))
+                    && let Some(recipe) = report["recipe"].as_str()
+                {
+                    recipes.insert(run.model_version.clone(), recipe.to_owned());
+                }
+            }
+            anyhow::Ok((runs, current_versions(&listing), recipes))
         })
         .await;
         this.update(cx, |page, cx| {
+            page.listing = false;
             page.runs_status = match result {
-                Ok((listing, versions)) => {
+                Ok((listing, versions, recipes)) => {
+                    page.recipes = recipes;
                     let (in_bucket, local_only) = (listing.in_bucket.len(), listing.local_only.len());
                     let runs = listing
                         .in_bucket
@@ -308,7 +336,7 @@ impl ModelSyncPage {
                 let detail = format!(
                     "{}{}",
                     if in_bucket {
-                        format!("{} MB", n1(run.bytes as f64 / 1_048_576.0))
+                        format!("Cloud · {} MB", n1(run.bytes as f64 / 1_048_576.0))
                     } else {
                         "only on this PC".into()
                     },
@@ -386,13 +414,43 @@ impl ModelSyncPage {
         .detach();
     }
 
-    fn publish(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+    fn confirm_publish(&mut self, kind: &'static str, version: String, cx: &mut Context<Self>) {
+        let answer = events::ask(
+            cx,
+            "Publish app model?",
+            format!(
+                "Publish {version} to the app’s {kind} download channel? Compatible phones will receive this version on their next Wi-Fi update."
+            ),
+            "Publish model",
+            Some("Cancel"),
+        );
+        cx.spawn(async move |this, cx| {
+            if !answer.await.unwrap_or(false) {
+                return;
+            }
+            let _ = this.update(cx, |page, cx| {
+                let current = match kind {
+                    "set" => &page.current_set,
+                    "artwork" => &page.current_artwork,
+                    _ => &page.current_extractor,
+                };
+                if current.as_ref() == Some(&version) {
+                    page.publish(kind, version, cx)
+                } else {
+                    page.publish_status = "The current model changed. Review it again.".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    fn publish(&mut self, kind: &'static str, version: String, cx: &mut Context<Self>) {
         if !self.can_use_bucket() {
             return;
         }
         self.is_busy = true;
         self.publishing_kind = Some(kind);
-        self.published_kinds.retain(|published| *published != kind);
+        self.published_kinds.retain(|(published, _)| *published != kind);
         self.publish_status = format!("Publishing the current {kind} model…");
         cx.notify();
         let services = self.services.clone();
@@ -407,7 +465,7 @@ impl ModelSyncPage {
             };
             services
                 .model_publish
-                .publish(kind, &line, &CancellationToken::new(), Some(&uploaded as &(dyn Fn(i32) + Sync)))
+                .publish(kind, &version, &line, &CancellationToken::new(), Some(&uploaded as &(dyn Fn(i32) + Sync)))
                 .await
         });
         cx.spawn(async move |this, cx| {
@@ -433,7 +491,7 @@ impl ModelSyncPage {
             this.update(cx, |page, cx| {
                 page.publish_status = match result {
                     Ok(published) => {
-                        page.published_kinds.push(kind);
+                        page.published_kinds.push((kind, published.model_version.clone()));
                         format!(
                             "Published {} (schema {}, {} MB). Apps built for that schema download it on Wi-Fi at their \
                              next start.",
@@ -454,7 +512,7 @@ impl ModelSyncPage {
     }
 
     fn can_use_bucket(&self) -> bool {
-        !self.is_busy && self.is_configured
+        !self.is_busy && !self.listing && self.is_configured
     }
 
     fn selected(&self) -> Option<&TrainingRunItem> {
@@ -462,7 +520,7 @@ impl ModelSyncPage {
     }
 
     fn can_pull_run(&self) -> bool {
-        !self.is_busy && self.selected().is_some_and(|item| item.in_bucket)
+        !self.is_busy && !self.listing && self.selected().is_some_and(|item| item.in_bucket)
     }
 
     // This PC's current model stays: Card Identification and the suggestions use it.
@@ -479,7 +537,8 @@ impl ModelSyncPage {
         };
         // None while it isn't publishing; else the uploaded percent, or -1 while its phone files are made.
         let progress = (self.publishing_kind == Some(kind)).then(|| self.publish_percent.unwrap_or(-1));
-        let published = self.published_kinds.contains(&kind);
+        let target = version.clone();
+        let published = self.published_kinds.iter().any(|(k, v)| *k == kind && Some(v) == version.as_ref());
         v_flex()
             .gap(px(8.))
             .child(
@@ -498,27 +557,33 @@ impl ModelSyncPage {
                             .child(ui::icon(icon)),
                     )
                     .child(
-                        v_flex().flex_1().min_w_0().child(div().font_weight(FontWeight::BOLD).child(name)).child(
-                            h_flex()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .text_color(theme::text_muted())
-                                .child(div().truncate().child(format!(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::BOLD).child(name))
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(theme::text_muted())
+                                    .child(div().truncate().child(format!(
                                     "{kind} · {}",
-                                    version.as_deref().map(trained_on).unwrap_or_else(|| "none on this PC yet".into())
+                                    version.as_deref().map(ui::run_time).unwrap_or_else(|| "none on this PC yet".into())
                                 )))
-                                .when(published, |el| {
-                                    el.child(
-                                        h_flex()
-                                            .flex_none()
-                                            .gap(px(4.))
-                                            .text_color(theme::success())
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("\u{a0}· published")
-                                            .child(ui::icon(IconName::CircleCheck).size(px(12.))),
-                                    )
-                                }),
-                        ),
+                                    .when(published, |el| {
+                                        el.child(
+                                            h_flex()
+                                                .flex_none()
+                                                .gap(px(4.))
+                                                .text_color(theme::success())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child("\u{a0}· published this session")
+                                                .child(ui::icon(IconName::CircleCheck).size(px(12.))),
+                                        )
+                                    })
+                                    .when(!published, |el| el.child(" · Published version unknown")),
+                            )
+                            .children(version.clone().map(|id| ui::dim(id).truncate())),
                     )
                     .child(
                         ui::secondary_button(
@@ -526,8 +591,12 @@ impl ModelSyncPage {
                             "Publish",
                             Some(IconName::CloudUpload),
                         )
-                        .disabled(!self.can_use_bucket())
-                        .on_click(cx.listener(move |page, _, _, cx| page.publish(kind, cx))),
+                        .disabled(!self.can_use_bucket() || target.is_none())
+                        .on_click(cx.listener(move |page, _, _, cx| {
+                            if let Some(version) = target.clone() {
+                                page.confirm_publish(kind, version, cx)
+                            }
+                        })),
                     ),
             )
             .children(progress.map(|progress| {
@@ -540,13 +609,17 @@ impl ModelSyncPage {
 }
 
 impl Render for ModelSyncPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let publishing = ui::section(
-            Some("App model updates"),
-            Some("The app's extractor, artwork recognizer and set identifier, published to the same bucket for apps to download."),
+            Some("App publication"),
+            Some("Publishing makes a local model available to phones. Only uploads from this session can be verified."),
             vec![],
         )
-        .child(ui::muted(self.publish_status.clone()))
+        .child(ui::muted(if self.is_configured {
+            self.publish_status.clone()
+        } else {
+            "Connect storage in Dataset Sync to publish models.".into()
+        }))
         .child(
             v_flex()
                 .mt(px(16.))
@@ -556,11 +629,17 @@ impl Render for ModelSyncPage {
                 .child(self.publish_row(IconName::Layers, "Set identifier (Beta)", "set", cx)),
         );
 
-        let runs: AnyElement = if self.runs.is_empty() {
+        let runs: AnyElement = if self.listing && self.runs.is_empty() {
+            ui::muted("Reading available versions…").into_any_element()
+        } else if self.runs.is_empty() {
             ui::empty_state(
-                IconName::Image,
-                "No runs listed",
-                Some("They show here once the bucket is connected on Dataset Sync."),
+                IconName::CloudDownload,
+                if self.is_configured { "No training runs available" } else { "Connect storage in Dataset Sync" },
+                Some(if self.is_configured {
+                    "Refresh after a training run has uploaded."
+                } else {
+                    "Remote training runs will appear here. Local models are available under On this PC."
+                }),
             )
         } else {
             v_flex()
@@ -613,7 +692,10 @@ impl Render for ModelSyncPage {
                                 .truncate()
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(item.run.model_version.clone()),
+                                .child(self.recipes.get(&item.run.model_version).map_or_else(
+                                    || ui::run_time(&item.run.model_version),
+                                    |recipe| format!("{recipe}  ·  {}", ui::run_time(&item.run.model_version)),
+                                )),
                         )
                         .child(
                             div()
@@ -628,31 +710,27 @@ impl Render for ModelSyncPage {
         };
 
         let runs_section = ui::section(
-            Some("Training runs"),
-            Some(
-                "Every finished training run uploads itself here. Pull one to make it this PC's current model; delete \
-                 a broken one to remove it from every PC.",
-            ),
+            Some("Training history"),
+            Some("Pull a training run to use it on this PC. Phones keep their published version."),
             vec![
                 ui::icon_button("refresh-runs", IconName::RefreshCw, "List the runs again")
                     .outline()
                     .disabled(!self.can_use_bucket())
                     .on_click(cx.listener(|page, _, _, cx| page.refresh_runs(cx)))
                     .into_any_element(),
-                ui::secondary_button("delete-run", "Delete", Some(IconName::Trash))
-                    .danger()
-                    .disabled(!self.can_delete_run())
-                    .on_click(cx.listener(|page, _, _, cx| page.delete_run(cx)))
-                    .into_any_element(),
-                ui::primary_button("pull-run", "Pull to this PC", Some(IconName::Download))
-                    .disabled(!self.can_pull_run())
-                    .on_click(cx.listener(|page, _, _, cx| page.pull_run(cx)))
-                    .into_any_element(),
+                ui::primary_button(
+                    "pull-run",
+                    if self.selected().is_some_and(|r| r.current) { "Download again" } else { "Pull to this PC" },
+                    Some(IconName::Download),
+                )
+                .disabled(!self.can_pull_run())
+                .on_click(cx.listener(|page, _, _, cx| page.pull_run(cx)))
+                .into_any_element(),
             ],
         )
         .size_full()
         .min_h_0()
-        .child(ui::muted(self.runs_status.clone()).mb(px(8.)))
+        .when(self.is_configured, |el| el.child(ui::muted(self.runs_status.clone()).mb(px(8.))))
         .children(self.pull_percent.map(|percent| {
             // Full and moving while the downloaded run imports.
             div().mb(px(12.)).child(
@@ -663,10 +741,81 @@ impl Render for ModelSyncPage {
         }))
         .child(runs);
 
-        ui::page("model-sync-page", false)
+        let tabs = ui::segmented(
+            ["Training history", "On this PC", "App publication"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    (
+                        label,
+                        self.tab == i,
+                        cx.listener(move |p, _, _, cx| {
+                            p.tab = i;
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let page = ui::page(("model-sync-page", self.tab), self.tab != 0)
             .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, vec![]))
-            // Publishing beside the runs, which take the rest of the window.
-            .child(ui::split(publishing, runs_section, window))
+            .child(tabs);
+        match self.tab {
+            1 => page.child(
+                ui::section(
+                    Some("Current local versions"),
+                    Some("Benchmark the local export before publishing."),
+                    vec![],
+                )
+                .children(
+                    [
+                        ("Card finder", self.current_extractor.clone(), events::BenchmarkModel::Finder),
+                        ("Card recognizer", self.current_artwork.clone(), events::BenchmarkModel::Recognizer),
+                        ("Set identifier", self.current_set.clone(), events::BenchmarkModel::Set),
+                    ]
+                    .into_iter()
+                    .map(|(label, version, kind)| {
+                        h_flex()
+                            .gap(px(10.))
+                            .py(px(12.))
+                            .border_b_1()
+                            .border_color(theme::hairline())
+                            .child(ui::heading(label, 16.).w(px(160.)))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(ui::muted(
+                                        version
+                                            .as_deref()
+                                            .map(ui::run_time)
+                                            .unwrap_or_else(|| "No model on this PC".into()),
+                                    ))
+                                    .children(version.clone().map(|v| ui::dim(v).truncate())),
+                            )
+                            .child(ui::benchmark_button(kind, version))
+                    }),
+                ),
+            ),
+            2 => page.child(publishing),
+            _ => page.child(runs_section.flex_1()).when_some(self.selected(), |el, selected| {
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(ui::dim(format!("Selected  ·  {}", selected.run.model_version)))
+                        .when(!selected.current, |el| {
+                            el.child(
+                                ui::secondary_button("delete-run", "Delete from all PCs…", Some(IconName::Trash))
+                                    .danger()
+                                    .disabled(!self.can_delete_run())
+                                    .on_click(cx.listener(|page, _, _, cx| page.delete_run(cx))),
+                            )
+                        }),
+                )
+            }),
+        }
     }
 }
 
@@ -691,23 +840,6 @@ fn redact(error: &anyhow::Error, services: &Services) -> String {
         }
     }
     message
-}
-
-const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-
-// Versions are `<kind>-run-<UTC timestamp>`: the date it was trained on.
-fn trained_on(version: &str) -> String {
-    let date = version.find("-run-").map(|at| &version[at + 5..]).filter(|date| {
-        date.len() > 8 && date.as_bytes()[..8].iter().all(u8::is_ascii_digit) && date.as_bytes()[8] == b'T'
-    });
-    let Some(date) = date else {
-        return version.to_string();
-    };
-    let month = date[4..6].parse::<usize>().ok().and_then(|month| MONTHS.get(month.wrapping_sub(1)));
-    match month {
-        Some(month) => format!("trained {} {month} {}", date[6..8].trim_start_matches('0'), &date[..4]),
-        None => version.to_string(),
-    }
 }
 
 /// C#'s N1.

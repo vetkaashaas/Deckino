@@ -24,26 +24,27 @@ use deckino_core::collector_ocr;
 use deckino_core::n0;
 use deckino_core::services::Services;
 use deckino_core::set_suggestions::SetSuggestion;
-use tokio_util::sync::CancellationToken;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use tokio_util::sync::CancellationToken;
 
 use crate::pages::card_identification::recognition_badge;
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
-const DISPLAY_NAME: &str = "Set Annotation";
+const DISPLAY_NAME: &str = "Identify set";
 const CROP_WIDTH: f32 = 340.;
 const CROP_HEIGHT: f32 = 476.;
 const MAX_ZOOM: f32 = 24.;
 /// The set model's confidence it counts as sure (its evaluation's "confident" share); below it OCR may pick instead.
 const CONFIDENT: f64 = 0.9;
 
-pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
-    let page = cx.new(|cx| SetAnnotationPage::new(services.clone(), cx));
+pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> PageEntry {
+    let page = cx.new(|cx| SetAnnotationPage::new(services.clone(), window, cx));
     let (opened, left) = (page.clone(), page.clone());
     PageEntry {
         key: "setAnnotation",
@@ -145,7 +146,8 @@ impl OcrRead {
             .candidates
             .iter()
             .map(|candidate| {
-                let score = collector_ocr::collector_line_score(&text, &candidate.set_code, &candidate.collector_number);
+                let score =
+                    collector_ocr::collector_line_score(&text, &candidate.set_code, &candidate.collector_number);
                 (candidate.printing_id.clone(), score)
             })
             .collect();
@@ -191,11 +193,17 @@ struct Scan {
 }
 
 struct SetAnnotationPage {
+    search: Entity<InputState>,
+    _search_subscription: Subscription,
+    reset_search: bool,
+    detail: usize,
+    crop_width: f32,
     services: Arc<Services>,
     focus: FocusHandle,
     queue: Vec<Rc<QueueItem>>,
     current: Option<Rc<QueueItem>>,
     crop: Option<Arc<RenderImage>>,
+    crop_failed: bool,
     /// The mouse wheel zooms the photo around the pointer: how far, and the zoomed image's top-left offset (px).
     zoom: f32,
     zoom_offset: Point<f32>,
@@ -206,6 +214,7 @@ struct SetAnnotationPage {
     selected: Option<String>,
     /// The model's confidence (or the OCR's match, 0-1) per printing for the photo on screen.
     confidences: HashMap<String, f64>,
+    scores_from_ocr: bool,
     suggest_by: SuggestBy,
     /// Who suggested the printing on screen, and what OCR read: the info bar's last line.
     suggestion_note: String,
@@ -231,19 +240,33 @@ struct SetAnnotationPage {
 }
 
 impl SetAnnotationPage {
-    fn new(services: Arc<Services>, cx: &mut Context<Self>) -> Self {
+    fn new(services: Arc<Services>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter by set, code or number").clean_on_escape());
+        let subscription = cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         Self {
+            search,
+            _search_subscription: subscription,
+            reset_search: false,
+            detail: 0,
+            crop_width: CROP_WIDTH,
             services,
             focus: cx.focus_handle(),
             queue: Vec::new(),
             current: None,
             crop: None,
+            crop_failed: false,
             zoom: 1.,
             zoom_offset: point(0., 0.),
             crop_bounds: Rc::new(Cell::new(Bounds::default())),
             pan_from: None,
             selected: None,
             confidences: HashMap::new(),
+            scores_from_ocr: false,
             suggest_by: SuggestBy::Model,
             suggestion_note: String::new(),
             top_confidence: HashMap::new(),
@@ -289,11 +312,13 @@ impl SetAnnotationPage {
                         let first = page.queue.iter().find(|item| !page.skipped.contains(&item.photo.image_path));
                         page.show(first.or(page.queue.first()).cloned(), cx);
                         let mut notes = vec![match page.shown {
+                            Shown::Saved if page.queue.len() == 1 => "1 saved photo to check again".to_owned(),
                             Shown::Saved => format!("{} saved photos to check again", n0(page.queue.len())),
-                            _ => format!("{} photos to pick a printing for", n0(page.queue.len())),
+                            _ if page.queue.len() == 1 => "1 photo in queue".to_owned(),
+                            _ => format!("{} photos in queue", n0(page.queue.len())),
                         }];
                         if scan.auto_set > 0 {
-                            notes.push(format!("{} set straight away (one printing of their art)", n0(scan.auto_set)));
+                            notes.push(format!("{} saved automatically from unique artwork", n0(scan.auto_set)));
                         }
                         if scan.auto_waiting > 0 {
                             notes.push(format!(
@@ -308,10 +333,7 @@ impl SetAnnotationPage {
                             ));
                         }
                         if scan.not_ready > 0 {
-                            notes.push(format!(
-                                "{} need drawn corners or a printing on Identify Card first",
-                                n0(scan.not_ready)
-                            ));
+                            notes.push(format!("{} need corners or card details", n0(scan.not_ready)));
                         }
                         page.status = format!("{}.", notes.join("; "));
                         if page.order == QueueOrder::Weakest {
@@ -351,7 +373,8 @@ impl SetAnnotationPage {
             return;
         }
         if order == QueueOrder::Weakest && self.model().is_none() {
-            self.status = "Weakest first needs a set model: train one on Set Identifier or pull one on Model Sync.".into();
+            self.status =
+                "Weakest first needs a set model: train one on Set Identifier or pull one on Model Sync.".into();
             cx.notify();
             return;
         }
@@ -365,8 +388,12 @@ impl SetAnnotationPage {
 
     /// Asks the set model about every photo not scored yet, then puts the weakest first.
     fn score_queue(&mut self, cx: &mut Context<Self>) {
-        let pending: Vec<Rc<QueueItem>> =
-            self.queue.iter().filter(|item| !self.top_confidence.contains_key(&item.photo.image_path)).cloned().collect();
+        let pending: Vec<Rc<QueueItem>> = self
+            .queue
+            .iter()
+            .filter(|item| !self.top_confidence.contains_key(&item.photo.image_path))
+            .cloned()
+            .collect();
         if !self.visible {
             return;
         }
@@ -427,7 +454,10 @@ impl SetAnnotationPage {
                 page.status = match result {
                     Ok(()) if cancel.is_cancelled() => "Scoring paused: it goes on when you come back.".into(),
                     Ok(()) if failed > 0 => {
-                        format!("Weakest guesses first; the set model could not rank {} photos (they're last).", n0(failed))
+                        format!(
+                            "Weakest guesses first; the set model could not rank {} photos (they're last).",
+                            n0(failed)
+                        )
                     }
                     Ok(()) => "Weakest guesses first.".into(),
                     Err(error) => format!("Scoring stopped: {error:#}"),
@@ -494,9 +524,12 @@ impl SetAnnotationPage {
         self.generation += 1;
         let generation = self.generation;
         images::release(self.crop.take(), cx);
+        self.crop_failed = false;
         (self.zoom, self.zoom_offset) = (1., point(0., 0.));
         self.confidences.clear();
+        self.scores_from_ocr = false;
         self.picked_by_hand = false;
+        self.reset_search = true;
         self.current = item.clone();
         let Some(item) = item else {
             self.selected = None;
@@ -506,7 +539,7 @@ impl SetAnnotationPage {
         self.suggestion_note = match (self.suggest_by, self.model()) {
             (SuggestBy::Capture, _) => "The capture's printing is preselected".into(),
             (SuggestBy::Ocr, _) => "Reading the collector line…".into(),
-            (SuggestBy::Model, Some(model)) => format!("Set model {model}"),
+            (SuggestBy::Model, Some(model)) => format!("Checking set · {model}"),
             (SuggestBy::Model, None) => "No set model yet: OCR only".into(),
         };
         // Until a suggester answers: the printing saved on Identify Card.
@@ -524,9 +557,8 @@ impl SetAnnotationPage {
         let crop = rt::spawn(async move {
             tokio::task::spawn_blocking(move || {
                 let photo = deckino_core::camera_annotation_store::decode_photo(&path)?.to_rgba8();
-                let read = suggesting.then(|| collector_ocr::read_collector_line(&photo, &corners));
-                // Full resolution: zoomed in, the set symbol stays sharp.
-                anyhow::Ok((CardGeometryService::create_full_perspective_crop(&photo, &corners, 2400)?, read))
+                let preview = CardGeometryService::create_full_perspective_crop(&photo, &corners, 2400)?;
+                anyhow::Ok((preview, photo, corners))
             })
             .await?
         });
@@ -536,14 +568,53 @@ impl SetAnnotationPage {
             rt::spawn(async move { services.set_suggestions.suggest(&path, &corners, &ids).await })
         });
         cx.spawn(async move |this, cx| {
-            let (crop, read) = match crop.await {
-                Ok((crop, read)) => (Some(images::from_rgba(crop)), read),
-                Err(error) => (None, Some(Err(error))),
+            // Show the photo even while the OCR engine is warming up.
+            let (preview, photo, corners) = match crop.await {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = this.update(cx, |page, cx| {
+                        if page.generation == generation {
+                            page.crop_failed = true;
+                            page.status = format!("Could not load photo · {error:#}");
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            if !matches!(
+                this.update(cx, |page, cx| {
+                    if page.generation != generation {
+                        return false;
+                    }
+                    page.crop = Some(images::from_rgba(preview));
+                    cx.notify();
+                    true
+                }),
+                Ok(true)
+            ) {
+                return;
+            }
+            let read = if suggesting {
+                Some(
+                    rt::spawn(async move {
+                        tokio::task::spawn_blocking(move || collector_ocr::read_collector_line(&photo, &corners))
+                            .await?
+                    })
+                    .await,
+                )
+            } else {
+                None
             };
             let ocr = match read {
                 Some(Ok(text)) => Some(OcrRead::new(&item, text)),
                 Some(Err(error)) => {
-                    let _ = this.update(cx, |page, _| page.status = format!("OCR could not read this photo: {error:#}"));
+                    let _ = this.update(cx, |page, cx| {
+                        if page.generation == generation {
+                            page.status = format!("Could not read collector number · {error:#}");
+                            cx.notify();
+                        }
+                    });
                     None
                 }
                 None => None,
@@ -552,12 +623,17 @@ impl SetAnnotationPage {
                 if page.generation != generation {
                     return false;
                 }
-                page.crop = crop;
                 cx.notify();
                 match (page.suggest_by, &ocr) {
                     (SuggestBy::Capture, _) => false,
                     (SuggestBy::Ocr, Some(read)) if read.pick.is_some() => {
-                        page.apply(&item, read.scores.clone(), read.pick.clone(), format!("OCR read {}", read.quoted()));
+                        page.scores_from_ocr = true;
+                        page.apply(
+                            &item,
+                            read.scores.clone(),
+                            read.pick.clone(),
+                            format!("OCR read {}", read.quoted()),
+                        );
                         false
                     }
                     _ => true,
@@ -590,7 +666,8 @@ impl SetAnnotationPage {
         if let Some(top) = top {
             self.top_confidence.insert(item.photo.image_path.clone(), top);
         }
-        let read = ocr.as_ref().map_or_else(|| "OCR read nothing".to_string(), |read| format!("OCR read {}", read.quoted()));
+        let read =
+            ocr.as_ref().map_or_else(|| "OCR read nothing".to_string(), |read| format!("OCR read {}", read.quoted()));
         let ocr_pick = ocr.filter(|read| read.pick.is_some());
         match (self.suggest_by, model, ocr_pick) {
             (SuggestBy::Ocr, Some(Ok(suggestion)), _) => {
@@ -602,8 +679,18 @@ impl SetAnnotationPage {
                 self.apply_suggestion(item, suggestion, note)
             }
             (SuggestBy::Model, _, Some(read)) => {
-                let unsure = top.map_or_else(|| "No set model answer".to_string(), |top| format!("Set model unsure ({:.0}%)", top * 100.));
+                let unsure = top.map_or_else(
+                    || "No set model answer".to_string(),
+                    |top| {
+                        if top < CONFIDENT && top * 100. >= CONFIDENT * 100. - 0.005 {
+                            "Set model unsure (<90%)".into()
+                        } else {
+                            format!("Set model unsure ({:.2}%)", top * 100.)
+                        }
+                    },
+                );
                 let note = format!("{unsure}: OCR read {}", read.quoted());
+                self.scores_from_ocr = true;
                 self.apply(item, read.scores, read.pick, note)
             }
             (SuggestBy::Model, Some(Ok(suggestion)), None) => {
@@ -619,9 +706,13 @@ impl SetAnnotationPage {
     }
 
     fn apply_suggestion(&mut self, item: &QueueItem, suggestion: SetSuggestion, note: String) {
-        let confidences =
-            suggestion.candidates.iter().map(|candidate| (candidate.printing_id.clone(), candidate.confidence)).collect();
+        let confidences = suggestion
+            .candidates
+            .iter()
+            .map(|candidate| (candidate.printing_id.clone(), candidate.confidence))
+            .collect();
         let best = suggestion.candidates.first().map(|best| best.printing_id.clone());
+        self.scores_from_ocr = false;
         self.apply(item, confidences, best, note);
     }
 
@@ -664,8 +755,8 @@ impl SetAnnotationPage {
         let scale = zoom / self.zoom;
         let place = |offset: f32, at: f32, size: f32| ((offset + at) * scale - at).clamp(0., size * (zoom - 1.));
         self.zoom_offset = point(
-            place(self.zoom_offset.x, pointer.x, CROP_WIDTH),
-            place(self.zoom_offset.y, pointer.y, CROP_HEIGHT),
+            place(self.zoom_offset.x, pointer.x, self.crop_width),
+            place(self.zoom_offset.y, pointer.y, self.crop_width * CROP_HEIGHT / CROP_WIDTH),
         );
         self.zoom = zoom;
         cx.stop_propagation();
@@ -682,8 +773,10 @@ impl SetAnnotationPage {
         self.pan_from = Some(event.position);
         let zoom = self.zoom;
         let clamp = |value: f32, size: f32| value.clamp(0., size * (zoom - 1.));
-        self.zoom_offset =
-            point(clamp(self.zoom_offset.x - dx, CROP_WIDTH), clamp(self.zoom_offset.y - dy, CROP_HEIGHT));
+        self.zoom_offset = point(
+            clamp(self.zoom_offset.x - dx, self.crop_width),
+            clamp(self.zoom_offset.y - dy, self.crop_width * CROP_HEIGHT / CROP_WIDTH),
+        );
         cx.notify();
     }
 
@@ -695,6 +788,14 @@ impl SetAnnotationPage {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if let Some(printing_id) = self.selected.clone() {
+            let query = self.search.read(cx).value().trim().to_lowercase();
+            if !self.current.as_ref().is_some_and(|item| {
+                item.candidates
+                    .iter()
+                    .any(|p| p.printing_id.eq_ignore_ascii_case(&printing_id) && matches_printing(p, &query))
+            }) {
+                return;
+            }
             self.write_label(Label::Printing(printing_id), cx);
         }
     }
@@ -800,6 +901,12 @@ impl SetAnnotationPage {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).focus_handle(cx).is_focused(window) {
+            if event.keystroke.key == "escape" {
+                self.focus.focus(window, cx);
+            }
+            return;
+        }
         if !self.focus.is_focused(window) || event.is_held {
             return;
         }
@@ -812,7 +919,12 @@ impl SetAnnotationPage {
             "left" => self.move_by(-1, cx),
             digit if digit.len() == 1 && ("1"..="9").contains(&digit) => {
                 let index = digit.parse::<usize>().unwrap_or(1) - 1;
-                let Some(printing) = self.current.as_ref().and_then(|item| item.candidates.get(index)) else { return };
+                let query = self.search.read(cx).value().trim().to_lowercase();
+                let Some(printing) =
+                    self.current.as_ref().and_then(|item| matching_printings(item, &query).get(index).copied())
+                else {
+                    return;
+                };
                 let id = printing.printing_id.clone();
                 self.pick(id, cx);
             }
@@ -821,13 +933,19 @@ impl SetAnnotationPage {
         cx.stop_propagation();
     }
 
-    fn candidate_tile(&self, index: usize, printing: &CataloguePrinting, cx: &mut Context<Self>) -> AnyElement {
+    fn score_for(&self, printing: &CataloguePrinting) -> Option<f64> {
+        self.confidences.iter().find(|(id, _)| id.eq_ignore_ascii_case(&printing.printing_id)).map(|(_, score)| *score)
+    }
+
+    fn candidate_tile(
+        &self,
+        index: usize,
+        printing: &CataloguePrinting,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selected = self.selected.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&printing.printing_id));
-        let confidence = self
-            .confidences
-            .iter()
-            .find(|(id, _)| id.eq_ignore_ascii_case(&printing.printing_id))
-            .map(|(_, confidence)| *confidence);
+        let confidence = self.score_for(printing);
         let saved = self.current.as_ref().and_then(|item| item.identity.printing_id.as_deref());
         let saved = saved.is_some_and(|id| id.eq_ignore_ascii_case(&printing.printing_id));
         // The pick saved earlier (Re-check saved, All): to compare with what the model suggests now.
@@ -835,7 +953,7 @@ impl SetAnnotationPage {
         let id = printing.printing_id.clone();
         v_flex()
             .id(("set-candidate", index))
-            .w(px(168.))
+            .w(px(if compact { 142. } else { 168. }))
             .gap(px(4.))
             .p(px(4.))
             .rounded(px(10.))
@@ -851,24 +969,33 @@ impl SetAnnotationPage {
             .on_click(cx.listener(move |page, _, _, cx| page.pick(id.clone(), cx)))
             .child(
                 ui::image_well(printing.art_path.clone().map(ImageSource::from), &printing.set_code.to_uppercase())
-                    .h(px(224.))
+                    .h(px(if compact { 180. } else { 224. }))
                     .when(reviewed, |el| {
-                        el.child(div().absolute().top(px(8.)).left(px(8.)).child(ui::status_pill(ui::Tone::Success, "Saved")))
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(8.))
+                                .left(px(8.))
+                                .child(ui::status_pill(ui::Tone::Success, "Saved")),
+                        )
                     }),
             )
             // Scryfall's set symbol, big: printings of one artwork often differ only there.
             .child(
                 h_flex()
-                    .h(px(72.))
+                    .h(px(if compact { 48. } else { 72. }))
                     .justify_center()
                     .items_center()
                     .rounded(px(10.))
                     .bg(theme::color_alpha(0x00000059))
                     .map(|el| match &printing.symbol_path {
                         Some(path) => el.child(
-                            svg().external_path(path.to_string_lossy().into_owned()).size(px(56.)).text_color(theme::text()),
+                            svg()
+                                .external_path(path.to_string_lossy().into_owned())
+                                .size(px(if compact { 36. } else { 56. }))
+                                .text_color(theme::text()),
                         ),
-                        None => el.child(ui::dim("No symbol: run Scryfall Sync")),
+                        None => el.child(ui::dim("Symbol missing")),
                     }),
             )
             .child(
@@ -883,18 +1010,19 @@ impl SetAnnotationPage {
                     .justify_between()
                     .gap(px(6.))
                     .child(
-                        div()
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(11.))
-                            .text_color(theme::text_muted())
-                            .child(format!(
+                        div().font_family(theme::MONO_FONT).text_size(px(11.)).text_color(theme::text_muted()).child(
+                            format!(
                                 "{}{} · #{}",
                                 if index < 9 { format!("{} · ", index + 1) } else { String::new() },
                                 printing.set_code.to_uppercase(),
                                 printing.collector_number
-                            )),
+                            ),
+                        ),
                     )
                     .child(div().text_size(px(11.)).text_color(theme::text_dim()).child(match confidence {
+                        Some(confidence) if (CONFIDENT - 0.005..CONFIDENT).contains(&confidence) => {
+                            format!("<{:.0}%", CONFIDENT * 100.)
+                        }
                         Some(confidence) => format!("{:.0}%", confidence * 100.),
                         None if saved => "saved".into(),
                         None => String::new(),
@@ -912,35 +1040,37 @@ async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result
         bail!("Every paper printing isn't on this PC yet: run Scryfall Sync first.");
     }
     let store: Arc<CameraAnnotationStore> = services.photo_store(benchmark).clone();
-    let photos = tokio::task::spawn_blocking(move || -> Result<Vec<(CameraPhoto, CardIdentity, Option<Vec<NormalizedPoint>>)>> {
-        let (photos, _) = store.scan_photos()?;
-        Ok(photos
-            .into_iter()
-            .filter_map(|photo| {
-                let identity = store.try_load_identity(&photo.image_path)?;
-                let labelled = (identity.status == CardIdentityStatus::CONFIRMED
-                    || identity.status == CardIdentityStatus::CORRECTED)
-                    && identity.oracle_id.is_some();
-                let done = identity.printing_reviewed_utc.is_some()
-                    || identity.printing_unreadable_utc.is_some()
-                    || identity.printing_proxy_utc.is_some();
-                let wanted = match shown {
-                    Shown::ToDo => !done,
-                    Shown::All => true,
-                    Shown::Saved => done,
-                };
-                if !labelled || !wanted {
-                    return None;
-                }
-                let annotation = photo.is_annotated.then(|| store.try_load(&photo.annotation_path)).flatten();
-                let corners = annotation
-                    .filter(|annotation| annotation.card_present)
-                    .map(|annotation| annotation.points().into_iter().flatten().collect::<Vec<_>>())
-                    .filter(|corners| corners.len() == 4);
-                Some((photo, identity, corners))
-            })
-            .collect())
-    })
+    let photos = tokio::task::spawn_blocking(
+        move || -> Result<Vec<(CameraPhoto, CardIdentity, Option<Vec<NormalizedPoint>>)>> {
+            let (photos, _) = store.scan_photos()?;
+            Ok(photos
+                .into_iter()
+                .filter_map(|photo| {
+                    let identity = store.try_load_identity(&photo.image_path)?;
+                    let labelled = (identity.status == CardIdentityStatus::CONFIRMED
+                        || identity.status == CardIdentityStatus::CORRECTED)
+                        && identity.oracle_id.is_some();
+                    let done = identity.printing_reviewed_utc.is_some()
+                        || identity.printing_unreadable_utc.is_some()
+                        || identity.printing_proxy_utc.is_some();
+                    let wanted = match shown {
+                        Shown::ToDo => !done,
+                        Shown::All => true,
+                        Shown::Saved => done,
+                    };
+                    if !labelled || !wanted {
+                        return None;
+                    }
+                    let annotation = photo.is_annotated.then(|| store.try_load(&photo.annotation_path)).flatten();
+                    let corners = annotation
+                        .filter(|annotation| annotation.card_present)
+                        .map(|annotation| annotation.points().into_iter().flatten().collect::<Vec<_>>())
+                        .filter(|corners| corners.len() == 4);
+                    Some((photo, identity, corners))
+                })
+                .collect())
+        },
+    )
     .await??;
 
     let (mut queue, mut single, mut not_ready, mut unknown_printing) = (Vec::new(), Vec::new(), 0, 0);
@@ -1005,7 +1135,18 @@ fn candidate_ids(item: &QueueItem) -> Vec<String> {
 }
 
 impl Render for SetAnnotationPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.reset_search) {
+            self.search.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        let compact = window.viewport_size().height < px(800.) || window.viewport_size().width < px(1250.);
+        let width = if compact { 210. } else { CROP_WIDTH };
+        if self.crop_width != width {
+            let scale = width / self.crop_width;
+            self.zoom_offset = point(self.zoom_offset.x * scale, self.zoom_offset.y * scale);
+            self.crop_width = width;
+        }
+        let height = width * CROP_HEIGHT / CROP_WIDTH;
         let (benchmark, shown) = (self.benchmark, self.shown);
         let segmented = |choices: Vec<(&'static str, bool, bool, Shown)>, cx: &mut Context<Self>| {
             ui::segmented(
@@ -1015,9 +1156,11 @@ impl Render for SetAnnotationPage {
                         (
                             label,
                             active,
-                            cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                page.set_library(benchmark, shown, cx)
-                            }),
+                            cx.listener(
+                                move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                    page.set_library(benchmark, shown, cx)
+                                },
+                            ),
                         )
                     })
                     .collect(),
@@ -1025,42 +1168,48 @@ impl Render for SetAnnotationPage {
             .mr(px(8.))
             .into_any_element()
         };
-        let library = segmented(
-            vec![("Training", !benchmark, false, shown), ("Benchmark", benchmark, true, shown)],
-            cx,
-        );
+        let library =
+            segmented(vec![("Training", !benchmark, false, shown), ("Benchmark", benchmark, true, shown)], cx);
         let done = segmented(
-            vec![("To do", shown == Shown::ToDo, benchmark, Shown::ToDo), ("All", shown == Shown::All, benchmark, Shown::All)],
+            vec![
+                ("To do", shown == Shown::ToDo, benchmark, Shown::ToDo),
+                ("All", shown == Shown::All, benchmark, Shown::All),
+            ],
             cx,
         );
         let order = ui::segmented(
-            [("Largest card", QueueOrder::Largest), ("Newest", QueueOrder::Newest), ("Oldest", QueueOrder::Oldest), ("Weakest first", QueueOrder::Weakest)]
-                .into_iter()
-                .map(|(label, order)| {
-                    (
-                        label,
-                        order == self.order,
-                        cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                            page.set_order(order, cx)
-                        }),
-                    )
-                })
-                .collect(),
+            [
+                ("Largest", QueueOrder::Largest),
+                ("Newest", QueueOrder::Newest),
+                ("Oldest", QueueOrder::Oldest),
+                ("Weakest first", QueueOrder::Weakest),
+            ]
+            .into_iter()
+            .map(|(label, order)| {
+                (
+                    label,
+                    order == self.order,
+                    cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                        page.set_order(order, cx)
+                    }),
+                )
+            })
+            .collect(),
         )
         .mr(px(8.))
         .into_any_element();
-        let refresh = ui::secondary_button("set-refresh", "Refresh queue", Some(IconName::RefreshCw))
+        let refresh = ui::icon_button("set-refresh", IconName::RefreshCw, "Refresh queue")
             .disabled(self.is_busy)
             .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
             .into_any_element();
         // Back out with To do or All.
-        let recheck = ui::secondary_button("set-recheck", "Re-check saved", Some(IconName::ListChecks))
+        let recheck = ui::secondary_button("set-recheck", "Review saved", Some(IconName::ListChecks))
             .disabled(self.is_busy || shown == Shown::Saved)
             .on_click(cx.listener(move |page, _, _, cx| page.set_library(benchmark, Shown::Saved, cx)))
             .into_any_element();
         let header = ui::page_header(
             DISPLAY_NAME,
-            "Pick the exact printing of each identified photo, among the printings that share its artwork.",
+            if compact { "" } else { "Single-printing artwork is saved automatically." },
             None,
             vec![library, done, order, refresh, recheck],
         );
@@ -1068,17 +1217,26 @@ impl Render for SetAnnotationPage {
         let current = self.current.clone();
         let info = h_flex()
             .flex_none()
-            .gap(px(18.))
-            .py(px(10.))
-            .px(px(16.))
-            .rounded(px(14.))
+            .flex_wrap()
+            .gap_x(px(14.))
+            .gap_y(px(4.))
+            .py(px(8.))
+            .px(px(12.))
+            .rounded(px(10.))
             .bg(theme::glass())
             .border_1()
             .border_color(theme::hairline())
             .child(ui::file_name_link(
-                current.as_ref().map_or_else(|| "No photos to annotate".into(), |item| {
-                    item.photo.image_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
-                }),
+                current.as_ref().map_or_else(
+                    || if self.is_busy { "Loading photos…".into() } else { "No photos to annotate".into() },
+                    |item| {
+                        item.photo
+                            .image_path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    },
+                ),
                 current.as_ref().map(|item| item.photo.image_path.clone()),
             ))
             // How the card was found: OCR and the artwork model name the card, never its printing.
@@ -1089,55 +1247,81 @@ impl Render for SetAnnotationPage {
                     .as_deref()
                     .filter(|_| identity.recognition_method.as_deref().is_some_and(|method| method.starts_with("ocr")))
                     .map(|text| format!("title \"{text}\""));
-                let corrected = (identity.status == CardIdentityStatus::CORRECTED).then(|| "card corrected by hand".to_string());
+                let corrected =
+                    (identity.status == CardIdentityStatus::CORRECTED).then(|| "card corrected by hand".to_string());
                 let notes = [title, corrected].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 el.child(recognition_badge(Some(identity))).when(!notes.is_empty(), |el| el.child(ui::dim(notes)))
             })
-            .child(ui::muted(self.status.clone()).flex_1().min_w_0().truncate())
-            .when_some(current.as_ref(), |el, item| el.child(ui::dim(format!("Card {:.0} px wide", item.card_width))))
-            .child(ui::dim(self.suggestion_note.clone()));
+            .child(ui::muted(self.status.clone()).flex_1().min_w(px(255.)).whitespace_normal())
+            .when(!compact, |el| {
+                el.when_some(current.as_ref(), |el, item| {
+                    el.child(ui::dim(format!("Card {:.0} px wide", item.card_width)))
+                })
+            })
+            .child(ui::dim(self.suggestion_note.clone()).max_w(px(320.)).whitespace_normal());
 
         let bounds = self.crop_bounds.clone();
         let (zoom, offset) = (self.zoom, self.zoom_offset);
-        let crop = ui::image_well(None, if self.crop.is_some() { "" } else { "The photo's card shows here" })
-            .id("set-photo")
-            .w(px(CROP_WIDTH))
-            .h(px(CROP_HEIGHT))
-            .flex_none()
-            .child(canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {}).absolute().size_full())
-            .when_some(self.crop.clone(), |el, image| {
-                el.child(
-                    img(image)
-                        .absolute()
-                        .left(px(-offset.x))
-                        .top(px(-offset.y))
-                        .w(px(CROP_WIDTH * zoom))
-                        .h(px(CROP_HEIGHT * zoom))
-                        .object_fit(ObjectFit::Contain),
-                )
-            })
-            .on_scroll(cx.listener(|page, event: &ScrollEvent, _, cx| page.zoom_at(event, cx)))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|page, event: &MouseDownEvent, _, _| page.pan_from = Some(event.position)),
+        let crop = ui::image_well(
+            None,
+            if self.crop.is_some() {
+                ""
+            } else {
+                if self.crop_failed { "Photo unavailable" } else { "Preparing card…" }
+            },
+        )
+        .id("set-photo")
+        .w(px(width))
+        .h(px(height))
+        .flex_none()
+        .child(canvas(move |area, _, _| bounds.set(area), |_, _, _, _| {}).absolute().size_full())
+        .when_some(self.crop.clone(), |el, image| {
+            el.child(
+                img(image)
+                    .absolute()
+                    .left(px(-offset.x))
+                    .top(px(-offset.y))
+                    .w(px(width * zoom))
+                    .h(px(height * zoom))
+                    .object_fit(ObjectFit::Contain),
             )
-            .on_mouse_move(cx.listener(|page, event: &MouseMoveEvent, _, cx| page.pan_to(event, cx)))
-            .on_mouse_up(MouseButton::Right, cx.listener(|page, _: &MouseUpEvent, _, _| page.pan_from = None))
-            .on_mouse_up_out(MouseButton::Right, cx.listener(|page, _: &MouseUpEvent, _, _| page.pan_from = None))
-            .when(self.zoom > 1., |el| el.cursor(CursorStyle::OpenHand));
+        })
+        .on_scroll(cx.listener(|page, event: &ScrollEvent, _, cx| page.zoom_at(event, cx)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|page, event: &MouseDownEvent, _, _| page.pan_from = Some(event.position)),
+        )
+        .on_mouse_move(cx.listener(|page, event: &MouseMoveEvent, _, cx| page.pan_to(event, cx)))
+        .on_mouse_up(MouseButton::Right, cx.listener(|page, _: &MouseUpEvent, _, _| page.pan_from = None))
+        .on_mouse_up_out(MouseButton::Right, cx.listener(|page, _: &MouseUpEvent, _, _| page.pan_from = None))
+        .when(self.zoom > 1., |el| el.cursor(CursorStyle::OpenHand));
+        let query = self.search.read(cx).value().trim().to_lowercase();
         let tiles: Vec<AnyElement> = current
             .as_ref()
             .map(|item| {
-                item.candidates.iter().enumerate().map(|(index, printing)| self.candidate_tile(index, printing, cx)).collect()
+                matching_printings(item, &query)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, printing)| self.candidate_tile(index, printing, compact, cx))
+                    .collect()
             })
             .unwrap_or_default();
+        let selected = current.as_ref().and_then(|item| {
+            item.candidates
+                .iter()
+                .find(|p| self.selected.as_ref().is_some_and(|id| p.printing_id.eq_ignore_ascii_case(id)))
+        });
+        let name = selected
+            .map(|p| format!("{} #{}", p.set_code.to_uppercase(), p.collector_number))
+            .unwrap_or_else(|| "printing".to_owned());
         let actions = h_flex()
+            .flex_wrap()
             .flex_none()
             .gap(px(8.))
             .child(
-                ui::primary_button("set-save", "Save printing", Some(IconName::Check))
+                ui::primary_button("set-save", format!("Save {name}"), Some(IconName::Check))
                     .tooltip("Enter")
-                    .disabled(self.is_busy || self.selected.is_none() || current.is_none())
+                    .disabled(self.is_busy || !selected.is_some_and(|p| matches_printing(p, &query)))
                     .on_click(cx.listener(|page, _, _, cx| page.save(cx))),
             )
             .child(
@@ -1177,19 +1361,89 @@ impl Render for SetAnnotationPage {
                             ))
                         })
                     })
-            })
-            .child(ui::dim("1–9 picks a printing, Enter saves, X can't tell, ← → move, the mouse wheel zooms the photo and a right-drag moves it"));
+            });
         // The buttons stay put; only the printings scroll.
+        let tabs = ui::segmented(
+            ["Full card", "Symbol", "Collector number"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    (
+                        label,
+                        self.detail == i,
+                        cx.listener(move |p, _, _, cx| {
+                            p.detail = i;
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let comparison = h_flex()
+            .gap(px(12.))
+            .flex_none()
+            .child(detail_crop("Photo", self.crop.clone().map(ImageSource::Render), self.detail, !self.crop_failed))
+            .child(detail_crop(
+                &name,
+                selected.and_then(|p| p.art_path.clone()).map(ImageSource::from),
+                self.detail,
+                false,
+            ));
+        let matches = tiles.len();
+        let hint = if matches == 0 {
+            "No printings match. Clear the filter or try another set code.".into()
+        } else if selected.is_some_and(|p| !matches_printing(p, &query)) {
+            "Selected printing is hidden. Choose a visible printing to save.".into()
+        } else {
+            format!(
+                "{matches} {}  ·  1–9 select  ·  Enter save  ·  X can’t tell  ·  P proxy  ·  Left / Right to move",
+                if matches == 1 { "match" } else { "matches" }
+            )
+        };
         let candidates = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .min_h_0()
-            .gap(px(12.))
+            .gap(px(8.))
             .child(actions)
             .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(tabs)
+                    .child(div().flex_1().min_w(px(154.)).child(Input::new(&self.search).cleanable(true))),
+            )
+            .when_some(selected, |el, printing| {
+                let caption = match self.score_for(printing) {
+                    Some(score) if self.scores_from_ocr => format!("OCR match {:.1}%", score * 100.),
+                    Some(score) if score < CONFIDENT && score * 100. >= CONFIDENT * 100. - 0.005 => {
+                        "Model confidence <90%".to_owned()
+                    }
+                    Some(score) => format!("Model confidence {:.2}%", score * 100.),
+                    None => "No score".to_owned(),
+                };
+                el.child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(8.))
+                        .child(
+                            ui::muted(format!(
+                                "Selected · {} · {name}",
+                                printing.set_name.as_deref().unwrap_or("Unknown set")
+                            ))
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(theme::text()),
+                        )
+                        .child(ui::dim(caption).flex_none()),
+                )
+            })
+            .when(self.detail != 0, |el| el.child(comparison))
+            .child(ui::dim(hint))
+            .child(
                 div()
-                    .id("set-candidates")
+                    .id(("set-candidates", self.generation as usize))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -1198,24 +1452,80 @@ impl Render for SetAnnotationPage {
 
         ui::page("set-annotation", false)
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|p, _: &MouseDownEvent, window, cx| p.focus.focus(window, cx)))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(header)
-            .child(info)
+            .when(current.is_some(), |el| el.child(info))
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .items_start()
                     .gap(px(16.))
-                    .child(crop)
+                    .when(current.is_some(), |el| {
+                        el.child(v_flex().gap(px(6.)).child(crop).child(ui::dim("Scroll to zoom · Right-drag to pan")))
+                    })
                     .when(current.is_none(), |el| {
+                        let el = el.justify_center();
                         el.child(ui::empty_state(
                             IconName::LibraryBig,
-                            "Nothing to annotate",
-                            Some("Identify photos on Identify Card and draw their corners first."),
+                            if self.is_busy {
+                                "Loading the queue…"
+                            } else if shown == Shown::Saved {
+                                "No saved choices in this view"
+                            } else {
+                                "No choices pending"
+                            },
+                            Some(&self.status),
                         ))
                     })
                     .when(current.is_some(), |el| el.child(candidates)),
             )
     }
+}
+
+// Tiles and numeric shortcuts must use the same stable ordering.
+fn matching_printings<'a>(item: &'a QueueItem, query: &str) -> Vec<&'a CataloguePrinting> {
+    let mut matches: Vec<_> = item.candidates.iter().filter(|p| matches_printing(p, query)).collect();
+    if !query.is_empty() {
+        matches.sort_by_key(|p| !query.split_whitespace().any(|word| p.set_code.eq_ignore_ascii_case(word)));
+    }
+    matches
+}
+
+fn matches_printing(p: &CataloguePrinting, query: &str) -> bool {
+    let label =
+        format!("{} {} {}", p.set_code, p.collector_number, p.set_name.as_deref().unwrap_or_default()).to_lowercase();
+    query.split_whitespace().all(|word| label.contains(word.trim_start_matches('#')))
+}
+
+/// Both views use the same normalized region. Full-card zoom stays independent.
+fn detail_crop(label: &str, source: Option<ImageSource>, detail: usize, loading: bool) -> Div {
+    let (x, y) = if detail == 1 { (0.87, 0.575) } else { (0.20, 0.938) };
+    let w = 600.;
+    let h = w * CROP_HEIGHT / CROP_WIDTH;
+    let left = if detail == 1 { x * w - 80. } else { 0. };
+    let top = y * h - 40.;
+    v_flex().flex_1().min_w_0().items_center().gap(px(4.)).child(ui::dim(label.to_owned())).child(
+        div()
+            .relative()
+            .w_full()
+            .max_w(if detail == 1 { px(158.) } else { px(280.) })
+            .h(px(80.))
+            .rounded(px(6.))
+            .overflow_hidden()
+            .bg(theme::surface())
+            .map(|well| match source {
+                Some(image) => well.child(
+                    img(image)
+                        .absolute()
+                        .w(px(w))
+                        .h(px(h))
+                        .left(px(-left))
+                        .top(px(-top))
+                        .object_fit(ObjectFit::Contain),
+                ),
+                None => well.child(ui::dim(if loading { "Preparing card…" } else { "Image unavailable" })),
+            }),
+    )
 }

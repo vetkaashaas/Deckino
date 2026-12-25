@@ -25,8 +25,16 @@ impl Dialog {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum BenchmarkModel {
+    Finder,
+    Recognizer,
+    Set,
+}
+
 #[derive(Default)]
 pub struct AppEvents {
+    pub benchmark_request: Option<(BenchmarkModel, Option<String>)>,
     pub dialogs: Vec<Dialog>,
     /// Toasts not shown yet; the shell takes them.
     pub toasts: Vec<(SharedString, Tone)>,

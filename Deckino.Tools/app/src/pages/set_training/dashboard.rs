@@ -78,7 +78,10 @@ impl SetTrainingPage {
         );
         let toolbar =
             h_flex().flex_none().justify_between().gap(px(6.)).child(tabs).when(self.panel != Panel::Activity, |el| {
-                el.child(
+                el.when(self.report_cancel.is_some() && self.report.is_some(), |el| {
+                    el.child(ui::dim("Refreshing · previous counts"))
+                })
+                .child(
                     ui::icon_button("set-data-refresh", IconName::RefreshCw, "Refresh training photos and coverage")
                         .disabled(self.report_cancel.is_some() || self.training)
                         .on_click(cx.listener(|page, _, _, cx| page.refresh_dashboard(cx))),
@@ -86,7 +89,8 @@ impl SetTrainingPage {
             });
         let panel = v_flex().flex_1().min_h_0().gap(px(12.)).child(toolbar);
         if self.panel == Panel::Activity {
-            return panel.child(self.log.clone());
+            let stages = self.snapshot.as_ref().map(|snapshot| super::to_stages(&snapshot.stages)).unwrap_or_default();
+            return panel.child(ui::job_detail("set-stages", &stages, self.log.clone()));
         }
         let mut body = v_flex()
             .id(if self.panel == Panel::Dataset { "set-overview" } else { "set-coverage" })
@@ -99,13 +103,8 @@ impl SetTrainingPage {
         }
         if self.training {
             body = body.child(ui::muted(format!("{} · Dataset refreshes when training ends.", self.status)));
-        } else if self.report_cancel.is_some() {
-            let message = if self.report.is_some() {
-                "Refreshing local photos… Showing the previous counts."
-            } else {
-                "Checking local photos, artwork and training eligibility…"
-            };
-            body = body.child(ui::muted(message));
+        } else if self.report_cancel.is_some() && self.report.is_none() {
+            body = body.child(ui::muted("Checking local photos, artwork and training eligibility…"));
         }
         if let Some(report) = &self.report {
             if report.missing > 0 {
@@ -131,6 +130,12 @@ impl SetTrainingPage {
         let matches: Vec<_> = report
             .coverage
             .iter()
+            .filter(|row| match self.coverage_filter {
+                1 => (1..5).contains(&row.photos),
+                2 => row.photos == 0,
+                3 => row.photos > 0,
+                _ => true,
+            })
             .filter(|row| row.name.to_lowercase().contains(&query) || row.code.to_lowercase().contains(&query))
             .collect();
         let pages = matches.len().div_ceil(PAGE_SIZE).max(1);
@@ -141,11 +146,32 @@ impl SetTrainingPage {
             vec![],
         )
         .gap(px(10.))
-        .child(ui::stats(vec![
-            tile("Sets represented", report.sets),
-            tile("Without photos", report.coverage.len().saturating_sub(report.sets)),
-            tile("With 1–4 photos", report.coverage.iter().filter(|s| (1..5).contains(&s.photos)).count()),
-        ]))
+        .child(
+            h_flex().flex_wrap().gap(px(6.)).children(
+                [
+                    ("All", report.coverage.len()),
+                    ("1–4 photos", report.coverage.iter().filter(|s| (1..5).contains(&s.photos)).count()),
+                    ("Missing", report.coverage.len().saturating_sub(report.sets)),
+                    ("Represented", report.sets),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (label, n))| {
+                    let label = format!("{label}  ·  {}", n0(n));
+                    let id = ("coverage-filter", i);
+                    let b = if self.coverage_filter == i {
+                        ui::primary_button(id, label, None)
+                    } else {
+                        ui::secondary_button(id, label, None)
+                    };
+                    b.on_click(cx.listener(move |p, _, _, cx| {
+                        p.coverage_filter = i;
+                        p.coverage_page = 1;
+                        cx.notify();
+                    }))
+                }),
+            ),
+        )
         .child(Input::new(&self.search).small().prefix(ui::icon(IconName::Search).small()))
         .child(
             h_flex()
@@ -278,33 +304,40 @@ fn overview(report: &SetDashboard) -> Div {
             tile("Unique cards", report.cards),
             tile("Unique sets", report.sets),
             tile("Unique printings", report.printings),
-            tile("Unique artworks", report.artworks),
-            tile("Pending set review", report.pending),
-            tile("Can’t tell", report.unreadable),
-            tile("Proxies", report.proxy),
+
         ]))
         .child(ui::muted(format!(
-            "Held out · {} validation · {} calibration · {} excluded by benchmark grouping",
+            "{} training artworks · {} validation photos · {} calibration photos · {} excluded by benchmark grouping",
+            n0(report.artworks),
             n0(report.validation),
             n0(report.calibration),
             n0(report.excluded)
         )))
         .child(ui::dim(format!(
-            "{} reviewed development benchmark photos · Final test kept separate",
+            "{} reviewed development benchmark photos · Only multiple-printing choices are scored. Final test kept separate.",
             n0(report.benchmark)
         )))
 }
 
 fn difficulty(report: &SetDashboard) -> Div {
     let counts = &report.difficulty;
-    let mut card =
-        ui::section(Some("Artwork difficulty"), Some("All reviewed imports, including single printings."), vec![])
-            .gap(px(10.))
-            .child(ui::stats(vec![
-                tile("Reviewed photos", report.labelled),
-                tile("Multi-set cards", report.multi_cards),
-                tile("Likely promo / stamp", report.promos),
-            ]));
+    let mut card = ui::section(
+        Some("Review and artwork difficulty"),
+        Some("All reviewed imports, including single printings."),
+        vec![],
+    )
+    .gap(px(10.))
+    .child(ui::stats(vec![
+        tile("Reviewed photos", report.labelled),
+        tile("Multi-set cards", report.multi_cards),
+        tile("Likely promo / stamp", report.promos),
+    ]));
+    card = card.child(ui::muted(format!(
+        "Across imports  ·  {} pending set review  ·  {} can’t tell  ·  {} proxies",
+        n0(report.pending),
+        n0(report.unreadable),
+        n0(report.proxy)
+    )));
     for (name, count) in [
         ("Single printing", counts.single),
         ("Multiple printings in one set", counts.same),

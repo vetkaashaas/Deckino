@@ -24,8 +24,10 @@ use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
-const DISPLAY_NAME: &str = "Model Benchmarks";
-const DESCRIPTION: &str = "Pick A and B to compare model versions on the same benchmark photos.";
+mod goals;
+mod hints;
+const DISPLAY_NAME: &str = "Benchmarks";
+const PIPELINE: usize = 3;
 /// A corner shift of a quarter percent of the card's size (about a pixel in the phone's frame) or less is a tie.
 const NEGLIGIBLE_CORNER_ERROR: f64 = 0.0025;
 /// A recognizer margin change this small is a tie: it changes no decision the app makes.
@@ -70,7 +72,20 @@ pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> Pag
         name: DISPLAY_NAME.into(),
         icon: IconName::ChartLine,
         view: view.into(),
-        opened: Some(Rc::new(move |_, cx| opened.update(cx, |page, cx| page.reload(cx)))),
+        opened: Some(Rc::new(move |_, cx| {
+            opened.update(cx, |page, cx| {
+                if let Some(request) = events::AppEvents::global(cx).update(cx, |ev, _| ev.benchmark_request.take()) {
+                    page.tab = request.0 as usize;
+                    page.history = false;
+                    page.examples = false;
+                    page.example_filter = 0;
+                    page.offset = 0;
+                    page.requested = Some((page.tab, request.1));
+                    page.apply_request();
+                }
+                page.reload(cx)
+            })
+        })),
         left: None,
     }
 }
@@ -80,11 +95,20 @@ const A: usize = 0;
 const B: usize = 1;
 
 /// The model kinds, as the versions columns.
-const EXTRACTOR: usize = 0;
-const ARTWORK: usize = 1;
-const SET: usize = 2;
+const EXTRACTOR: usize = events::BenchmarkModel::Finder as usize;
+const ARTWORK: usize = events::BenchmarkModel::Recognizer as usize;
+const SET: usize = events::BenchmarkModel::Set as usize;
 
 struct ModelBenchmarksPage {
+    tab: usize,
+    history: bool,
+    examples: bool,
+    example_filter: usize,
+    offset: usize,
+    reading_report: bool,
+    reports: HashMap<(usize, String), Result<goals::Report, String>>,
+    requested: Option<(usize, Option<String>)>,
+    jump_warning: Option<String>,
     services: Arc<Services>,
     extractors: Vec<String>,
     artworks: Vec<String>,
@@ -115,6 +139,15 @@ impl ModelBenchmarksPage {
     fn new(services: Arc<Services>) -> Self {
         Self {
             services,
+            tab: SET,
+            history: false,
+            examples: false,
+            example_filter: 0,
+            offset: 0,
+            reading_report: false,
+            reports: HashMap::new(),
+            requested: None,
+            jump_warning: None,
             extractors: Vec::new(),
             artworks: Vec::new(),
             sets: Vec::new(),
@@ -136,6 +169,21 @@ impl ModelBenchmarksPage {
     }
 
     /// The models on this PC and the scores already made under the benchmark's current labels. No scoring.
+    fn apply_request(&mut self) {
+        self.jump_warning = None;
+        if let Some((kind, Some(ref id))) = self.requested {
+            if let Some(index) = self.versions(kind).0.iter().position(|v| v == id) {
+                match kind {
+                    EXTRACTOR => self.extractor[B] = Some(index),
+                    ARTWORK => self.artwork[B] = Some(index),
+                    _ => self.set[B] = Some(index),
+                }
+            } else {
+                self.jump_warning =
+                    Some(format!("No local benchmark export for {id}. Showing the selected version instead."))
+            }
+        }
+    }
     fn reload(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -177,6 +225,10 @@ impl ModelBenchmarksPage {
                 page.update_sets(sets);
                 page.extractors = extractors;
                 page.artworks = artworks;
+                if page.requested.is_some() {
+                    page.apply_request();
+                    page.requested = None;
+                }
                 match scores {
                     Ok((scores, set_scores)) => {
                         page.scores = scores;
@@ -481,6 +533,9 @@ impl ModelBenchmarksPage {
     }
 
     fn pick(&mut self, kind: usize, side: usize, index: usize, cx: &mut Context<Self>) {
+        self.offset = 0;
+        self.jump_warning = None;
+        self.requested = None;
         match kind {
             EXTRACTOR => self.extractor[side] = Some(index),
             ARTWORK => self.artwork[side] = Some(index),
@@ -496,9 +551,9 @@ impl ModelBenchmarksPage {
     fn scoring_status(&self) -> String {
         let missing = self.jobs_to_score().len();
         if self.nothing_to_score() {
-            "No phone models on this PC yet: they appear once a model is published from here.".into()
+            "Pull a model in Model Sync or prepare phone files below.".into()
         } else if missing == 0 {
-            "Every model is scored on the benchmark's current labels.".into()
+            "All requested scores are available for the current labels.".into()
         } else {
             format!("{} models to score on the benchmark's current labels.", n0(missing))
         }
@@ -561,24 +616,27 @@ impl ModelBenchmarksPage {
         let (fixed, broken) = (comparison.fixed.len(), comparison.broken.len());
         let end_to_end = if fixed + broken == 0 {
             verdict_row(
+                hints::PAIRED,
                 None,
                 "Right card, end to end: same results on every photo",
                 "A and B get exactly the same photos right.".into(),
             )
         } else {
             verdict_row(
+                hints::PAIRED,
                 (comparison.p_value < 0.05).then_some(fixed > broken),
                 if comparison.p_value >= 0.05 {
-                    "Right card, end to end: no real difference"
+                    "Right card, end to end: inconclusive on this sample"
                 } else if fixed > broken {
                     "Right card, end to end: B is better"
                 } else {
                     "Right card, end to end: B is worse, a regression"
                 },
                 format!(
-                    "{} photos fixed, {} broken (net {:+}). {}",
+                    "{} fixed, {} broken, {} unchanged (net {:+}). {}",
                     n0(fixed),
                     n0(broken),
+                    n0(b.rows.len().saturating_sub(fixed + broken)),
                     fixed as i64 - broken as i64,
                     luck(comparison.p_value)
                 ),
@@ -598,6 +656,7 @@ impl ModelBenchmarksPage {
             .flatten()
             .map(|change| {
                 paired_row(
+                    hints::CAPPED,
                     "Card extractor",
                     &change,
                     ("has closer corners", "further off"),
@@ -621,7 +680,8 @@ impl ModelBenchmarksPage {
             .flatten()
             .map(|change| {
                 paired_row(
-                    "Artwork recognizer",
+                    hints::ART_MARGIN,
+                    "Card recognizer",
                     &change,
                     ("is surer of the right card", "less sure"),
                     format!(
@@ -650,52 +710,53 @@ impl ModelBenchmarksPage {
         let b = &self.score_of(B)?.summary;
         let a = self.score_of(A).map(|score| &score.summary);
         // Which model a number moves with: only the extractor, only the recognizer (embeddings), or both together.
-        let tile = |model: &str, label: &str, value: String, delta: Option<(f64, bool, String)>| {
-            let badge_color = match model {
-                "Extraction" => theme::lavender(),
-                "Embedding" => theme::violet(),
-                _ => theme::text_dim(),
-            };
-            let (text, color) = match delta {
-                Some((change, _, _)) if change.abs() < 1e-9 => ("= no change".to_string(), theme::text_muted()),
-                Some((change, higher_is_better, text)) => {
-                    let better = (change > 0.) == higher_is_better;
-                    (
-                        format!("{} {text}", if change > 0. { "▲" } else { "▼" }),
-                        if better { theme::success() } else { theme::danger() },
+        let tile =
+            |model: &str, label: &str, hint: hints::Metric, value: String, delta: Option<(f64, bool, String)>| {
+                let badge_color = match model {
+                    "Extraction" => theme::lavender(),
+                    "Embedding" => theme::violet(),
+                    _ => theme::text_dim(),
+                };
+                let (text, color) = match delta {
+                    Some((change, _, _)) if change.abs() < 1e-9 => ("= no change".to_string(), theme::text_muted()),
+                    Some((change, higher_is_better, text)) => {
+                        let better = (change > 0.) == higher_is_better;
+                        (
+                            format!("{} {text}", if change > 0. { "▲" } else { "▼" }),
+                            if better { theme::success() } else { theme::danger() },
+                        )
+                    }
+                    None => (String::new(), theme::text_muted()),
+                };
+                v_flex()
+                    .flex_1()
+                    .flex_basis(px(170.))
+                    .min_w(px(170.))
+                    .py(px(12.))
+                    .px(px(14.))
+                    .rounded(px(14.))
+                    .bg(theme::tint())
+                    .border_1()
+                    .border_color(theme::color_alpha(0x7911CB40))
+                    .child(
+                        h_flex().mb(px(6.)).child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(badge_color.opacity(0.45))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_color)
+                                .child(model.to_string()),
+                        ),
                     )
-                }
-                None => (String::new(), theme::text_muted()),
+                    .child(hint.beside(ui::dim(label.to_owned())).flex_1())
+                    .child(ui::heading(value, 24.).line_height(relative(1.2)))
+                    .child(div().text_size(px(12.)).text_color(color).child(text))
+                    .into_any_element()
             };
-            v_flex()
-                .flex_1()
-                .flex_basis(px(170.))
-                .min_w(px(170.))
-                .py(px(12.))
-                .px(px(14.))
-                .rounded(px(14.))
-                .bg(theme::tint())
-                .border_1()
-                .border_color(theme::color_alpha(0x7911CB40))
-                .child(
-                    h_flex().mb(px(6.)).child(
-                        div()
-                            .px(px(7.))
-                            .py(px(1.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(badge_color.opacity(0.45))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(badge_color)
-                            .child(model.to_string()),
-                    ),
-                )
-                .child(div().flex_1().text_size(px(12.)).text_color(theme::text_muted()).child(label.to_string()))
-                .child(ui::heading(value, 24.).line_height(relative(1.2)))
-                .child(div().text_size(px(12.)).text_color(color).child(text))
-                .into_any_element()
-        };
         let points = |b: Option<f64>, a: Option<Option<f64>>, higher_is_better: bool| {
             let (b, a) = (b?, a.flatten()?);
             Some(((b - a) * 100., higher_is_better, format!("{:+.1} pts", (b - a) * 100.)))
@@ -704,18 +765,21 @@ impl ModelBenchmarksPage {
             tile(
                 "Both",
                 "Right card, end to end",
+                hints::OVERALL,
                 percent_of(b.end_to_end_right),
                 points(b.end_to_end_right, a.map(|a| a.end_to_end_right), true),
             ),
             tile(
                 "Both",
                 "Wrong card (the worst outcome)",
+                hints::WRONG_OVERALL,
                 percent_of(b.end_to_end_wrong),
                 points(b.end_to_end_wrong, a.map(|a| a.end_to_end_wrong), false),
             ),
             tile(
                 "Both",
                 "Rescued by the title reader",
+                hints::OCR,
                 n0(b.ocr_rescues),
                 a.map(|a| {
                     let change = b.ocr_rescues as f64 - a.ocr_rescues as f64;
@@ -725,12 +789,14 @@ impl ModelBenchmarksPage {
             tile(
                 "Extraction",
                 "Extractor found the card",
+                hints::FOUND,
                 percent_of(b.extractor_found),
                 points(b.extractor_found, a.map(|a| a.extractor_found), true),
             ),
             tile(
                 "Extraction",
                 "Corner error (mean, a miss counts as 10%)",
+                hints::CAPPED,
                 corner_error(b.corner_error_capped_mean),
                 // No delta when either side measured no corners: 0 would read as a perfect extractor.
                 a.and_then(|a| {
@@ -741,12 +807,14 @@ impl ModelBenchmarksPage {
             tile(
                 "Embedding",
                 "Recognizer top-1 (drawn corners)",
+                hints::ART_FIRST,
                 percent_of(b.artwork_top1),
                 points(b.artwork_top1, a.map(|a| a.artwork_top1), true),
             ),
             tile(
                 "Embedding",
                 "Recognizer margin (mean, right card vs best wrong)",
+                hints::ART_MARGIN,
                 margin(b.artwork_margin_mean),
                 a.and_then(|a| {
                     let change = b.artwork_margin_mean? - a.artwork_margin_mean?;
@@ -793,15 +861,17 @@ impl ModelBenchmarksPage {
             versions.iter().filter_map(|version| Some((short_label(version), metric(version).flatten()?))).collect();
         let (title, metric_name) = match kind {
             EXTRACTOR => {
-                ("Card extractor", "Mean corner error, of the card's size (a miss counts as 10%): lower is better")
+                ("Card finder", "Mean corner error, of the card's size (a miss counts as 10%): lower is better")
             }
             ARTWORK => (
                 "Artwork recognizer",
                 "Mean margin of the right card over the best wrong one (drawn corners): higher is surer",
             ),
-            _ => ("Set model", "Accuracy among accepted answers when multiple sets are possible"),
+            _ => ("Set model", "Precision and coverage for multi-set decisions"),
         };
-        let chart: AnyElement = if points.len() >= 2 {
+        let span =
+            points.iter().map(|p| p.1).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        let chart: AnyElement = if points.len() >= 2 && points.len() == versions.len() && kind != SET {
             div()
                 .h(px(170.))
                 .child(
@@ -817,11 +887,21 @@ impl ModelBenchmarksPage {
                         // Every date under its point would overlap: the first, middle and last, the rest on hover.
                         .x_tick_count(3)
                         .tooltip_value(move |_, value| format(value).into())
-                        .y_tick_format(move |value| format(value)),
+                        .y_tick_format(format),
                 )
                 .into_any_element()
+        } else if kind == SET {
+            h_flex()
+                .gap(px(10.))
+                .px(px(8.))
+                .mt(px(10.))
+                .child(ui::dim("A / B       Recipe and date").flex_1())
+                .child(ui::dim("Answered").w(px(115.)))
+                .child(hints::SET_COVERAGE.beside(ui::dim("Coverage")).w(px(116.)))
+                .child(hints::SET_PRECISION.beside(ui::dim("Precision")).w(px(116.)))
+                .into_any_element()
         } else {
-            ui::dim("The chart fills in as versions are scored.").py(px(12.)).into_any_element()
+            ui::dim("A continuous chart requires scores for every listed version.").py(px(12.)).into_any_element()
         };
         let rows = versions.iter().enumerate().rev().map(|(index, version)| {
             let chip = |side: usize, label: &'static str, cx: &mut Context<Self>| {
@@ -857,18 +937,35 @@ impl ModelBenchmarksPage {
                 .when(picks.contains(&Some(index)), |el| el.bg(theme::tint()))
                 .child(chip(A, "A", cx))
                 .child(chip(B, "B", cx))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(short_label(version)))
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(theme::MONO_FONT)
-                        .text_size(px(12.))
-                        .text_color(theme::text_muted())
-                        .child(match metric(version) {
-                            None => "not scored".into(),
-                            Some(value) => value.map_or("-".into(), format),
-                        }),
-                )
+                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).child(if kind == SET {
+                    format!(
+                        "{}  ·  {}",
+                        ui::recipe_label(
+                            self.set_scores.get(version).and_then(|s| s.recipe.as_deref()).unwrap_or("Legacy")
+                        ),
+                        ui::run_time(version)
+                    )
+                } else {
+                    ui::run_time(version)
+                }))
+                .when(kind == SET, |el| {
+                    let s = self.set_scores.get(version).map(|s| &s.summary);
+                    el.child(
+                        ui::muted(s.map_or_else(
+                            || "—".into(),
+                            |s| format!("{} / {}", s.multi_set_accepted, s.multi_set_photos),
+                        ))
+                        .w(px(115.)),
+                    )
+                    .child(ui::muted(s.and_then(|s| s.coverage()).map_or_else(|| "—".into(), set_percent)).w(px(116.)))
+                })
+                .child(div().flex_none().w(px(116.)).text_size(px(14.)).text_color(theme::text()).child(
+                    match metric(version) {
+                        None if kind == SET && self.set_scores.contains_key(version) => "different sample".into(),
+                        None => "not scored".into(),
+                        Some(value) => value.map_or("-".into(), format),
+                    },
+                ))
         });
         // Drawn now: the rows below borrow the context too.
         let rows: Vec<_> = rows.collect();
@@ -932,9 +1029,17 @@ impl ModelBenchmarksPage {
             })
             .mt(px(8.))
         });
-        ui::section(Some(title), Some(metric_name), vec![])
+        ui::section(Some(title), None, vec![])
+            .child(match kind {
+                EXTRACTOR => hints::CAPPED.beside(ui::muted(metric_name)),
+                ARTWORK => hints::ART_MARGIN.beside(ui::muted(metric_name)),
+                _ => ui::dim("Multi-set photos  ·  90% cutoff"),
+            })
             .flex_1()
             .min_w(px(320.))
+            .when(kind != SET && span.0.is_finite(), |el| {
+                el.child(ui::dim(format!("Measured range  ·  {} to {}", format(span.0), format(span.1))))
+            })
             .child(chart)
             .child(v_flex().mt(px(10.)).gap(px(2.)).children(rows))
             .children(hint)
@@ -1063,7 +1168,7 @@ impl ModelBenchmarksPage {
             .pb(px(6.))
             .text_size(px(12.))
             .text_color(theme::text_muted())
-            .child(div().flex_1().child("Session (the photo's folder)"))
+            .child(hints::SESSIONS.beside(ui::dim("Session (the photo's folder)")).flex_1())
             .child(div().w(px(70.)).child("Photos"))
             .child(div().w(px(160.)))
             .child(div().w(px(70.)).child("A"))
@@ -1076,26 +1181,19 @@ impl ModelBenchmarksPage {
     }
 
     /// Set model A against B on the photos whose printing was checked, on drawn corners: the set model alone.
-    fn render_set(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_set(&self, _cx: &mut Context<Self>) -> Option<Div> {
         if self.sets.is_empty() {
             return None;
         }
         let section = ui::section(
-            Some("Set identification"),
-            Some(
-                "Uses reviewed corners and known artwork. Only choices between different sets count toward set accuracy.",
-            ),
-            vec![
-                ui::secondary_button("benchmark-sets", "Score set models", Some(IconName::Play))
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|page, _, _, cx| page.score_models(true, cx)))
-                    .into_any_element(),
-            ],
+            Some("Set and printing comparison"),
+            Some("Includes variants within a set. The goals above use only multi-set choices."),
+            vec![],
         );
         let Some(b) = self.set_score_of(B) else {
-            return Some(section.child(ui::muted(
-                "Score set models runs every local set export. Choose A and B in the Set model chart below.",
-            )));
+            return Some(
+                section.child(ui::muted("No score for B yet. Rescore local set models or choose another version.")),
+            );
         };
         if b.counts.photos == 0 {
             return Some(section.child(ui::muted(format!(
@@ -1104,9 +1202,16 @@ impl ModelBenchmarksPage {
             ))));
         }
         let a = self.set_score_of(A).filter(|a| a.set_version != b.set_version);
-        if a.is_some_and(|a| a.comparison_id != b.comparison_id) {
+        if b.rows.len() != b.counts.photos
+            || a.is_some_and(|a| {
+                a.rows.len() != a.counts.photos
+                    || a.comparison_id.is_empty()
+                    || a.comparison_id != b.comparison_id
+                    || a.rows.len() != b.rows.len()
+            })
+        {
             return Some(section.child(ui::muted(
-                "The photos or candidate printings differ. Choose Score set models to refresh both versions.",
+                "The photos or candidate printings differ. Rescore all set models to refresh both versions.",
             )));
         }
         let verdict = a.map(|a| {
@@ -1114,24 +1219,27 @@ impl ModelBenchmarksPage {
             let (fixed, broken) = (comparison.fixed.len(), comparison.broken.len());
             let right = if fixed + broken == 0 {
                 verdict_row(
+                    hints::PAIRED,
                     None,
                     "Right printing: same results on every photo",
                     "A and B get the same photos right.".into(),
                 )
             } else {
                 verdict_row(
+                    hints::PAIRED,
                     (comparison.p_value < 0.05).then_some(fixed > broken),
                     if comparison.p_value >= 0.05 {
-                        "Right printing: no real difference"
+                        "Right printing: inconclusive on this sample"
                     } else if fixed > broken {
                         "Right printing: B is better"
                     } else {
                         "Right printing: B is worse, a regression"
                     },
                     format!(
-                        "{} photos fixed, {} broken (net {:+}). {}",
+                        "{} fixed, {} broken, {} unchanged (net {:+}). {}",
                         n0(fixed),
                         n0(broken),
+                        n0(b.rows.len().saturating_sub(fixed + broken)),
                         fixed as i64 - broken as i64,
                         luck(comparison.p_value)
                     ),
@@ -1140,6 +1248,7 @@ impl ModelBenchmarksPage {
             let sure = model_benchmark::compare_paired(&a.rows, &b.rows, |row| row.margin, true, NEGLIGIBLE_MARGIN)
                 .map(|change| {
                     paired_row(
+                        hints::SET_MARGIN,
                         "Margin",
                         &change,
                         ("is surer of the right printing", "less sure"),
@@ -1156,148 +1265,680 @@ impl ModelBenchmarksPage {
             n0(b.counts.reserved),
             n0(b.counts.to_check)
         );
-        let mut results = v_flex().gap(px(12.)).child(ui::muted(details)).child(set_results("B", b));
+        let mut results = v_flex().gap(px(12.)).child(ui::muted(details));
         if let Some(a) = a {
-            let delta = |before: Option<f64>, after: Option<f64>| match (before, after) {
-                (Some(before), Some(after)) => format!("{:+.1} pts", (after - before) * 100.),
-                _ => "—".into(),
-            };
-            results = results.child(set_results("A", a)).child(ui::muted(format!(
-                "B compared with A  ·  Accuracy {}  ·  Coverage {}  ·  Wrong answers {:+}",
-                delta(a.summary.multi_set_precision, s.multi_set_precision),
-                delta(a.summary.coverage(), s.coverage()),
-                s.multi_set_wrong as i64 - a.summary.multi_set_wrong as i64,
-            )));
+            results = results.child(set_comparison(a, b).id("set-comparison"));
         } else if self.set[A] != self.set[B] {
-            results = results.child(ui::dim("Score set models to include A in this comparison."));
+            results = results.child(ui::dim("Rescore set models to include A in this comparison."));
         }
         Some(
             section.child(results.child(ui::dim(
-                "Accuracy counts answers accepted at 90% confidence or higher. Coverage is the share answered. Exact printing includes same-set variants.",
+                "Set metrics use multi-set photos. The paired test below checks exact printing across all scored photos.",
             )).children(verdict)),
         )
     }
 }
 
-impl Render for ModelBenchmarksPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
+impl ModelBenchmarksPage {
+    fn versions(&self, kind: usize) -> (&[String], [Option<usize>; 2]) {
+        match kind {
+            EXTRACTOR => (&self.extractors, self.extractor),
+            ARTWORK => (&self.artworks, self.artwork),
+            _ => (&self.sets, self.set),
+        }
+    }
+    fn version(&self, kind: usize, side: usize) -> Option<&String> {
+        let (versions, picks) = self.versions(kind);
+        versions.get(picks[side]?)
+    }
+    fn camera_score(&self, side: usize) -> Option<Arc<BenchmarkScore>> {
+        if self.tab == PIPELINE {
+            return self.score_of(side).cloned();
+        }
+        // Compare individual models with the same companion whenever possible.
+        // Finder metrics use only the finder. Artwork metrics use hand-drawn corners.
+        let version = self.version(self.tab, side)?;
+        let companion_kind = if self.tab == EXTRACTOR { ARTWORK } else { EXTRACTOR };
+        let companion = self.version(companion_kind, B);
+        let matches = |score: &&Arc<BenchmarkScore>| {
+            if self.tab == EXTRACTOR { &score.extractor_version == version } else { &score.artwork_version == version }
+        };
+        self.scores
+            .values()
+            .filter(matches)
+            .max_by_key(|score| {
+                let other = if self.tab == EXTRACTOR { &score.artwork_version } else { &score.extractor_version };
+                (Some(other) == companion, score.scored_utc.as_deref())
+            })
+            .cloned()
+    }
+    fn load_report(&mut self, cx: &mut Context<Self>) {
+        let kind = self.tab;
+        let Some(version) = self.version(kind, B).cloned() else { return };
+        let folder = self.services.paths.artifact_root(&version);
+        self.reading_report = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let path = match kind {
+                SET => events::pick_file("Open Expo replay summary.json", &["json"]).await,
+                EXTRACTOR => Some(folder.join("evaluation.json")),
+                _ => Some(folder.join("retrieval-report.json")),
+            };
+            let key = (kind, version.clone());
+            let result = if let Some(path) = path {
+                Some(
+                    rt::spawn(
+                        async move { tokio::task::spawn_blocking(move || goals::load(kind, path, &version)).await? },
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let _ = this.update(cx, |page, cx| {
+                page.reading_report = false;
+                if let Some(result) = result {
+                    if page.tab == kind {
+                        page.history = false;
+                        page.examples = false;
+                    }
+                    page.reports.insert(key, result.map_err(|err| format!("{err:#}")));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn inspect_rows(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut examples = Vec::new();
+        let mut filter = if self.tab == EXTRACTOR { 0 } else { self.example_filter };
+        let mut breakdown = None;
+        let mut complete = false;
+        if self.tab == SET {
+            if let Some(score) = self.set_score_of(B) {
+                // A declined first guess can still be wrong. Set and exact printing
+                // are separate questions, so the review groups deliberately overlap.
+                let mut wrong_sets = 0;
+                let mut wrong_auto = 0;
+                let mut declines = 0;
+                let mut wrong_printings = 0;
+                complete = score.rows.len() == score.counts.photos
+                    && score.rows.iter().filter(|row| row.task.as_deref() == Some("multi_set")).count()
+                        == score.summary.multi_set_photos
+                    && score.rows.iter().all(|row| {
+                        row.task.is_some() && (row.task.as_deref() != Some("multi_set") || row.set_correct.is_some())
+                    });
+                if !complete && filter != 4 {
+                    filter = 0;
+                }
+                for row in &score.rows {
+                    let multi = row.task.as_deref() == Some("multi_set");
+                    let declined = multi && row.confidence.is_none_or(|c| c < 0.9);
+                    let wrong_set = multi && row.set_correct == Some(false);
+                    wrong_sets += usize::from(wrong_set);
+                    wrong_auto += usize::from(wrong_set && !declined);
+                    declines += usize::from(declined);
+                    wrong_printings += usize::from(!row.correct);
+                    let include = match filter {
+                        1 => wrong_set,
+                        2 => wrong_set && !declined,
+                        3 => declined,
+                        4 => !row.correct,
+                        _ => wrong_set || !row.correct || declined,
+                    };
+                    if include {
+                        let outcome = match (multi, row.set_correct, declined) {
+                            (true, Some(false), true) => "Declined · wrong first set",
+                            (true, Some(false), false) => "Automatic answer · wrong set",
+                            (true, Some(true), true) if row.correct => "Declined · correct first printing",
+                            (true, Some(true), true) => "Declined · right set, wrong printing",
+                            (true, Some(true), false) => "Automatic answer · right set, wrong printing",
+                            (true, None, true) => "Declined · set result unavailable",
+                            _ => "Wrong printing",
+                        };
+                        examples.push((
+                            row.photo.clone(),
+                            row.card_name.clone(),
+                            declined,
+                            format!(
+                                "{outcome}  ·  Expected {} · {} · {} choices · {} px",
+                                row.printing.as_deref().unwrap_or("Unknown"),
+                                row.answer(),
+                                row.candidates.map_or_else(|| "—".into(), n0),
+                                row.card_width_px.map_or_else(|| "—".into(), |w| format!("{w:.0}"))
+                            ),
+                        ));
+                    }
+                }
+                breakdown = Some(if complete {
+                    format!(
+                        "{} wrong first sets · {} wrong automatic sets · {} declined · {} wrong printings overall",
+                        n0(wrong_sets),
+                        n0(wrong_auto),
+                        n0(declines),
+                        n0(wrong_printings)
+                    )
+                } else {
+                    format!(
+                        "Incomplete set details. Rescore to separate guesses and automatic answers. {} wrong printings recorded.",
+                        n0(wrong_printings)
+                    )
+                });
+            }
+        } else if let Some(score) = self.camera_score(B) {
+            if self.tab == ARTWORK {
+                let cards = score.rows.iter().filter(|r| r.card_present);
+                let art = cards.clone().filter_map(|r| r.artwork.as_ref());
+                complete = cards.count() == art.clone().count() && art.clone().all(|a| a.accepted.is_some());
+                let wrong = art.clone().filter(|a| !a.correct).count();
+                breakdown = Some(if complete {
+                    let errors = art.clone().filter(|a| a.accepted == Some(true) && !a.correct).count();
+                    let declines = art.filter(|a| a.accepted == Some(false)).count();
+                    format!(
+                        "{} wrong first choices · {} wrong automatic answers · {} declined",
+                        n0(wrong),
+                        n0(errors),
+                        n0(declines)
+                    )
+                } else {
+                    if filter > 1 {
+                        filter = 0;
+                    }
+                    format!("{} wrong first choices recorded. Rescore for full automatic answer details.", n0(wrong))
+                });
+            }
+            for row in &score.rows {
+                let reason = match self.tab {
+                    EXTRACTOR if row.card_present != row.extractor.found => {
+                        if row.card_present {
+                            "Card missed".into()
+                        } else {
+                            "False find".into()
+                        }
+                    }
+                    ARTWORK if row.card_present => {
+                        let Some(a) = row.artwork.as_ref() else { continue };
+                        let declined = a.accepted == Some(false);
+                        let include = match filter {
+                            1 => !a.correct,
+                            2 => !a.correct && a.accepted == Some(true),
+                            3 => declined,
+                            _ => !a.correct || declined,
+                        };
+                        if !include {
+                            continue;
+                        }
+                        let outcome = match (a.accepted, a.correct) {
+                            (Some(false), true) => "Declined · correct first choice",
+                            (Some(false), false) => "Declined · wrong first choice",
+                            (Some(true), _) => "Wrong automatic answer",
+                            (None, _) => "Wrong first choice",
+                        };
+                        format!("{} · {outcome} · Margin {}", a.name.as_deref().unwrap_or("Unknown"), margin(a.margin))
+                    }
+                    PIPELINE if !row.is_right() => format!(
+                        "{} · {}",
+                        row.answer(),
+                        row.end_to_end.method.as_deref().unwrap_or("No recognition method")
+                    ),
+                    _ => continue,
+                };
+                let declined = match self.tab {
+                    ARTWORK => row.artwork.as_ref().is_some_and(|a| a.accepted == Some(false)),
+                    PIPELINE => row.end_to_end.outcome == "none",
+                    _ => false,
+                };
+                examples.push((row.photo.clone(), row.card_name.clone(), declined, reason));
+            }
+        }
+        let breakdown = breakdown.unwrap_or_else(|| {
+            let declined = examples.iter().filter(|(_, _, d, _)| *d).count();
+            let summary =
+                format!("{} mistakes  ·  {} declined or unanswered", n0(examples.len() - declined), n0(declined));
+            examples.retain(|(_, _, d, _)| match filter {
+                1 => !*d,
+                2 => *d,
+                _ => true,
+            });
+            summary
+        });
+        let n = examples.len();
+        let offset = self.offset.min(n.saturating_sub(1) / CHANGES_SHOWN * CHANGES_SHOWN);
         let actions = vec![
-            ui::icon_button("benchmark-reload", IconName::RefreshCw, "Read the models and the benchmark again")
+            ui::secondary_button("earlier-misses", "Previous", None)
+                .disabled(offset == 0)
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    p.offset = offset.saturating_sub(CHANGES_SHOWN);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            ui::secondary_button("later-misses", "Next", None)
+                .disabled(offset + CHANGES_SHOWN >= n)
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    p.offset = offset + CHANGES_SHOWN;
+                    cx.notify();
+                }))
+                .into_any_element(),
+        ];
+        let mut panel = ui::section(
+            Some("B  ·  Inspect results"),
+            Some(&format!(
+                "{}  ·  {} shown",
+                breakdown,
+                if n == 0 {
+                    "None".into()
+                } else {
+                    format!("{}–{} of {}", offset + 1, (offset + CHANGES_SHOWN).min(n), n)
+                }
+            )),
+            actions,
+        );
+        if self.tab != EXTRACTOR {
+            let groups: &[_] = if self.tab == SET {
+                &["All", "Wrong first sets", "Wrong automatic sets", "Declined sets", "Wrong printings"]
+            } else if self.tab == ARTWORK {
+                if complete {
+                    &["All", "Wrong first choices", "Wrong automatic answers", "Declined"]
+                } else {
+                    &["All", "Wrong first choices"]
+                }
+            } else {
+                &["All", "Mistakes", "Declined or unanswered"]
+            };
+            panel = panel.child(ui::segmented(
+                groups
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|(i, _)| self.tab != SET || complete || matches!(i, 0 | 4))
+                    .map(|(i, name)| {
+                        (
+                            name,
+                            i == filter,
+                            cx.listener(move |p, _, _, cx| {
+                                p.example_filter = i;
+                                p.offset = 0;
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .collect(),
+            ));
+        }
+        if n == 0 {
+            return panel.child(ui::muted("No examples in this group.").mt(px(12.)));
+        }
+        for (photo, name, declined, reason) in examples.into_iter().skip(offset).take(CHANGES_SHOWN) {
+            let thumbnail = self.thumbnail(&photo, cx);
+            panel = panel.child(
+                h_flex()
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .gap(px(16.))
+                    .child(div().w(px(86.)).h(px(108.)).overflow_hidden().rounded(px(6.)).bg(theme::glass()).children(
+                        thumbnail.map(|image| img(image).w(px(86.)).h(px(108.)).object_fit(ObjectFit::Contain)),
+                    ))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(ui::heading(name.unwrap_or_else(|| "Empty frame".into()), 14.))
+                            .child(ui::muted(reason).text_color(if declined {
+                                theme::warning()
+                            } else {
+                                theme::danger()
+                            }))
+                            .child(ui::dim(photo).truncate()),
+                    ),
+            );
+        }
+        panel
+    }
+}
+
+impl Render for ModelBenchmarksPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let set = self.tab == SET;
+        let pipeline = self.tab == PIPELINE;
+        let busy = self.busy;
+        let loading = busy && self.cancel.is_none() && self.making_phone_files.is_none();
+        let jobs = self.jobs_to_score();
+        let pairs = jobs.iter().filter(|job| matches!(job, Job::Pair(..))).count();
+        let label = if loading {
+            "Reading scores…".into()
+        } else if set {
+            if self.sets.is_empty() {
+                "No set models".into()
+            } else {
+                format!("Rescore all {} set models", self.sets.len())
+            }
+        } else if self.nothing_to_score() {
+            "No models".into()
+        } else if jobs.is_empty() {
+            "All scored".into()
+        } else {
+            format!("Score missing · {pairs} pairs + {} set runs", jobs.len() - pairs)
+        };
+        let active_report = if pipeline || self.history {
+            None
+        } else {
+            self.version(self.tab, B).and_then(|id| self.reports.get(&(self.tab, id.clone())))
+        };
+        let actions = vec![
+            ui::icon_button("benchmark-reload", IconName::RefreshCw, "Refresh saved scores")
                 .disabled(busy)
-                .on_click(cx.listener(|page, _, _, cx| page.reload(cx)))
+                .on_click(cx.listener(|p, _, _, cx| p.reload(cx)))
                 .into_any_element(),
             ui::run_button(
                 "benchmark-score",
                 self.cancel.is_some(),
                 IconName::Play,
-                "Score models",
-                busy || self.nothing_to_score(),
+                label,
+                busy || active_report.is_some() || if set { self.sets.is_empty() } else { jobs.is_empty() },
                 false,
-                cx.listener(|page, _, _, cx| page.score_models(false, cx)),
-                cx.listener(|page, _, _, _| page.cancel()),
+                cx.listener(move |p, _, _, cx| p.score_models(set, cx)),
+                cx.listener(|p, _, _, _| p.cancel()),
             ),
         ];
-        let counts = self.score_of(B).map(|score| &score.counts);
-        let info =
-            h_flex().flex_wrap().gap(px(16.)).child(ui::muted(self.status.clone()).flex_1().min_w(px(240.))).children(
-                counts.map(|counts| {
-                    ui::dim(format!(
-                        "{} photos scored ({} cards, {} no card){}",
-                        n0(counts.photos),
-                        n0(counts.cards),
-                        n0(counts.no_card),
-                        if counts.unlabelled > 0 {
-                            format!(" · {} not labelled yet", n0(counts.unlabelled))
+        let tabs = ui::segmented(
+            [
+                ("Scan pipeline", PIPELINE),
+                ("Card finder", EXTRACTOR),
+                ("Card recognizer", ARTWORK),
+                ("Set identifier", SET),
+            ]
+            .into_iter()
+            .map(|(label, kind)| {
+                (
+                    label,
+                    self.tab == kind,
+                    cx.listener(move |p, _, _, cx| {
+                        p.tab = kind;
+                        p.history = false;
+                        p.examples = false;
+                        p.example_filter = 0;
+                        p.offset = 0;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect(),
+        );
+        let compact = window.viewport_size().height < px(850.);
+        let header = ui::page(("benchmarks", self.tab), false).when(compact, |el| el.gap(px(7.)).pt(px(10.))).child(
+            if compact {
+                h_flex()
+                    .flex_none()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(ui::heading(DISPLAY_NAME, 22.))
+                    .child(tabs)
+                    .child(h_flex().gap(px(6.)).children(actions))
+            } else {
+                v_flex().gap(px(14.)).child(ui::page_header(DISPLAY_NAME, "", None, actions)).child(tabs)
+            },
+        );
+        if busy && self.cancel.is_none() && self.making_phone_files.is_none() && self.nothing_to_score() {
+            return header.child(ui::muted("Reading local models and saved scores…"));
+        }
+        let kinds = if pipeline { vec![EXTRACTOR, ARTWORK] } else { vec![self.tab] };
+        let label = |side| {
+            kinds
+                .iter()
+                .map(|&k| {
+                    self.version(k, side).map_or_else(
+                        || "Unavailable".into(),
+                        |v| {
+                            let name = self.set_scores.get(v).and_then(|s| s.recipe.as_deref()).unwrap_or(match k {
+                                EXTRACTOR => "Finder",
+                                ARTWORK => "Recognizer",
+                                _ => "Set",
+                            });
+                            format!("{}  ·  {}", ui::recipe_label(name), ui::run_time(v))
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("   +   ")
+        };
+        let mut buttons = vec![
+            ui::secondary_button(
+                "pick-runs",
+                if self.history { "Hide versions" } else { "Compare versions" },
+                Some(IconName::ChartLine),
+            )
+            .on_click(cx.listener(|p, _, _, cx| {
+                p.history = !p.history;
+                p.examples = false;
+                cx.notify();
+            }))
+            .into_any_element(),
+        ];
+        if !pipeline && !self.history {
+            if let Some(version) = self.version(self.tab, B)
+                && self.reports.contains_key(&(self.tab, version.clone()))
+            {
+                let key = (self.tab, version.clone());
+                buttons.push(
+                    ui::secondary_button("close-report", "Close report", None)
+                        .on_click(cx.listener(move |p, _, _, cx| {
+                            p.reports.remove(&key);
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+            } else {
+                buttons.push(
+                    ui::secondary_button(
+                        "load-report",
+                        if self.reading_report {
+                            "Loading…"
+                        } else if set {
+                            "Open Expo replay"
                         } else {
-                            String::new()
-                        }
-                    ))
-                }),
+                            "Training evaluation"
+                        },
+                        Some(IconName::FolderOpen),
+                    )
+                    .disabled(self.reading_report || self.version(self.tab, B).is_none())
+                    .on_click(cx.listener(|p, _, _, cx| p.load_report(cx)))
+                    .into_any_element(),
+                );
+            }
+        }
+        let has_score = if set { self.set_score_of(B).is_some() } else { self.camera_score(B).is_some() };
+        if active_report.is_none() && has_score {
+            buttons.push(
+                ui::secondary_button(
+                    "inspect-misses",
+                    if self.examples { "Back to scores" } else { "Inspect results" },
+                    Some(IconName::Search),
+                )
+                .on_click(cx.listener(|p, _, _, cx| {
+                    // A comparison can be opened from a saved report. Inspect always
+                    // drills into the selected local score, just like Close report.
+                    if p.history
+                        && p.tab != PIPELINE
+                        && let Some(version) = p.version(p.tab, B).cloned()
+                    {
+                        p.reports.remove(&(p.tab, version));
+                    }
+                    p.examples = !p.examples;
+                    p.history = false;
+                    p.offset = 0;
+                    p.example_filter = 0;
+                    cx.notify();
+                }))
+                .into_any_element(),
             );
-        let progress = self.progress.map(|(done, total)| {
-            Progress::new("benchmark-progress").value((done * 100 / total.max(1)) as f32).into_any_element()
-        });
-        let empty = self.nothing_to_score().then(|| {
-            ui::empty_state(
-                IconName::ChartLine,
-                "No models to score yet",
-                Some("Each published model leaves its phone files on this PC; those are what the benchmark runs."),
-            )
-        });
-        let unscored = (self.pair(B).is_some() && self.score_of(B).is_none()).then(|| {
-            ui::empty_state(
-                IconName::ChartLine,
-                "Extractor and artwork pair B isn't scored yet",
-                Some(
-                    "Score models runs the picked pair and every version for the charts. Label the benchmark's \
-                     photos first: Photo Library's Benchmark tab, then the Benchmark switch on Corner Annotator and \
-                     Identify Card.",
-                ),
-            )
-        });
-        let verdict = self.render_verdict();
-        let tiles = self.render_tiles();
-        let versions = (empty.is_none()).then(|| {
-            h_flex()
-                .items_start()
-                .flex_wrap()
-                .gap(px(16.))
-                .child(self.render_versions(EXTRACTOR, cx))
-                .child(self.render_versions(ARTWORK, cx))
-                .when(!self.sets.is_empty(), |el| el.child(self.render_versions(SET, cx)))
-        });
-        let set = self.render_set(cx);
-        let changes = self.render_changes(cx);
-        let sessions = self.render_sessions();
-        ui::page("model-benchmarks", true)
-            .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, actions))
-            .child(info)
-            .children(progress)
-            .children(empty)
-            .children(set)
-            .children(unscored)
-            .children(verdict)
-            .children(tiles)
-            .children(versions)
-            .children(changes)
-            .children(sessions)
+        }
+        let raw = |side| kinds.iter().filter_map(|&k| self.version(k, side).cloned()).collect::<Vec<_>>().join(" + ");
+        let same = kinds.iter().all(|&k| self.version(k, A) == self.version(k, B));
+        let b = label(B);
+        let a = label(A);
+        let status = if busy && self.cancel.is_none() && self.making_phone_files.is_none() {
+            "Refreshing · showing previous results".into()
+        } else {
+            self.status.clone()
+        };
+        let status = if active_report.is_some() && !busy {
+            "Saved report for B · Close report to return to local scores.".into()
+        } else {
+            status
+        };
+        let title = match active_report {
+            Some(Ok(goals::Report::Replay { locked: true, .. })) => "B  ·  Locked Expo replay",
+            Some(Ok(goals::Report::Replay { .. })) => "B  ·  Development Expo replay",
+            Some(Ok(_)) => "B  ·  Training evaluation",
+            Some(Err(_)) => "Report unavailable",
+            None if self.history => "Compare versions",
+            None if set => "Selected versions  ·  Toolbox development",
+            None => "Selected versions  ·  Camera benchmark",
+        };
+        let mut header = header.child(
+            ui::section(Some(title), Some(&status), buttons)
+                .when(compact, |el| el.py(px(6.)).px(px(12.)))
+                .when(active_report.is_none() && !same, |el| {
+                    el.child(ui::version_line("copy-a", format!("A   ·   {a}"), raw(A), true))
+                })
+                .child(ui::version_line("copy-b", format!("B   ·   {b}"), raw(B), false))
+                .when(active_report.is_none() && same, |el| {
+                    el.child(ui::dim("Single version · Choose a different A to compare"))
+                })
+                .children(self.jump_warning.clone().map(|message| ui::muted(message).text_color(theme::warning())))
+                .children(self.progress.map(|(done, total)| {
+                    Progress::new("benchmark-progress").value((done * 100 / total.max(1)) as f32)
+                })),
+        );
+
+        let body_id = if self.examples {
+            "benchmark-examples"
+        } else if self.history {
+            "benchmark-versions"
+        } else if active_report.is_some() {
+            "benchmark-report"
+        } else {
+            "benchmark-results"
+        };
+        let mut page = v_flex().id((body_id, self.tab)).gap(px(14.)).min_h_0().flex_1().overflow_y_scroll();
+        if self.history || kinds.iter().any(|&k| self.versions(k).0.is_empty()) {
+            page = page.child(h_flex().flex_wrap().items_start().gap(px(12.)).children(
+                kinds.iter().map(|&k| self.render_versions(k, cx).id(("version-history", k))).collect::<Vec<_>>(),
+            ));
+        }
+        if self.history {
+            return header.child(page);
+        }
+        if self.examples && has_score && active_report.is_none() {
+            return header.child(page.child(self.inspect_rows(cx)));
+        }
+        if let Some(report) = active_report {
+            return header.child(page.child(match report {
+                Ok(report) => goals::render(report),
+                Err(err) => ui::muted(format!("Report unavailable · {err}")).text_color(theme::warning()),
+            }));
+        }
+        if set {
+            if self.sets.is_empty() {
+                return header.child(page.child(ui::muted("No set export on this PC. Pull a run from Model Sync.")));
+            }
+            if let Some(s) = self.set_score_of(B) {
+                let reference = self.set_score_of(A).filter(|a| {
+                    !same
+                        && !a.comparison_id.is_empty()
+                        && goals::set_rates(a).is_some()
+                        && a.comparison_id == s.comparison_id
+                        && a.rows.len() == s.rows.len()
+                        && a.rows.len() == a.counts.photos
+                });
+                header = header.child(goals::columns(reference.is_some()).px(px(17.)));
+                page = page.child(goals::sets(s, reference.map(Arc::as_ref)))
+            }
+            page = page.children(self.render_set(cx));
+        } else if let Some(b) = self.camera_score(B) {
+            let a = self.camera_score(A).filter(|_| !same);
+            let reference = a.as_deref().filter(|s| same_camera_sample(s, &b));
+            header = header.child(goals::columns(reference.is_some()).px(px(17.)));
+            page = page.child(goals::camera(&b, reference, self.tab));
+            if !same {
+                if a.is_some() && reference.is_none() {
+                    page = page.child(
+                        ui::muted("The photo samples differ. Refresh the scores before comparing.")
+                            .text_color(theme::warning()),
+                    );
+                } else if pipeline && self.score_of(A).is_some() {
+                    page = page
+                        .children(self.render_verdict())
+                        .children(self.render_tiles().map(|tiles| tiles.id("comparison-tiles")))
+                        .children(self.render_changes(cx))
+                        .children(self.render_sessions());
+                } else if a.is_none() {
+                    page = page.child(ui::muted("A has no matching score. Score the missing runs to compare."));
+                }
+            }
+        } else {
+            let reason = if self.extractors.is_empty() || self.artworks.is_empty() {
+                "Camera scoring requires a finder and recognizer export. Prepare the missing phone files in Compare versions."
+            } else {
+                "No camera score for this selection yet. Score missing runs to include this version."
+            };
+            return header.child(page.child(ui::muted(reason)));
+        }
+
+        header.child(page)
     }
 }
 
+fn same_camera_sample(a: &BenchmarkScore, b: &BenchmarkScore) -> bool {
+    if a.rows.iter().filter(|r| r.card_present).count() != a.counts.cards
+        || a.rows.len() != b.rows.len()
+        || a.rows.len() != a.counts.photos
+        || b.rows.len() != b.counts.photos
+    {
+        return false;
+    }
+    fn labels(row: &BenchmarkRow) -> (bool, Option<&str>) {
+        (row.card_present, row.card_name.as_deref())
+    }
+    let reference: HashMap<_, _> = a.rows.iter().map(|row| (&row.photo, labels(row))).collect();
+    reference.len() == a.rows.len() && b.rows.iter().all(|row| reference.get(&row.photo) == Some(&labels(row)))
+}
 fn set_percent(value: f64) -> String {
-    format!("{:.1}%", value * 100.)
+    format!("{:.2}%", value * 100.)
 }
 
-fn set_results(side: &str, score: &SetBenchmarkScore) -> Div {
-    let s = &score.summary;
-    let rate = |value: Option<f64>| value.map_or_else(|| "—".into(), set_percent);
-    let answered = s.multi_set_accepted;
-    let correct = answered - s.multi_set_wrong;
-    let heading = v_flex().gap(px(6.)).child(ui::heading(format!("{side}  ·  {}", score.set_version), 14.));
-    let heading = heading.when_some(score.confidence_scale, |el, scale| {
-        let recipe = score.recipe.as_deref().unwrap_or("legacy");
-        el.child(ui::dim(format!("Recipe {recipe} · confidence scale {scale:.1}")))
-    });
-    heading.child(ui::stats(vec![
-        ui::stat_tile(
-            "Accepted accuracy",
-            rate(s.multi_set_precision),
-            Some(&format!("{} of {} correct", n0(correct), n0(answered))),
-        ),
-        ui::stat_tile(
-            "Coverage",
-            rate(s.coverage()),
-            Some(&format!("{} of {} answered", n0(answered), n0(s.multi_set_photos))),
-        ),
-        ui::stat_tile(
-            "Wrong answers",
-            n0(s.multi_set_wrong),
-            Some(&format!("{} unanswered", n0(s.multi_set_photos - answered))),
-        ),
-        ui::stat_tile("First-choice set", rate(s.multi_set_top1), Some("Before the cutoff")),
-        ui::stat_tile("Exact printing", rate(s.top1), Some(&format!("All {} photos", n0(score.counts.photos)))),
-    ]))
+/// A and B have already passed the photo and candidate-list compatibility check.
+fn set_comparison(a: &SetBenchmarkScore, b: &SetBenchmarkScore) -> Div {
+    let line = |label: hints::Metric, left: String, right: String, change: Div| {
+        h_flex()
+            .gap(px(10.))
+            .py(px(7.))
+            .border_b_1()
+            .border_color(theme::hairline())
+            .child(label.heading().flex_1())
+            .child(ui::muted(left).w(px(105.)))
+            .child(ui::heading(right, 16.).w(px(108.)))
+            .child(change.w(px(106.)))
+            .child(div().w(px(231.)))
+    };
+    let scale = |score: &SetBenchmarkScore| score.confidence_scale.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
+    let (l, r) = (&a.summary, &b.summary);
+    v_flex()
+        .child(line(
+            hints::ANSWERED,
+            n0(l.multi_set_accepted),
+            n0(r.multi_set_accepted),
+            goals::change_cell(Some(r.multi_set_accepted as f64 - l.multi_set_accepted as f64), 1., true),
+        ))
+        .child(line(
+            hints::EXACT,
+            percent_of(l.top1),
+            percent_of(r.top1),
+            goals::change_cell(l.top1.zip(r.top1).map(|(a, b)| (b - a) * 100.), 1., false),
+        ))
+        .child(line(hints::SCALE, scale(a), scale(b), ui::dim("90% cutoff")))
 }
 
 /// The picks kept by version name across a reload; new ones default to B = the latest, A = the one before.
@@ -1321,8 +1962,8 @@ fn short_label(version: &str) -> String {
     format!("{}-{}-{} {}:{}:{}", &date[0..4], &date[4..6], &date[6..8], &time[0..2], &time[2..4], &time[4..6])
 }
 
-/// One line of the verdict. `better`: None for no real difference.
-fn verdict_row(better: Option<bool>, title: &str, detail: String) -> Div {
+/// One line of the verdict. `better`: None for inconclusive on this sample.
+fn verdict_row(hint: hints::Metric, better: Option<bool>, title: &str, detail: String) -> Div {
     let (tone, icon) = match better {
         None => (theme::text_muted(), IconName::Equal),
         Some(true) => (theme::success(), IconName::TrendingUp),
@@ -1330,26 +1971,36 @@ fn verdict_row(better: Option<bool>, title: &str, detail: String) -> Div {
     };
     h_flex().gap(px(14.)).child(ui::icon(icon).size(px(22.)).text_color(tone)).child(
         v_flex()
+            .min_w_0()
+            .flex_1()
+            .whitespace_normal()
             .gap(px(2.))
-            .child(div().font_weight(FontWeight::BOLD).text_color(tone).child(title.to_string()))
+            .child(hint.beside(div().font_weight(FontWeight::BOLD).text_color(tone).child(title.to_string())))
             .child(ui::muted(detail)),
     )
 }
 
 /// A model compared photo by photo on its own measure: `words` = (better, worse).
-fn paired_row(model: &str, change: &model_benchmark::PairedChange, words: (&str, &str), means: String) -> Div {
+fn paired_row(
+    hint: hints::Metric,
+    model: &str,
+    change: &model_benchmark::PairedChange,
+    words: (&str, &str),
+    means: String,
+) -> Div {
     let real = change.p_value < 0.05;
     let better = change.better > change.worse;
     let title = if change.better + change.worse == 0 {
         format!("{model}: same on every photo")
     } else if !real {
-        format!("{model}: no real difference")
+        format!("{model}: inconclusive on this sample")
     } else if better {
         format!("{model}: B is better")
     } else {
         format!("{model}: B is worse, a regression")
     };
     verdict_row(
+        hint,
         real.then_some(better),
         &title,
         format!(
@@ -1364,7 +2015,11 @@ fn paired_row(model: &str, change: &model_benchmark::PairedChange, words: (&str,
 }
 
 fn luck(p_value: f64) -> &'static str {
-    if p_value >= 0.05 { "A split this small could be luck on this many photos." } else { "Too lopsided to be luck." }
+    if p_value >= 0.05 {
+        "A split this small could be luck on this many photos."
+    } else {
+        "Statistically significant on this sample."
+    }
 }
 
 /// A corner error, of the card's diagonal.
@@ -1378,7 +2033,7 @@ fn margin(value: Option<f64>) -> String {
 }
 
 fn percent(value: f64) -> String {
-    format!("{:.0}%", value * 100.)
+    format!("{:.2}%", value * 100.)
 }
 
 /// "-" when there was nothing to measure (no card photos, say).

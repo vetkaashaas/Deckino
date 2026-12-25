@@ -240,7 +240,7 @@ impl CardIdentificationPage {
     fn new(services: Arc<Services>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search any card name (Ctrl+F)").clean_on_escape());
-        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter printings by set or number"));
+        let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by set or number"));
         let subscriptions = vec![
             // Searches as you type; a slower search that finishes after a newer one is dropped (see search).
             cx.subscribe_in(&search_input, window, |page, state, event: &InputEvent, _, cx| {
@@ -437,7 +437,7 @@ impl CardIdentificationPage {
                         )
                     }
                     (Ok(()), Some(current)) if current.identity.is_none() => {
-                        "This photo has no card guess yet: use Suggest cards, or search below.".into()
+                        "Search by name or press S for suggestions.".into()
                     }
                     (Ok(()), Some(current)) => format!("Ready: {}.", current.file_name()),
                 };
@@ -495,7 +495,7 @@ impl CardIdentificationPage {
                     page.status = match result {
                         Err(error) => format!("Could not suggest cards: {error:#}"),
                         Ok(()) if suggestion.candidates.is_empty() => {
-                            format!("{} found no likely card; search below.", suggestion.model_version)
+                            format!("{} found no match. Press Ctrl+F to search.", suggestion.model_version)
                         }
                         Ok(()) => format!(
                             "Showing {}'s guesses. Saving keeps the phone's guesses too.",
@@ -577,6 +577,14 @@ impl CardIdentificationPage {
         // The last results stay up while the next keystroke's search runs, so the list doesn't flicker.
         if text.trim().encode_utf16().count() < 2 {
             self.search_results.clear();
+            if self.selected.is_none() {
+                self.status = if text.trim().is_empty() {
+                    "Search by name or press S for suggestions."
+                } else {
+                    "Search by name or part of a name."
+                }
+                .to_string();
+            }
             cx.notify();
             return Task::ready(Ok(()));
         }
@@ -595,6 +603,11 @@ impl CardIdentificationPage {
                         page.search_results = cards.into_iter().map(|card| CardChoice::create(card, None)).collect();
                         if page.search_results.is_empty() {
                             page.status = format!("No card names match \"{}\".", text.trim());
+                        } else {
+                            page.status = match page.search_results.len() {
+                                1 => "1 matching card".to_owned(),
+                                count => format!("{} matching cards", n0(count)),
+                            };
                         }
                     }
                 }
@@ -757,10 +770,9 @@ impl CardIdentificationPage {
             let _operation = coordinator.acquire("save card identity")?;
             tokio::task::spawn_blocking(move || -> Result<()> {
                 // A set picked (or "Can't tell", "Proxy") on Set Annotation stays while the card and printing do.
-                let saved = store
-                    .try_load_identity(&photo.image_path)
-                    .filter(|saved| same_id(&saved.oracle_id, &identity.oracle_id)
-                        && same_id(&saved.printing_id, &identity.printing_id));
+                let saved = store.try_load_identity(&photo.image_path).filter(|saved| {
+                    same_id(&saved.oracle_id, &identity.oracle_id) && same_id(&saved.printing_id, &identity.printing_id)
+                });
                 let printing_reviewed_utc = saved.as_ref().and_then(|saved| saved.printing_reviewed_utc);
                 let printing_unreadable_utc = saved.as_ref().and_then(|saved| saved.printing_unreadable_utc);
                 let printing_proxy_utc = saved.and_then(|saved| saved.printing_proxy_utc);
@@ -1031,7 +1043,10 @@ impl CardIdentificationPage {
                 page.printings = page.all_printings.clone();
                 let find = |id: Option<&str>| {
                     id.and_then(|id| {
-                        page.all_printings.iter().find(|printing| printing.printing_id.eq_ignore_ascii_case(id)).cloned()
+                        page.all_printings
+                            .iter()
+                            .find(|printing| printing.printing_id.eq_ignore_ascii_case(id))
+                            .cloned()
                     })
                 };
                 page.selected_printing = if page.all_printings.len() == 1 {
@@ -1039,6 +1054,14 @@ impl CardIdentificationPage {
                 } else {
                     find(saved.as_deref()).or_else(|| find(card.printing_id.as_deref()))
                 };
+                if !page.all_printings.is_empty() {
+                    page.status = if page.selected_printing.is_some() {
+                        "Check the artwork, then save."
+                    } else {
+                        "Choose the matching artwork."
+                    }
+                    .into();
+                }
                 cx.notify();
             });
         })
@@ -1215,6 +1238,10 @@ impl CardIdentificationPage {
                             .overflow_hidden()
                             .rounded(px(6.))
                             .bg(theme::color_alpha(0x00000073))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(art.is_none(), |el| el.child(ui::dim("No preview").text_size(px(11.))))
                             .children(
                                 art.map(|art| img(art).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)),
                             ),
@@ -1241,7 +1268,7 @@ impl CardIdentificationPage {
 
     /// One row of four in the printings grid (a uniform list, so only the printings in view load their art).
     fn printing_row(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let cells = (row * 4..row * 4 + 4).map(|index| {
+        let cells = (row * 3..row * 3 + 3).map(|index| {
             let Some(printing) = self.printings.get(index).cloned() else {
                 return div().flex_1().min_w_0().into_any_element();
             };
@@ -1268,15 +1295,20 @@ impl CardIdentificationPage {
                 .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
                 .on_click(cx.listener(move |page, _, _, cx| {
                     page.selected_printing = Some(printing.clone());
+                    page.status = "Check the artwork, then save.".into();
                     cx.notify();
                 }))
                 .child(
                     div()
-                        .h(px(70.))
+                        .h(px(84.))
                         .relative()
                         .overflow_hidden()
                         .rounded(px(6.))
                         .bg(theme::color_alpha(0x00000073))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(art.is_none(), |el| el.child(ui::dim("No preview").text_size(px(11.))))
                         .children(
                             art.map(|art| img(art).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)),
                         ),
@@ -1284,7 +1316,7 @@ impl CardIdentificationPage {
                 .child(
                     div()
                         .font_family(theme::MONO_FONT)
-                        .text_size(px(10.))
+                        .text_size(px(12.))
                         .text_color(theme::text_muted())
                         .text_center()
                         .truncate()
@@ -1292,7 +1324,14 @@ impl CardIdentificationPage {
                 )
                 .into_any_element()
         });
-        h_flex().items_start().gap(px(6.)).pb(px(6.)).pr(px(8.)).children(cells.collect::<Vec<_>>()).into_any_element()
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap(px(6.))
+            .pb(px(6.))
+            .pr(px(8.))
+            .children(cells.collect::<Vec<_>>())
+            .into_any_element()
     }
 
     fn command(cx: &Context<Self>, name: &'static str) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -1338,9 +1377,10 @@ impl Render for CardIdentificationPage {
             self.filter_input.update(cx, |input, cx| input.set_value("", window, cx));
         }
 
+        let compact = window.viewport_size().width < px(1240.) || window.viewport_size().height < px(800.);
         let header = ui::page_header(
             "Identify Card",
-            "Confirm or correct which card each camera photo shows.",
+            "",
             None,
             vec![
                 ui::segmented(
@@ -1362,20 +1402,24 @@ impl Render for CardIdentificationPage {
                 .mr(px(8.))
                 .into_any_element(),
                 ui::segmented(
-                    [("Newest", QueueOrder::Newest), ("Oldest", QueueOrder::Oldest), ("Weakest first", QueueOrder::Weakest)]
-                        .into_iter()
-                        .map(|(label, order)| {
-                            (
-                                label,
-                                order == self.order,
-                                cx.listener(
-                                    move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                        page.set_order(order, cx)
-                                    },
-                                ),
-                            )
-                        })
-                        .collect(),
+                    [
+                        ("Newest", QueueOrder::Newest),
+                        ("Oldest", QueueOrder::Oldest),
+                        ("Weakest first", QueueOrder::Weakest),
+                    ]
+                    .into_iter()
+                    .map(|(label, order)| {
+                        (
+                            label,
+                            order == self.order,
+                            cx.listener(
+                                move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                    page.set_order(order, cx)
+                                },
+                            ),
+                        )
+                    })
+                    .collect(),
                 )
                 .mr(px(8.))
                 .into_any_element(),
@@ -1394,15 +1438,11 @@ impl Render for CardIdentificationPage {
                     .disabled(!self.can("checkLabels"))
                     .on_click(Self::command(cx, "checkLabels"))
                     .into_any_element(),
-                ui::secondary_button("suggest-cards", "Suggest cards", Some(IconName::Sparkles))
-                    .tooltip("Show the current artwork model's guesses for this photo (S). Saving keeps the phone's guesses too.")
-                    .disabled(!self.can("suggestCards"))
-                    .on_click(Self::command(cx, "suggestCards"))
-                    .into_any_element(),
             ],
         );
 
         let found_by = h_flex()
+            .flex_wrap()
             .flex_none()
             .gap(px(10.))
             .items_center()
@@ -1457,14 +1497,20 @@ impl Render for CardIdentificationPage {
                     .child(format!("Pending  {}", n0(self.queue.len()))),
             );
 
-        let badge = self
-            .current
-            .as_ref()
-            .map(|item| recognition_badge(item.identity.as_ref()))
-            .into_iter()
-            .collect();
-        let in_photo = ui::section(Some("In the photo"), None, badge).flex_1().min_w_0().min_h_0().child(
-            ui::image_well(self.card_crop.clone().map(Into::into), "No photo to identify").flex_1().min_h(px(120.)),
+        let badge = self.current.as_ref().map(|item| recognition_badge(item.identity.as_ref())).into_iter().collect();
+        let in_photo = ui::section(Some("Source photo"), None, badge).flex_1().min_w_0().min_h_0().child(
+            ui::image_well(
+                self.card_crop.clone().map(Into::into),
+                if self.is_busy {
+                    "Loading photo…"
+                } else if self.current.is_some() {
+                    "Preparing photo…"
+                } else {
+                    "No photo to identify"
+                },
+            )
+            .flex_1()
+            .min_h(px(120.)),
         );
 
         // The chosen printing's art, or the card's while that printing's image isn't downloaded: one file looked at.
@@ -1478,69 +1524,95 @@ impl Render for CardIdentificationPage {
         let saved_printing_text = match &self.selected_printing {
             Some(printing) => printing.label.clone(),
             None if self.has_printing_choice() => {
-                format!("Pick the artwork in the photo · {} artworks", n0(self.all_printings.len()))
+                format!("{} artworks available", n0(self.all_printings.len()))
             }
             None => String::new(),
         };
-        let printing_rows = self.printings.len().div_ceil(4);
-        let saved_as = ui::section(Some("Will be saved as"), None, vec![])
+        let printing_rows = self.printings.len().div_ceil(3);
+        let changes_printing = self
+            .current
+            .as_ref()
+            .and_then(|item| item.identity.as_ref())
+            .and_then(|identity| identity.printing_id.as_deref())
+            .zip(self.selected_printing.as_ref())
+            .is_some_and(|(old, new)| !old.eq_ignore_ascii_case(&new.printing_id));
+        let saved_as = ui::section(Some("Selected artwork"), None, vec![])
+            .id("card-artwork-detail")
+            .overflow_y_scroll()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .child(
                 ui::image_well(
                     saved_art,
-                    if self.selected.is_some() { "Card image not downloaded yet" } else { "Pick a card" },
+                    if self.selected.is_some() { "Artwork unavailable" } else { "Choose a card to see its artwork." },
                 )
                 .flex_1()
                 .min_h(px(120.)),
             )
-            .child(
-                v_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.))
-                    .my(px(12.))
-                    .child(
-                        ui::heading(
-                            self.selected
-                                .as_ref()
-                                .map_or_else(|| "Pick a card".to_string(), |selected| selected.name.clone()),
-                            24.,
+            .when(self.selected.is_some(), |el| {
+                el.child(
+                    v_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(2.))
+                        .my(px(6.))
+                        .child(
+                            ui::heading(
+                                self.selected
+                                    .as_ref()
+                                    .map_or_else(|| "Pick a card".to_string(), |selected| selected.name.clone()),
+                                24.,
+                            )
+                            .text_center(),
                         )
-                        .text_center(),
-                    )
-                    .child(
-                        div()
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(12.))
-                            .text_color(theme::text_muted())
-                            .child(saved_printing_text),
-                    ),
-            )
-            // Always drawn, even for one printing or none: the art above keeps one size while paging through photos.
-            .child(Input::new(&self.filter_input).small().rounded_full().prefix(ui::icon(IconName::Search).small()))
-            .child(
-                div().flex_none().h(px(230.)).mt(px(8.)).child(
-                    uniform_list(
-                        "printings",
-                        printing_rows,
-                        cx.processor(|page, range: Range<usize>, _, cx| {
-                            range.map(|row| page.printing_row(row, cx)).collect::<Vec<_>>()
+                        .child(
+                            div()
+                                .font_family(theme::MONO_FONT)
+                                .text_size(px(12.))
+                                .text_color(theme::text_muted())
+                                .child(saved_printing_text),
+                        )
+                        .when(changes_printing, |el| {
+                            el.child(
+                                ui::dim("Saving a different printing clears its previous set review.")
+                                    .text_color(theme::warning()),
+                            )
                         }),
-                    )
-                    .track_scroll(&self.printing_scroll)
-                    .size_full(),
-                ),
-            );
+                )
+            })
+            .when(!self.all_printings.is_empty(), |el| {
+                el.child(Input::new(&self.filter_input).small().prefix(ui::icon(IconName::Search).small())).child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .h(px(if compact || printing_rows <= 1 { 122. } else { 244. }))
+                        .mt(px(8.))
+                        .child(
+                            uniform_list(
+                                "printings",
+                                printing_rows,
+                                cx.processor(|page, range: Range<usize>, _, cx| {
+                                    range.map(|row| page.printing_row(row, cx)).collect::<Vec<_>>()
+                                }),
+                            )
+                            .track_scroll(&self.printing_scroll)
+                            .size_full(),
+                        ),
+                )
+            });
 
         // While the box has text, its results take the candidates' place: no scrolling past them to the search.
         let searching = !self.search_text.trim().is_empty();
         let tiles = self.choice_tiles(searching, cx);
-        let empty = match (searching, tiles.is_empty()) {
-            (true, true) => Some("No matches yet. Any part of the name works, in any order."),
-            (false, true) => Some("No model candidates. Search for the card above."),
-            _ => None,
+        let empty = if searching && tiles.is_empty() {
+            Some(if self.search_text.trim().encode_utf16().count() < 2 {
+                "Type at least two characters."
+            } else {
+                "Try part of the name. Words can be in any order."
+            })
+        } else {
+            None
         };
         let choices = ui::section(None, None, vec![])
             .flex_1()
@@ -1550,8 +1622,15 @@ impl Render for CardIdentificationPage {
                     .rounded_full()
                     .cleanable(true)
                     .prefix(ui::icon(IconName::Search).small())
-                    .mb(px(10.)),
+                    .mb(px(8.)),
             )
+            .when(self.current.is_some(), |el| {
+                el.child(ui::secondary_button("suggest-cards", "Suggest cards", Some(IconName::Sparkles))
+                    .tooltip("Show the current artwork model's guesses for this photo (S). Saving keeps the phone's guesses too.")
+                    .disabled(!self.can("suggestCards"))
+                    .on_click(Self::command(cx, "suggestCards"))
+                    .w_full().mb(px(8.)))
+            })
             .child(
                 v_flex()
                     .id("choices")
@@ -1573,7 +1652,7 @@ impl Render for CardIdentificationPage {
                 ui::primary_button(
                     "confirm",
                     if self.selected.is_some() && self.selected_printing.is_none() && !self.all_printings.is_empty() {
-                        "Pick the printing to save"
+                        "Choose artwork to save"
                     } else {
                         "Save card & next"
                     },
@@ -1635,9 +1714,15 @@ impl Render for CardIdentificationPage {
                             .on_click(Self::command(cx, "moveNext")),
                     ),
             )
-            .child(div().text_size(px(12.)).text_color(theme::text_muted()).line_clamp(3).child(self.status.clone()));
+            .child(div().text_size(px(13.)).text_color(theme::text_muted()).line_clamp(3).child(self.status.clone()));
 
-        let side = v_flex().flex_none().w(px(340.)).min_h_0().gap(px(12.)).child(choices).child(actions);
+        let side = v_flex()
+            .flex_none()
+            .w(px(if compact { 268. } else { 326. }))
+            .min_h_0()
+            .gap(px(12.))
+            .child(choices)
+            .child(actions);
 
         let hint = h_flex()
             .flex_none()
@@ -1669,9 +1754,13 @@ impl Render for CardIdentificationPage {
                 .flex_none(),
             )
             .child(found_by)
-            .child(info)
+            .child(if self.is_busy && self.current.is_none() {
+                ui::muted("Loading the identification queue…")
+            } else {
+                info
+            })
             .child(h_flex().flex_1().min_h_0().items_stretch().gap(px(16.)).child(in_photo).child(saved_as).child(side))
-            .child(hint)
+            .when(!compact, |el| el.child(hint))
     }
 }
 

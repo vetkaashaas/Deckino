@@ -25,8 +25,9 @@ pub struct PageEntry {
 
 const GROUPS: &[(&str, &[&str])] = &[
     ("Data", &["sync", "datasetSync", "modelSync"]),
-    ("Capture", &["annotator", "cardIdentification", "setAnnotation", "photoLibrary"]),
-    ("Models", &["extractionTraining", "runner", "setTraining", "modelBenchmarks"]),
+    ("Annotation", &["annotator", "cardIdentification", "setAnnotation", "photoLibrary"]),
+    ("Training", &["extractionTraining", "runner", "setTraining"]),
+    ("Evaluation", &["modelBenchmarks"]),
 ];
 
 /// The sidebar's footer: the version, or what the update button waits for (set by the update check in main.rs).
@@ -42,6 +43,7 @@ pub struct UpdateStatus {
 pub struct Shell {
     pages: Vec<PageEntry>,
     current: usize,
+    collapsed: bool,
     pub update: Entity<UpdateStatus>,
     events: Entity<AppEvents>,
     dialog_focus: FocusHandle,
@@ -58,7 +60,12 @@ impl Shell {
         let events = AppEvents::global(cx);
         let subscriptions = vec![
             // Toasts go to the component library's notification list; dialogs are drawn here.
-            cx.observe_in(&events, window, |_, events, window, cx| {
+            cx.observe_in(&events, window, |shell, events, window, cx| {
+                if events.read(cx).benchmark_request.is_some()
+                    && let Some(index) = shell.pages.iter().position(|p| p.key == "modelBenchmarks")
+                {
+                    shell.open(index, window, cx);
+                }
                 let toasts = events.update(cx, |events, _| std::mem::take(&mut events.toasts));
                 for (message, tone) in toasts {
                     let note = match tone {
@@ -73,8 +80,15 @@ impl Shell {
             }),
             cx.observe(&update, |_, _, cx| cx.notify()),
         ];
-        let shell =
-            Self { pages, current: 0, update, events, dialog_focus: cx.focus_handle(), _subscriptions: subscriptions };
+        let shell = Self {
+            pages,
+            collapsed: false,
+            current: 0,
+            update,
+            events,
+            dialog_focus: cx.focus_handle(),
+            _subscriptions: subscriptions,
+        };
         if let Some(opened) = shell.pages.first().and_then(|page| page.opened.clone()) {
             opened(window, cx);
         }
@@ -95,12 +109,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn render_sidebar(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&self, compact: bool, collapsible: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let brand = if compact {
             div()
                 .flex()
                 .justify_center()
-                .pb(px(22.))
+                .pb(px(14.))
                 .child(
                     div()
                         .flex()
@@ -118,8 +132,8 @@ impl Shell {
                 .gap(px(8.))
                 .pt(px(2.))
                 .px(px(8.))
-                .pb(px(22.))
-                .child(img("deckino/logo-original.svg").h(px(26.)).w(px(118.)))
+                .pb(px(14.))
+                .child(img("deckino/logo-original.svg").h(px(26.)).w(px(98.)))
                 .child(
                     div()
                         .text_size(px(12.))
@@ -151,16 +165,19 @@ impl Shell {
                     let item = h_flex()
                         .id(page.key)
                         .gap(px(12.))
-                        .h(px(40.))
+                        .h(px(36.))
                         .px(px(12.))
-                        .rounded_full()
+                        .rounded(px(8.))
                         .text_size(px(14.))
                         .font_weight(FontWeight::MEDIUM)
                         .cursor_pointer()
                         .when(compact, |el| el.justify_center().px_0())
                         .map(|el| {
                             if active {
-                                el.bg(theme::brand_gradient()).text_color(theme::text())
+                                el.bg(theme::tint_strong())
+                                    .border_l_2()
+                                    .border_color(theme::violet())
+                                    .text_color(theme::text())
                             } else {
                                 el.text_color(theme::text_muted())
                                     .hover(|el| el.bg(theme::color_alpha(0xFFFFFF0D)).text_color(theme::text()))
@@ -199,22 +216,38 @@ impl Shell {
                     });
                 if compact { button.tooltip(text) } else { button.label(text) }
             }))
+            .when(compact && !update.version_status.is_empty(), |el| {
+                el.child(ui::icon_button("version", IconName::Info, update.version_status.clone()))
+            })
+            .when(collapsible, |el| {
+                el.child(
+                    ui::icon_button(
+                        "sidebar-density",
+                        if compact { IconName::PanelLeftOpen } else { IconName::PanelLeftClose },
+                        if compact { "Show navigation labels" } else { "Collapse navigation" },
+                    )
+                    .on_click(cx.listener(|shell, _, _, cx| {
+                        shell.collapsed = !shell.collapsed;
+                        cx.notify();
+                    })),
+                )
+            })
             .when(!compact && !update.version_status.is_empty(), |el| {
                 el.child(ui::dim(update.version_status.clone()).text_center())
             });
 
         v_flex()
             .flex_none()
-            .w(px(if compact { 76. } else { 244. }))
+            .w(px(if compact { 66. } else { 218. }))
             .h_full()
             .pt(px(20.))
-            .px(px(14.))
+            .px(px(10.))
             .pb(px(16.))
             .border_r_1()
             .border_color(theme::hairline())
-            .bg(theme::color_alpha(0x0B06108C))
+            .bg(theme::color_alpha(0x14111CFF))
             .child(brand)
-            .child(v_flex().id("groups").flex_1().min_h_0().overflow_y_scroll().gap(px(18.)).children(groups))
+            .child(v_flex().id("groups").flex_1().min_h_0().overflow_y_scroll().gap(px(14.)).children(groups))
             .child(footer)
     }
 
@@ -287,7 +320,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let compact = window.viewport_size().width < px(1180.);
+        let compact = self.collapsed || window.viewport_size().width < px(1100.);
         let dialog = self.render_dialog(window, cx);
         div()
             .relative()
@@ -295,9 +328,20 @@ impl Render for Shell {
             .bg(theme::background())
             .text_color(theme::text())
             .font_family(theme::BODY_FONT)
-            .child(h_flex().size_full().items_start().child(self.render_sidebar(compact, cx)).child(
-                div().flex_1().min_w_0().h_full().overflow_hidden().child(self.pages[self.current].view.clone()),
-            ))
+            .child(
+                h_flex()
+                    .size_full()
+                    .items_start()
+                    .child(self.render_sidebar(compact, window.viewport_size().width >= px(1100.), cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.pages[self.current].view.clone()),
+                    ),
+            )
             .children(dialog)
     }
 }

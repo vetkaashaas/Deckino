@@ -61,11 +61,11 @@ pub fn heading(text: impl Into<SharedString>, size: f32) -> Div {
 }
 
 pub fn muted(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(13.)).text_color(theme::text_muted()).child(text.into())
+    div().text_size(px(14.)).text_color(theme::text_muted()).child(text.into())
 }
 
 pub fn dim(text: impl Into<SharedString>) -> Div {
-    div().text_size(px(12.)).text_color(theme::text_dim()).child(text.into())
+    div().text_size(px(13.)).text_color(theme::text_dim()).child(text.into())
 }
 
 /// A dot in the tone's colour; `pulse` breathes while something runs.
@@ -83,7 +83,7 @@ pub fn dot(id: impl Into<ElementId>, tone: Tone, pulse: bool) -> AnyElement {
 
 /// The page itself: fills the main area; `scroll` pages scroll as a whole, the others lay out to fit.
 pub fn page(id: impl Into<ElementId>, scroll: bool) -> Stateful<Div> {
-    let page = v_flex().id(id).size_full().gap(px(18.)).pt(px(28.)).px(px(32.)).pb(px(24.));
+    let page = v_flex().id(id).size_full().gap(px(14.)).pt(px(20.)).px(px(22.)).pb(px(16.));
     if scroll { page.overflow_y_scroll() } else { page.overflow_hidden() }
 }
 
@@ -103,16 +103,16 @@ pub fn page_header(
             v_flex()
                 .gap(px(4.))
                 .min_w_0()
-                .child(h_flex().gap(px(12.)).child(heading(title, 28.)).children(status))
+                .child(h_flex().flex_wrap().gap(px(10.)).child(heading(title, 29.)).children(status))
                 .when(!subtitle.is_empty(), |el| el.child(muted(subtitle).max_w(px(720.)))),
         )
-        .child(h_flex().gap(px(8.)).flex_wrap().justify_end().children(actions))
+        .child(h_flex().min_w_0().gap(px(6.)).flex_wrap().justify_end().children(actions))
 }
 
 /// A glass card with an optional title, subtitle and actions on the right. Add the content with `.child`.
 pub fn section(title: Option<&str>, subtitle: Option<&str>, actions: Vec<AnyElement>) -> Div {
     let card =
-        v_flex().flex_none().p(px(20.)).rounded(px(22.)).bg(theme::glass()).border_1().border_color(theme::hairline());
+        v_flex().flex_none().p(px(16.)).rounded(px(12.)).bg(theme::glass()).border_1().border_color(theme::hairline());
     if title.is_none() && actions.is_empty() {
         return card;
     }
@@ -121,22 +121,21 @@ pub fn section(title: Option<&str>, subtitle: Option<&str>, actions: Vec<AnyElem
             .justify_between()
             .items_start()
             .gap(px(12.))
-            .mb(px(16.))
+            .mb(px(12.))
             .child(
                 v_flex()
                     .gap(px(2.))
                     .min_w_0()
-                    .children(title.map(|title| heading(title.to_string(), 16.)))
+                    .children(title.map(|title| heading(title.to_string(), 18.)))
                     .children(subtitle.filter(|s| !s.is_empty()).map(|s| muted(s.to_string()))),
             )
-            .child(h_flex().gap(px(8.)).children(actions)),
+            .child(h_flex().min_w_0().gap(px(6.)).flex_wrap().justify_end().children(actions)),
     )
 }
 
-/// Tiles that wrap, each at least 150px wide.
 /// pages.module.css `.split`: a fixed-width column of cards, scrolling on its own, beside one that takes the rest.
 pub fn split(left: impl IntoElement, right: impl IntoElement, window: &Window) -> Div {
-    let column = if window.viewport_size().width <= px(1400.) { 360. } else { 440. };
+    let column = if window.viewport_size().width <= px(1350.) { 346. } else { 400. };
     h_flex()
         .flex_1()
         .min_h_0()
@@ -164,23 +163,23 @@ pub fn stats(tiles: Vec<AnyElement>) -> Div {
 pub fn stat_tile(label: impl Into<SharedString>, value: impl Into<SharedString>, caption: Option<&str>) -> AnyElement {
     v_flex()
         .flex_1()
-        .flex_basis(px(150.))
-        .min_w(px(150.))
+        .flex_basis(px(135.))
+        .min_w(px(135.))
         .py(px(12.))
         .px(px(14.))
-        .rounded(px(14.))
-        .bg(theme::tint())
+        .rounded(px(8.))
+        .bg(theme::color_alpha(0xFFFFFF08))
         .border_1()
-        .border_color(theme::color_alpha(0x7911CB40))
+        .border_color(theme::color_alpha(0xFFFFFF12))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(13.))
                 .text_color(theme::text_muted())
                 .font_weight(FontWeight::MEDIUM)
                 .child(label.into()),
         )
         .child(heading(value, 24.).line_height(relative(1.2)))
-        .children(caption.map(|caption| dim(caption.to_string()).truncate()))
+        .children(caption.map(|caption| dim(caption.to_string())))
         .into_any_element()
 }
 
@@ -204,7 +203,7 @@ pub fn status_pill(tone: Tone, text: impl Into<SharedString>) -> AnyElement {
 
 /// The main action of a page: rounded, in the brand gradient.
 pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>, icon_name: Option<IconName>) -> Button {
-    let button = Button::new(id).primary().rounded(px(999.)).label(label);
+    let button = Button::new(id).primary().rounded(px(8.)).label(label);
     match icon_name {
         Some(name) => button.icon(icon(name)),
         None => button,
@@ -217,7 +216,7 @@ pub fn secondary_button(
     label: impl Into<SharedString>,
     icon_name: Option<IconName>,
 ) -> Button {
-    let button = Button::new(id).rounded(px(999.)).label(label);
+    let button = Button::new(id).rounded(px(8.)).label(label);
     match icon_name {
         Some(name) => button.icon(icon(name)),
         None => button,
@@ -226,7 +225,7 @@ pub fn secondary_button(
 
 /// A round icon-only button with a tooltip.
 pub fn icon_button(id: impl Into<ElementId>, name: IconName, tooltip: impl Into<SharedString>) -> Button {
-    Button::new(id).ghost().rounded(px(999.)).icon(icon(name)).tooltip(tooltip)
+    Button::new(id).ghost().rounded(px(8.)).icon(icon(name)).tooltip(tooltip)
 }
 
 /// A job's start button, which becomes its Cancel button while the job runs. A job that can't be cancelled passes no
@@ -244,7 +243,7 @@ pub fn run_button(
     if busy {
         Button::new(id)
             .danger()
-            .rounded(px(999.))
+            .rounded(px(8.))
             .icon(icon(IconName::CircleStop))
             .label("Cancel")
             .min_w(px(120.))
@@ -415,9 +414,10 @@ pub fn step_list(id: &str, stages: &[Stage]) -> Div {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
+                                    .min_w_0()
+                                    .whitespace_normal()
                                     .when(matches!(tone, Tone::Pending | Tone::Neutral), |el| {
                                         el.text_color(theme::text_muted())
                                     })
@@ -449,6 +449,7 @@ pub fn step_list(id: &str, stages: &[Stage]) -> Div {
 /// The activity log: follows the newest line unless scrolled up; a click selects a line to copy. A page owns one
 /// (`cx.new(|_| LogView::new(...))`) and adds lines with `push`.
 pub struct LogView {
+    expanded: bool,
     /// Empty shows "Activity log"; the training pages put the job's status here.
     pub title: SharedString,
     folder: Option<PathBuf>,
@@ -464,6 +465,7 @@ impl LogView {
     pub fn new(title: impl Into<SharedString>, folder: Option<PathBuf>) -> Self {
         Self {
             title: title.into(),
+            expanded: false,
             folder,
             lines: Vec::new(),
             selected: None,
@@ -517,6 +519,27 @@ impl LogView {
 impl Render for LogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_lines = !self.lines.is_empty();
+        if !has_lines {
+            let title_is_log = self.title.is_empty() || self.title.as_ref() == "Activity log";
+            let title = if self.title.is_empty() { "Activity log".into() } else { self.title.clone() };
+            return h_flex()
+                .justify_between()
+                .gap(px(12.))
+                .p(px(16.))
+                .rounded(px(12.))
+                .bg(theme::glass())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(heading(title, 17.))
+                        .when(title_is_log, |el| el.child(dim("Progress and any errors will appear here."))),
+                )
+                .children(self.folder.clone().map(|folder| {
+                    icon_button("log-open-folder", IconName::FolderOpen, "Open the log folder")
+                        .on_click(move |_, _, _| crate::events::open_folder(&folder))
+                }));
+        }
         let mut actions = vec![
             icon_button("log-copy-selected", IconName::Copy, "Copy selected line")
                 .disabled(self.selected.is_none())
@@ -594,7 +617,28 @@ impl Render for LogView {
         };
 
         let title = if self.title.is_empty() { SharedString::from("Activity log") } else { self.title.clone() };
-        section(Some(&title), None, actions).size_full().min_h_0().child(
+        let expanded = self.expanded && has_lines;
+        actions.insert(
+            0,
+            secondary_button(
+                "log-expand",
+                if expanded { "Hide log".to_string() } else { format!("Activity ({})", self.lines.len()) },
+                None,
+            )
+            .disabled(!has_lines)
+            .on_click(cx.listener(|page, _, _, cx| {
+                page.expanded = !page.expanded;
+                cx.notify();
+            }))
+            .into_any_element(),
+        );
+        let panel = section(Some(&title), None, actions);
+        if !expanded {
+            return panel.children(
+                self.lines.last().filter(|line| !line.contains("{\"")).map(|line| dim(line.clone()).truncate()),
+            );
+        }
+        panel.size_full().min_h_0().child(
             div()
                 .flex_1()
                 .min_h(px(120.))
@@ -653,6 +697,8 @@ pub fn image_well(source: Option<ImageSource>, placeholder: &str) -> Div {
                 .text_size(px(13.))
                 .text_color(theme::text_dim())
                 .text_center()
+                .min_w_0()
+                .whitespace_normal()
                 .child(placeholder.to_string()),
         ),
     }
@@ -684,7 +730,7 @@ pub fn file_name_link(file_name: String, path: Option<PathBuf>) -> Div {
 /// A photo that ticks on and off with a click. Its name and tick sit under it, then any further caption. A tick
 /// highlights it, or with `dim_unticked` (a list kept unless left out) an untick dims it.
 pub fn photo_tile(
-    id: impl Into<ElementId>,
+    id: (&'static str, usize),
     image: Option<ImageSource>,
     name: impl Into<SharedString>,
     checked: bool,
@@ -730,13 +776,14 @@ pub fn photo_tile(
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .min_w_0()
+                                .text_size(px(14.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()
                                 .when(dimmed, |el| el.text_color(theme::text_dim()))
                                 .child(name.clone()),
                         )
-                        .child(Checkbox::new(SharedString::from(format!("tick-{name}"))).checked(checked).small()),
+                        .child(Checkbox::new(("photo-tick", id.1)).checked(checked).small()),
                 )
                 .children(caption),
         )
@@ -746,9 +793,10 @@ pub fn photo_tile(
 /// tabs and the labelling pages' library switch.
 pub fn segmented<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(choices: Vec<(&'static str, bool, F)>) -> Div {
     h_flex()
-        .flex_none()
+        .flex_wrap()
+        .min_w_0()
         .p(px(2.))
-        .rounded_full()
+        .rounded(px(8.))
         .bg(theme::color_alpha(0x0000004D))
         .border_1()
         .border_color(theme::hairline())
@@ -757,16 +805,17 @@ pub fn segmented<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(choices: V
                 .id(label)
                 .flex()
                 .items_center()
-                .h(px(28.))
-                .px(px(14.))
-                .rounded_full()
+                .flex_none()
+                .h(px(30.))
+                .px(px(10.))
+                .rounded(px(8.))
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .whitespace_nowrap()
                 .cursor_pointer()
                 .map(|el| {
                     if active {
-                        el.bg(theme::brand_gradient()).text_color(theme::text())
+                        el.bg(theme::tint_strong()).text_color(theme::text())
                     } else {
                         el.text_color(theme::text_muted()).hover(|el| el.text_color(theme::text()))
                     }
@@ -774,4 +823,93 @@ pub fn segmented<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(choices: V
                 .on_click(on_click)
                 .child(label)
         }))
+}
+
+/// Full identifiers are useful when comparing runs on two machines.
+pub fn version_line(id: &'static str, label: String, raw: String, muted_line: bool) -> Div {
+    h_flex().gap(px(6.)).child(if muted_line { muted(label) } else { muted(label).text_color(theme::text()) }).child(
+        icon_button(id, IconName::Copy, format!("Copy {raw}"))
+            .small()
+            .on_click(move |_, _, cx| crate::events::copy_text(cx, raw.clone())),
+    )
+}
+
+/// Use the timestamp encoded in the run ID, never the date the model was downloaded.
+pub fn run_time(version: &str) -> String {
+    version
+        .rsplit_once("-run-")
+        .and_then(|(_, stamp)| stamp.get(..15))
+        .and_then(|stamp| chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%S").ok())
+        .map(|time| time.format("%-d %b %Y · %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| version.to_owned())
+}
+
+pub fn recipe_label(name: &str) -> &str {
+    deckino_core::set_identifier_workflow::SetRecipe::ALL
+        .into_iter()
+        .find(|recipe| recipe.name() == name)
+        .map(|recipe| recipe.label())
+        .unwrap_or(name)
+}
+
+pub fn current_model(version: Option<&str>, detail: impl Into<SharedString>, actions: Vec<AnyElement>) -> Div {
+    let card = section(None, None, vec![]).py(px(12.)).gap(px(3.)).child(
+        h_flex()
+            .justify_between()
+            .gap(px(6.))
+            .child(heading("Current model", 17.))
+            .child(h_flex().gap(px(4.)).children(actions)),
+    );
+    match version {
+        Some(v) => {
+            card.child(version_line("copy-current-version", run_time(v), v.to_owned(), false)).child(dim(detail))
+        }
+        None => card.child(muted("No model on this PC. Train one or pull a run in Model Sync.")),
+    }
+}
+
+pub fn training_readiness(checking: bool, ready: bool, detail: impl Into<SharedString>) -> Div {
+    let (label, tone) = if checking {
+        ("Checking this PC…", Tone::Neutral)
+    } else if ready {
+        ("Ready to train", Tone::Success)
+    } else {
+        ("Setup required", Tone::Warning)
+    };
+    section(None, None, vec![])
+        .py(px(12.))
+        .gap(px(5.))
+        .child(h_flex().gap(px(8.)).child(dot("readiness-dot", tone, checking)).child(heading(label, 17.)))
+        .child(muted(if checking {
+            SharedString::from("Checking Python, GPU and disk space…")
+        } else {
+            detail.into()
+        }))
+}
+
+pub fn benchmark_button(kind: crate::events::BenchmarkModel, version: Option<String>) -> AnyElement {
+    secondary_button(("open-benchmarks", kind as usize), "Benchmarks", Some(IconName::ChartLine))
+        .on_click(move |_, _, cx| {
+            crate::events::AppEvents::global(cx).update(cx, |events, cx| {
+                events.benchmark_request = Some((kind, version.clone()));
+                cx.notify();
+            })
+        })
+        .into_any_element()
+}
+pub fn cancel_check(on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
+    secondary_button("cancel-check", "Cancel check", Some(IconName::CircleStop)).on_click(on_cancel).into_any_element()
+}
+
+/// Keep the stage list in view when the log is collapsed. Expanded logs retain a bounded viewport.
+pub fn job_detail(id: &'static str, stages: &[Stage], log: Entity<LogView>) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .gap(px(12.))
+        .overflow_y_scroll()
+        .child(log)
+        .child(section(Some("Stages"), None, vec![]).child(step_list(id, stages)))
 }

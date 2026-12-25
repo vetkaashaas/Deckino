@@ -1,6 +1,8 @@
 //! Set Identifier: trains the model that tells apart the printings sharing one artwork, from Scryfall's images of
 //! every paper printing plus the photos labelled on Set Annotation, on an NVIDIA GPU (the laptop: never this AMD PC).
 
+mod dashboard;
+
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -10,11 +12,13 @@ use deckino_core::error::{check, is_cancelled};
 use deckino_core::identity_production_workflow::ProductionWorkflowOutcome;
 use deckino_core::n0;
 use deckino_core::services::Services;
+use deckino_core::set_dashboard::SetDashboard;
 use deckino_core::set_identifier_workflow::{EPOCHS, SetIdentifierSnapshot, SetRecipe, SetRunOptions};
 use deckino_core::training_environment::{CudaTrainingProfile, TrainingEnvironmentService};
 use deckino_core::training_run_sync::TrainingRunSyncService;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -27,20 +31,27 @@ use super::runner::{QUEUED_STATUS, share_run};
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName, LogView, Tone};
 use crate::{events, rt};
+use dashboard::Panel;
 
 const DISPLAY_NAME: &str = "Set Identifier";
-const DESCRIPTION: &str = "Train the model that picks the exact printing among the ones sharing an artwork, on an NVIDIA GPU. It learns from Scryfall's images of every printing and the photos labelled on Set Annotation.";
+const DESCRIPTION: &str = "Review training photos and train the model to tell apart printings that share an artwork.";
 
-pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
-    let page = cx.new(|cx| SetTrainingPage::new(services, cx));
+pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> PageEntry {
+    let page = cx.new(|cx| SetTrainingPage::new(services, window, cx));
     let opened = page.clone();
+    let left = page.clone();
     PageEntry {
         key: "setTraining",
         name: DISPLAY_NAME.into(),
         icon: IconName::Layers,
         view: page.into(),
         opened: Some(Rc::new(move |_, cx| opened.update(cx, |page, cx| page.refresh(cx)))),
-        left: None,
+        left: Some(Rc::new(move |cx| {
+            left.update(cx, |page, _| {
+                page.visible = false;
+                page.stop_dashboard();
+            })
+        })),
     }
 }
 
@@ -82,13 +93,31 @@ struct SetTrainingPage {
     sequence: Option<(usize, usize)>,
     /// current-set.json, read with the snapshot: never from render.
     current_model: Option<String>,
+    current_scores: Option<Value>,
+    visible: bool,
+    training: bool,
+    panel: Panel,
+    report: Option<SetDashboard>,
+    report_error: Option<String>,
+    report_cancel: Option<CancellationToken>,
+    search: Entity<InputState>,
+    coverage_page: usize,
+    _search_subscription: Subscription,
     is_busy: bool,
     cancel: Option<CancellationToken>,
 }
 
 impl SetTrainingPage {
-    fn new(services: Arc<Services>, cx: &mut Context<Self>) -> Self {
+    fn new(services: Arc<Services>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let log = cx.new(|_| LogView::new("", Some(services.paths.logs_root.clone())).bounded(MAXIMUM_LOG_LINES));
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search by set name or code").clean_on_escape());
+        let subscription = cx.subscribe_in(&search, window, |page, _, event: &InputEvent, _, cx| {
+            if let InputEvent::Change = event {
+                page.coverage_page = 1;
+                cx.notify();
+            }
+        });
         Self {
             services,
             log,
@@ -101,13 +130,25 @@ impl SetTrainingPage {
             early_stop: false,
             sequence: None,
             current_model: None,
+            current_scores: None,
+            visible: false,
+            training: false,
+            panel: Panel::Dataset,
+            report: None,
+            report_error: None,
+            report_cancel: None,
+            search,
+            coverage_page: 1,
+            _search_subscription: subscription,
             is_busy: false,
             cancel: None,
         }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.visible = true;
         self.refresh_snapshot(cx);
+        self.refresh_dashboard(cx);
         if !self.checked && !self.is_busy {
             self.checked = true;
             self.check_requirements(cx);
@@ -117,13 +158,21 @@ impl SetTrainingPage {
     fn refresh_snapshot(&mut self, cx: &mut Context<Self>) {
         let services = self.services.clone();
         let inspect = rt::spawn(async move {
-            services.set_workflow.inspect().map(|snapshot| (snapshot, services.set_suggestions.current_model()))
+            let snapshot = services.set_workflow.inspect()?;
+            let current = services.set_suggestions.current_model();
+            let scores = current.as_ref().and_then(|version| {
+                let path = services.paths.artifact_root(version).join("set-evaluation.json");
+                serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+            });
+            Ok((snapshot, current, scores))
         });
         cx.spawn(async move |this, cx| {
             let result = inspect.await;
             let _ = this.update(cx, |page, cx| {
                 match result {
-                    Ok((snapshot, current)) => (page.snapshot, page.current_model) = (Some(snapshot), current),
+                    Ok((snapshot, current, scores)) => {
+                        (page.snapshot, page.current_model, page.current_scores) = (Some(snapshot), current, scores);
+                    }
                     Err(error) => page.status = format!("Could not read the last run: {error:#}").into(),
                 }
                 cx.notify();
@@ -183,6 +232,12 @@ impl SetTrainingPage {
     }
 
     fn train_recipes(&mut self, recipes: Vec<SetRecipe>, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+        self.stop_dashboard();
+        self.panel = Panel::Activity;
+        self.training = true;
         let profile = self.profile.clone();
         let early_stop = self.early_stop_enabled();
         self.start("Training the set identifier…", cx, move |services, feed, cancel| async move {
@@ -307,6 +362,10 @@ impl SetTrainingPage {
                 page.sequence = None;
                 page.cancel = None;
                 page.refresh_snapshot(cx);
+                if page.training {
+                    page.training = false;
+                    page.refresh_dashboard(cx);
+                }
                 cx.notify();
             });
         })
@@ -431,7 +490,10 @@ impl Render for SetTrainingPage {
         ));
 
         let snapshot = self.snapshot.as_ref();
-        let evaluation = snapshot.and_then(|snapshot| snapshot.evaluation.as_ref());
+        let evaluation = snapshot
+            .and_then(|snapshot| snapshot.evaluation.as_ref())
+            .filter(|_| self.training || snapshot.is_some_and(|s| s.model_version == self.current_model))
+            .or(self.current_scores.as_ref());
         let current = self.current_model.clone();
         let gpu = match (&self.profile, self.environment_ready) {
             (Some(profile), true) => (Tone::Success, format!("{} · batch {}", profile.gpu_name, profile.batch_size)),
@@ -554,6 +616,6 @@ impl Render for SetTrainingPage {
 
         ui::page("set-training", false)
             .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, actions))
-            .child(ui::split(column, self.log.clone(), window))
+            .child(ui::split(column, self.dashboard_panel(cx), window))
     }
 }

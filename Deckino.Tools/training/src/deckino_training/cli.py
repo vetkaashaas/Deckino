@@ -7,7 +7,7 @@ from typing import Sequence
 import torch
 
 from . import artwork, commands, extraction
-from .events import fail
+from .events import emit, fail
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -358,6 +358,10 @@ def build_parser() -> argparse.ArgumentParser:
     extraction_mobile_parser.add_argument("--checkpoint", type=Path)
     extraction_mobile_parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default="cpu")
 
+    dashboard = subparsers.add_parser("set-dashboard", help="Inspect real training photos without starting a run")
+    dashboard.add_argument("--data-root", type=Path, required=True)
+    dashboard.add_argument("--model-version")
+
     set_train_parser = subparsers.add_parser(
         "train-set", help="Train the set identifier on printings sharing an artwork")
     set_train_parser.add_argument("--recipe", choices=RECIPES,
@@ -474,6 +478,10 @@ def run(arguments: argparse.Namespace) -> int:
     if arguments.command == "card-identity-worker":
         from .identity_suggestions import run_identity_worker
         return run_identity_worker(arguments.training_root, arguments.model_version)
+    if arguments.command == "set-dashboard":
+        from .set_dashboard import dashboard
+        emit("set_dashboard", **dashboard(arguments.data_root, arguments.model_version))
+        return 0
     if arguments.command == "train-set":
         from .set_identifier import train_set
         train_set(arguments.data_root, arguments.artifacts_root, arguments.model_version, arguments.epochs,

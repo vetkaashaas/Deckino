@@ -6,7 +6,7 @@ import json
 import math
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -25,6 +25,7 @@ class SetPhoto:
     corners: tuple[tuple[float, float], ...]
     oracle_id: str
     printing_id: str
+    reviewed_utc: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)

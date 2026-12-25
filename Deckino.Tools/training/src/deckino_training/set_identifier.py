@@ -22,7 +22,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,6 +46,7 @@ from .camera_augmentation import CameraDegradation, _convolve_separable_gaussian
 from .events import TrainingTimer, emit
 from .extraction_phone import phone_frame, phone_frame_size
 from .model import NORMALIZE_MEAN, NORMALIZE_STD, ArcMarginProduct, EmbeddingNetwork, enable_cuda_tf32, hardlink_or_copy
+from .set_dashboard import SNAPSHOT, save_snapshot
 from .set_splits import PhotoSplit, SetPhoto, benchmark_cohort, split_photos
 
 SET_SCHEMA_VERSION = 1
@@ -204,7 +205,8 @@ def load_printing_faces(data_root: Path, check_files: bool = True) -> tuple[list
     return faces, report
 
 
-def load_set_photos(root: Path) -> list[SetPhoto]:
+def load_set_photos(root: Path, *, review: Counter[str] | None = None,
+                    shared: set[str] | None = None) -> list[SetPhoto]:
     """Photos under ``root`` whose set was checked (``PrintingReviewedUtc``) and whose four corners are drawn."""
     photos: list[SetPhoto] = []
     for identity_path in sorted(root.rglob("*._identity.json")):
@@ -212,10 +214,13 @@ def load_set_photos(root: Path) -> list[SetPhoto]:
             identity = json.loads(identity_path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
-        if identity.get("Status") not in LABEL_STATUSES or not identity.get("OracleId") \
-                or not identity.get("PrintingId") or not identity.get("PrintingReviewedUtc"):
+        if identity.get("Status") not in LABEL_STATUSES or not identity.get("OracleId") or not identity.get("PrintingId"):
             continue
         if identity.get("PrintingUnreadableUtc") or identity.get("PrintingProxyUtc"):
+            if review is not None:
+                review["proxy" if identity.get("PrintingProxyUtc") else "unreadable"] += 1
+            continue
+        if not identity.get("PrintingReviewedUtc") and review is None:
             continue
         annotation_path = identity_path.with_name(identity_path.name.replace("._identity.json", "._annotations.json"))
         if not annotation_path.is_file():
@@ -229,19 +234,24 @@ def load_set_photos(root: Path) -> list[SetPhoto]:
             continue
         image_path = identity_path.parent / identity["ImageFile"]
         if image_path.parent == identity_path.parent and image_path.is_file():
+            if not identity.get("PrintingReviewedUtc"):
+                if review is not None and shared is not None and identity["PrintingId"].lower() in shared:
+                    review["pending"] += 1
+                continue
             photos.append(SetPhoto(image_path, tuple((annotation[name]["X"], annotation[name]["Y"]) for name in CORNER_NAMES),
-                                   identity["OracleId"].lower(), identity["PrintingId"].lower()))
+                                   identity["OracleId"].lower(), identity["PrintingId"].lower(), identity["PrintingReviewedUtc"]))
     return photos
 
 
-def _camera_split(data_root: Path, faces: Sequence[PrintingFace]) -> tuple[PhotoSplit, list[SetPhoto], int]:
+def _camera_split(data_root: Path, faces: Sequence[PrintingFace], *, review: Counter[str] | None = None,
+                  shared: set[str] | None = None) -> tuple[PhotoSplit, list[SetPhoto], list[SetPhoto]]:
     camera = data_root / "training" / "camera"
-    labelled = load_set_photos(camera / "imports")
+    labelled = load_set_photos(camera / "imports", review=review, shared=shared)
     benchmark = load_set_photos(camera / "benchmark")
     printings = {face.printing_id for face in faces}
     eligible = [photo for photo in labelled if photo.printing_id in printings]
     split = split_photos(data_root, eligible, benchmark)
-    return split, benchmark_cohort(benchmark), len(labelled)
+    return split, benchmark_cohort(benchmark), labelled
 
 
 def _corner_box(width: int, height: int) -> list[tuple[float, float]]:
@@ -828,7 +838,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     faces = _classes(output, found, resume is not None)
     if len(faces) < 2:
         raise ValueError("Fewer than two printings share an artwork: download the printing images first")
-    split, _, labelled_count = _camera_split(data_root, faces)
+    split, _, labelled = _camera_split(data_root, faces)
     photos, photo_candidates = _photo_candidates(split.training, faces)
     checkpoint = torch.load(resume, map_location="cpu", weights_only=False) if resume is not None else None
     previous = checkpoint["config"] if checkpoint is not None else {}
@@ -846,7 +856,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     real_pairs = min(REAL_PAIRS_PER_BATCH, len(photos), batch_size // 2 - 2)
     early_stop = early_stop and val_evaluator.active
     emit("set_dataset", early_stop=early_stop, printings=len({face.printing_id for face in faces}), faces=len(faces),
-         artworks=len({face.illustration_id for face in faces}), labelled_photos=labelled_count, benchmark_excluded=split.excluded,
+         artworks=len({face.illustration_id for face in faces}), labelled_photos=len(labelled), benchmark_excluded=split.excluded,
          training_photos=len(photos), validation_photos=len(val_evaluator.eligible), recipe=recipe,
          calibration_photos=len(split.calibration) if independent else 0, **excluded)
 
@@ -886,7 +896,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
     config = {"set_schema_version": SET_SCHEMA_VERSION, "model_version": model_version, "card_size": list(CARD_SIZE),
               "embedding_dim": EMBEDDING_DIM, "classes": len(faces), "batch_size": batch_size, "epochs": epochs,
               "learning_rate": learning_rate, "seed": seed, "real_photos": len(photos),
-              "camera_split": "oracle-v1", "split_fingerprint": split.fingerprint,
+              "camera_split": "oracle-v1", "split_fingerprint": split.fingerprint, "dataset_snapshot": SNAPSHOT,
               "benchmark_excluded": split.excluded,
               "real_photo_pairs_per_batch": real_pairs, "group_cap": GROUP_CAP,
               "validation_photos": len(val_evaluator.eligible), "recipe": recipe,
@@ -915,6 +925,7 @@ def train_set(data_root: Path, artifacts_root: Path, model_version: str, epochs:
         random.seed(seed + start_epoch)
         np.random.seed(seed + start_epoch)
         emit("set_checkpoint_resumed", completed_epoch=start_epoch)
+    save_snapshot(output, data_root, config, split, labelled, faces, resuming=checkpoint is not None)
     _write_json(output / "configuration.json", config)
 
     sampler = GroupBatchSampler(faces, max(2, batch_size // 2 - real_pairs), seed + start_epoch)

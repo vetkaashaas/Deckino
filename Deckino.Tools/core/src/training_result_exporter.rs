@@ -612,8 +612,15 @@ impl TrainingResultExporter {
                     bail!("Cannot export: {name} is missing.");
                 }
             }
-            let sources =
+            let mut sources: Vec<_> =
                 SET_FILES.iter().map(|name| (artifact_root.join(name), format!("artifacts/{name}"))).collect();
+            // Optional for runs predating per-photo snapshots. Import already extracts all verified artifacts.
+            let snapshot = artifact_root.join("set-dataset.json");
+            if snapshot.is_file() {
+                sources.push((snapshot, "artifacts/set-dataset.json".into()));
+            } else if read_json(&artifact_root.join("configuration.json"))?["dataset_snapshot"].is_string() {
+                bail!("Cannot export: set-dataset.json is missing.");
+            }
             this.write_zip(&version, sources, true, 1, cancel, Self::SET_IDENTITY_KIND, None, None, true)
         })
         .await

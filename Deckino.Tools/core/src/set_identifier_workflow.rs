@@ -22,6 +22,7 @@ use crate::identity_production_workflow::{
 use crate::n0;
 use crate::paths::TrainingPaths;
 use crate::python::PythonProcessRunner;
+use crate::set_dashboard::SetDashboard;
 use crate::training_environment::CudaTrainingProfile;
 use crate::training_result_exporter::TrainingResultExporter;
 use crate::training_run_sync::TrainingRunSyncService;
@@ -162,6 +163,27 @@ impl SetIdentifierWorkflowService {
         printing_images: Arc<CardImageService>,
     ) -> Self {
         Self { paths, runner, exporter, bulk_data_sync, card_images, printing_images }
+    }
+
+    /// Use the newest finished run available here, including models pulled from the training PC.
+    pub async fn dashboard(&self, cancel: &CancellationToken) -> Result<SetDashboard> {
+        ensure!(
+            self.paths.virtual_environment_python().is_file(),
+            "Install the training runtime on Embedding Training first."
+        );
+        let mut command = cli!["set-dashboard", "--data-root", self.paths.data_root];
+        if let Some(version) = crate::model_benchmark::set_versions(&self.paths).into_iter().max() {
+            command.extend(["--model-version".into(), version]);
+        }
+        let result =
+            run_training_cli_raw(&self.runner, &self.paths, command, "set-dashboard", &|_, _| {}, cancel).await?;
+        if let Some(message) = last_event(&result.events, "error").and_then(|e| e["message"].as_str()) {
+            anyhow::bail!("{message}");
+        }
+        ensure_success(&result)?;
+        let report =
+            last_event(&result.events, "set_dashboard").context("The training runtime returned no dataset report.")?;
+        Ok(serde_json::from_value(report.clone())?)
     }
 
     pub fn inspect(&self) -> Result<SetIdentifierSnapshot> {

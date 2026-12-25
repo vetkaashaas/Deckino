@@ -154,7 +154,7 @@ impl Shell {
                             .pb(px(6.))
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_dim())
+                            .text_color(theme::lavender())
                             .child(label.to_uppercase()),
                     )
                 })
@@ -174,13 +174,10 @@ impl Shell {
                         .when(compact, |el| el.justify_center().px_0())
                         .map(|el| {
                             if active {
-                                el.bg(theme::tint_strong())
-                                    .border_l_2()
-                                    .border_color(theme::violet())
-                                    .text_color(theme::text())
+                                el.bg(theme::brand_gradient()).text_color(theme::text())
                             } else {
                                 el.text_color(theme::text_muted())
-                                    .hover(|el| el.bg(theme::color_alpha(0xFFFFFF0D)).text_color(theme::text()))
+                                    .hover(|el| el.bg(theme::tint()).text_color(theme::text()))
                             }
                         })
                         .child(ui::icon(page.icon))
@@ -245,7 +242,7 @@ impl Shell {
             .pb(px(16.))
             .border_r_1()
             .border_color(theme::hairline())
-            .bg(theme::color_alpha(0x14111CFF))
+            .bg(theme::surface())
             .child(brand)
             .child(v_flex().id("groups").flex_1().min_h_0().overflow_y_scroll().gap(px(14.)).children(groups))
             .child(footer)
@@ -325,7 +322,7 @@ impl Render for Shell {
         div()
             .relative()
             .size_full()
-            .bg(theme::background())
+            .bg(theme::page_gradient())
             .text_color(theme::text())
             .font_family(theme::BODY_FONT)
             .child(

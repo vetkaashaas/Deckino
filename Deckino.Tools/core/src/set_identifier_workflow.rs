@@ -40,6 +40,7 @@ pub const EPOCHS: i32 = 20;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SetRecipe {
+    // Saved runs from before recipe selection have no recipe field and used Baseline.
     #[default]
     Baseline,
     Balanced,
@@ -138,8 +139,6 @@ impl SetState {
 pub struct SetRunOptions {
     pub recipe: SetRecipe,
     pub early_stop: bool,
-    /// Only for consecutive runs under the same workspace lease.
-    pub reuse_catalogue: bool,
 }
 
 pub struct SetIdentifierWorkflowService {
@@ -190,7 +189,7 @@ impl SetIdentifierWorkflowService {
         Ok(match self.load()? {
             Some(state) => snapshot(&state),
             None => SetIdentifierSnapshot {
-                recipe: SetRecipe::default(),
+                recipe: SetRecipe::Combined,
                 early_stop: false,
                 outcome: ProductionWorkflowOutcome::Ready,
                 summary: "Ready to train the set identifier.".into(),
@@ -241,14 +240,12 @@ impl SetIdentifierWorkflowService {
                 state
             }
             _ => {
-                let mut fresh = SetState::new(options.recipe, options.early_stop);
-                if options.reuse_catalogue {
-                    for id in ["catalogue", "images"] {
-                        let stage = fresh.stage(id);
-                        stage.status = ProductionStageStatus::Passed;
-                        stage.detail = "Using the same printings and images as the preceding recipe.".into();
-                    }
-                }
+                // A missing checkpoint must not silently turn a legacy resume into a new legacy run.
+                ensure!(
+                    options.recipe == SetRecipe::Combined,
+                    "The previous run can no longer be resumed. Choose Start Fresh to train Combined."
+                );
+                let mut fresh = SetState::new(SetRecipe::Combined, options.early_stop);
                 // Versions have second precision. Never pick up an existing last.pt on a fresh start.
                 if self.paths.artifact_root(&fresh.model_version).try_exists()? {
                     fresh.model_version.push_str(&format!("-{}", uuid::Uuid::new_v4().simple()));

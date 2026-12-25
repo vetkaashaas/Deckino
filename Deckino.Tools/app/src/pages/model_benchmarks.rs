@@ -737,7 +737,7 @@ impl ModelBenchmarksPage {
                     .rounded(px(14.))
                     .bg(theme::tint())
                     .border_1()
-                    .border_color(theme::color_alpha(0x7911CB40))
+                    .border_color(theme::accent_border())
                     .child(
                         h_flex().mb(px(6.)).child(
                             div()

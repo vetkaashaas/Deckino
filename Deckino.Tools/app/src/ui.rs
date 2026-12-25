@@ -168,15 +168,11 @@ pub fn stat_tile(label: impl Into<SharedString>, value: impl Into<SharedString>,
         .py(px(12.))
         .px(px(14.))
         .rounded(px(8.))
-        .bg(theme::color_alpha(0xFFFFFF08))
+        .bg(theme::tint())
         .border_1()
-        .border_color(theme::color_alpha(0xFFFFFF12))
+        .border_color(theme::accent_border())
         .child(
-            div()
-                .text_size(px(13.))
-                .text_color(theme::text_muted())
-                .font_weight(FontWeight::MEDIUM)
-                .child(label.into()),
+            div().text_size(px(13.)).text_color(theme::lavender()).font_weight(FontWeight::MEDIUM).child(label.into()),
         )
         .child(heading(value, 24.).line_height(relative(1.2)))
         .children(caption.map(|caption| dim(caption.to_string())))
@@ -815,9 +811,9 @@ pub fn segmented<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(choices: V
                 .cursor_pointer()
                 .map(|el| {
                     if active {
-                        el.bg(theme::tint_strong()).text_color(theme::text())
+                        el.bg(theme::brand_gradient()).text_color(theme::text())
                     } else {
-                        el.text_color(theme::text_muted()).hover(|el| el.text_color(theme::text()))
+                        el.text_color(theme::text_muted()).hover(|el| el.bg(theme::tint()).text_color(theme::text()))
                     }
                 })
                 .on_click(on_click)

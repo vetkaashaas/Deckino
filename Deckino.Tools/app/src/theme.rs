@@ -26,24 +26,30 @@ pub fn lavender() -> Hsla {
     color(0xC79BF2)
 }
 pub fn background() -> Hsla {
-    color(0x100E15)
+    color(0x0B0610)
 }
 pub fn surface() -> Hsla {
-    color(0x191620)
+    color(0x160D1F)
 }
-/// Opaque panel surface for consistent contrast across nested layouts.
-pub fn glass() -> Hsla {
-    surface()
+/// Deckino.com's purple wash, precomposed over the page background.
+pub fn page_gradient() -> Background {
+    linear_gradient(180., linear_color_stop(color(0x1A082A), 0.), linear_color_stop(background(), 1.))
 }
-/// rgba(255, 255, 255, 0.10)
+/// Keep panels opaque so stacked content has the same contrast everywhere.
+pub fn glass() -> Background {
+    linear_gradient(180., linear_color_stop(color(0x1C1028), 0.), linear_color_stop(surface(), 1.))
+}
 pub fn hairline() -> Hsla {
-    color_alpha(0xFFFFFF1A)
+    lavender().opacity(0.15)
 }
 pub fn tint() -> Hsla {
-    color_alpha(0xAD82FA20)
+    purple().opacity(0.18)
 }
 pub fn tint_strong() -> Hsla {
-    color_alpha(0xAD82FA38)
+    purple().opacity(0.36)
+}
+pub fn accent_border() -> Hsla {
+    color(0xB059FF).opacity(0.32)
 }
 pub fn text() -> Hsla {
     color(0xFFFFFF)
@@ -101,9 +107,9 @@ pub fn apply(cx: &mut App) {
         c.primary_hover = color(0x8A1FDE);
         c.primary_active = purple_deep();
         c.primary_foreground = text();
-        c.secondary = color_alpha(0xFFFFFF0F);
-        c.secondary_hover = color_alpha(0xFFFFFF1A);
-        c.secondary_active = color_alpha(0xFFFFFF24);
+        c.secondary = lavender().opacity(0.09);
+        c.secondary_hover = lavender().opacity(0.16);
+        c.secondary_active = lavender().opacity(0.23);
         c.secondary_foreground = text();
         c.danger = danger();
         c.danger_hover = color(0xFF1A3C);
@@ -115,9 +121,9 @@ pub fn apply(cx: &mut App) {
         c.warning_foreground = background();
         c.info = violet();
         c.info_foreground = text();
-        c.button = color_alpha(0xFFFFFF0F);
-        c.button_hover = color_alpha(0xFFFFFF1A);
-        c.button_active = color_alpha(0xFFFFFF24);
+        c.button = c.secondary;
+        c.button_hover = c.secondary_hover;
+        c.button_active = c.secondary_active;
         c.button_foreground = text();
         c.button_primary = purple();
         c.button_primary_hover = color(0x8A1FDE);
@@ -128,7 +134,7 @@ pub fn apply(cx: &mut App) {
         c.button_danger_active = color(0xA8001C);
         c.button_danger_foreground = text();
         c.list = background();
-        c.list_hover = color_alpha(0xFFFFFF0A);
+        c.list_hover = tint();
         c.list_active = tint_strong();
         c.list_active_border = violet();
         c.progress_bar = purple();
@@ -150,7 +156,7 @@ pub fn apply(cx: &mut App) {
         c.title_bar_border = hairline();
         c.table = background();
         c.table_head = surface();
-        c.table_hover = color_alpha(0xFFFFFF0A);
+        c.table_hover = tint();
         c.table_active = tint_strong();
         c.table_active_border = violet();
         c.table_row_border = hairline();

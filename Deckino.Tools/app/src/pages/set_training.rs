@@ -60,7 +60,6 @@ enum Update {
     Status(String),
     Profile(Option<CudaTrainingProfile>, bool, Option<&'static str>),
     Snapshot(SetIdentifierSnapshot),
-    Recipe(SetRecipe, usize, usize),
 }
 
 #[derive(Clone)]
@@ -89,10 +88,7 @@ struct SetTrainingPage {
     blocker: Option<&'static str>,
     checked: bool,
     snapshot: Option<SetIdentifierSnapshot>,
-    recipe: SetRecipe,
     early_stop: bool,
-    sequence: Option<(usize, usize)>,
-    queued_recipes: Vec<SetRecipe>,
     /// current-set.json, read with the snapshot: never from render.
     current_model: Option<String>,
     current_scores: Option<Value>,
@@ -130,10 +126,7 @@ impl SetTrainingPage {
             blocker: None,
             checked: false,
             snapshot: None,
-            recipe: SetRecipe::default(),
             early_stop: false,
-            sequence: None,
-            queued_recipes: Vec::new(),
             current_model: None,
             current_scores: None,
             visible: false,
@@ -204,94 +197,57 @@ impl SetTrainingPage {
         });
     }
 
+    fn run_options(&self) -> SetRunOptions {
+        match self.snapshot.as_ref().filter(|s| s.unfinished) {
+            Some(run) => SetRunOptions { recipe: run.recipe, early_stop: run.early_stop },
+            None => SetRunOptions { recipe: SetRecipe::Combined, early_stop: self.early_stop },
+        }
+    }
+
     fn train(&mut self, cx: &mut Context<Self>) {
-        let recipe = self.snapshot.as_ref().filter(|s| s.unfinished).map_or(self.recipe, |s| s.recipe);
-        self.train_recipes(vec![recipe], cx);
-    }
-
-    fn confirm_sequence(&mut self, recipes: &[SetRecipe], cx: &mut Context<Self>) {
-        let recipes = recipes.to_vec();
-        let order = recipes.iter().map(|r| r.label()).collect::<Vec<_>>().join(" → ");
-        let limit = if self.early_stop_enabled() { "Up to " } else { "" };
-        let answer = events::ask(
-            cx,
-            "Train recipes in sequence?",
-            format!(
-                "{order}\n\n{limit}{EPOCHS} epochs per recipe. Each model becomes current on this PC and uploads when connected. \
-                 Nothing is published to the app. Keep Toolbox open. Cancel stops the entire sequence."
-            ),
-            "Start sequence",
-            Some("Cancel"),
-        );
-        cx.spawn(async move |this, cx| {
-            if answer.await.unwrap_or(false) {
-                let _ = this.update(cx, |page, cx| page.train_recipes(recipes, cx));
-            }
-        })
-        .detach();
-    }
-
-    fn early_stop_enabled(&self) -> bool {
-        self.snapshot.as_ref().filter(|s| s.unfinished).map_or(self.early_stop, |s| s.early_stop)
-    }
-
-    fn train_recipes(&mut self, recipes: Vec<SetRecipe>, cx: &mut Context<Self>) {
         if self.is_busy {
             return;
         }
         self.stop_dashboard();
         self.panel = Panel::Activity;
         self.training = true;
-        self.queued_recipes = recipes.clone();
+        let options = self.run_options();
         let profile = self.profile.clone();
-        let early_stop = self.early_stop_enabled();
         self.start("Training the set identifier…", cx, move |services, feed, cancel| async move {
             let profile = profile.ok_or_else(|| anyhow!("Check requirements to select a compatible NVIDIA GPU."))?;
             let _awake = KeepAwake::new();
             let lease = services.coordinator.wait(&cancel, || feed.send(Update::Status(QUEUED_STATUS.into()))).await?;
-            let mut lease = Some(lease);
+            check(&cancel)?;
+            let label = options.recipe.label();
+            let status = format!("Training {label}");
+            feed.line(&status, None);
+            feed.send(Update::Status(status));
             let line_feed = feed.clone();
             let on_line = move |line: &str, parsed: Option<&Value>| line_feed.line(line, parsed);
             let on_progress = |snapshot: SetIdentifierSnapshot| feed.send(Update::Snapshot(snapshot));
-            let mut summary = String::new();
-            for (index, &recipe) in recipes.iter().enumerate() {
-                check(&cancel)?;
-                feed.send(Update::Recipe(recipe, index + 1, recipes.len()));
-                let status = format!("Training {} ({}/{})", recipe.label(), index + 1, recipes.len());
-                feed.line(&status, None);
-                feed.send(Update::Status(status));
-                let options = SetRunOptions { recipe, early_stop, reuse_catalogue: index > 0 };
-                let snapshot =
-                    services.set_workflow.run(&profile, options, &on_line, Some(&on_progress), &cancel).await?;
-                feed.send(Update::Snapshot(snapshot.clone()));
-                let (ProductionWorkflowOutcome::Passed | ProductionWorkflowOutcome::Warning, Some(path), Some(version)) =
-                    (snapshot.outcome, &snapshot.export_path, &snapshot.model_version)
-                else {
-                    return Err(anyhow!("{} did not complete. {}", recipe.label(), snapshot.summary));
-                };
-                // The final upload only reads the ZIP. Let the next workspace operation start.
-                if index + 1 == recipes.len() {
-                    drop(lease.take());
-                }
-                let shared = share_run(
-                    &services,
-                    TrainingRunSyncService::SET_KIND,
-                    version,
-                    path,
-                    &|status| feed.send(Update::Status(status)),
-                    &|line| feed.line(line, None),
-                    &cancel,
-                )
-                .await;
-                summary = format!("{}{shared}", snapshot.summary);
-                feed.line(&format!("{} · {summary}", recipe.label()), None);
-                check(&cancel)?;
-            }
-            if recipes.len() > 1 {
-                Ok(format!("Completed {} recipes. See the log for each result and upload.", recipes.len()))
-            } else {
-                Ok(summary)
-            }
+            let snapshot = services.set_workflow.run(&profile, options, &on_line, Some(&on_progress), &cancel).await?;
+            // Upload only reads the ZIP. Let the next workspace operation start.
+            drop(lease);
+            feed.send(Update::Snapshot(snapshot.clone()));
+            let (ProductionWorkflowOutcome::Passed | ProductionWorkflowOutcome::Warning, Some(path), Some(version)) =
+                (snapshot.outcome, &snapshot.export_path, &snapshot.model_version)
+            else {
+                return Err(anyhow!("{label} did not complete. {}", snapshot.summary));
+            };
+            let shared = share_run(
+                &services,
+                TrainingRunSyncService::SET_KIND,
+                version,
+                path,
+                &|status| feed.send(Update::Status(status)),
+                &|line| feed.line(line, None),
+                &cancel,
+            )
+            .await;
+            let summary = format!("{}{shared}", snapshot.summary);
+            feed.line(&format!("{label} · {summary}"), None);
+            check(&cancel)?;
+            Ok(summary)
         });
     }
 
@@ -304,8 +260,8 @@ impl SetTrainingPage {
             cx,
             "Start fresh?",
             format!(
-                "Archive {version} and unlock recipe selection? You won't be able to resume this run from Toolbox. \
-                 Your checkpoints, logs, photos, annotations and current model will stay on disk. Training starts when you click Train."
+                "Archive {version}? You won't be able to resume this run from Toolbox. \
+                 Your checkpoints, logs, photos, annotations and current model will stay on disk. Select Train Combined to start a new run."
             ),
             "Start Fresh",
             Some("Cancel"),
@@ -319,7 +275,7 @@ impl SetTrainingPage {
                     let _lease = services.coordinator.acquire("Start Fresh")?;
                     services.set_workflow.clear_unfinished_run(&version)?;
                     feed.send(Update::Snapshot(services.set_workflow.inspect()?));
-                    Ok("Previous run archived. Choose a recipe and click Train.".into())
+                    Ok("Previous run archived. Ready to train Combined.".into())
                 });
             });
         })
@@ -364,8 +320,6 @@ impl SetTrainingPage {
                     }
                 }
                 page.is_busy = false;
-                page.sequence = None;
-                page.queued_recipes.clear();
                 page.cancel = None;
                 page.refresh_snapshot(cx);
                 if page.training {
@@ -393,10 +347,6 @@ impl SetTrainingPage {
                 self.blocker = blocker;
                 self.profile = profile;
                 self.environment_ready = ready;
-            }
-            Update::Recipe(recipe, position, count) => {
-                self.recipe = recipe;
-                self.sequence = Some((position, count));
             }
             Update::Snapshot(snapshot) => {
                 if !snapshot.unfinished && snapshot.export_path.is_some() {
@@ -464,7 +414,7 @@ impl Render for SetTrainingPage {
         let queue = !self.is_busy && self.services.coordinator.is_busy();
         let can_train = !self.is_busy && self.environment_ready && self.profile.is_some() && self.snapshot.is_some();
         let unfinished = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.unfinished);
-        let recipe = self.snapshot.as_ref().filter(|s| s.unfinished).map_or(self.recipe, |s| s.recipe);
+        let SetRunOptions { recipe, early_stop } = self.run_options();
         let verb = if queue && can_train {
             "Queue"
         } else if unfinished {
@@ -541,90 +491,23 @@ impl Render for SetTrainingPage {
             .child(score_row(evaluation, "synthetic", "Scryfall scans"))
             .child(score_row(evaluation, "real_validation", "Held-out photos"))
             .child(score_row(evaluation, "benchmark", "Benchmark photos"));
-        let mut recipes = ui::section(None, None, vec![])
+        let settings = ui::section(Some("Training settings"), None, vec![])
             .py(px(12.))
-            .child(ui::heading(if unfinished || self.training { "Run recipe" } else { "Next training recipe" }, 17.));
-        if unfinished || self.training {
-            let prefix = match self.sequence {
-                Some((index, count)) if count > 1 => format!("Recipe {index} of {count} · "),
-                _ => String::new(),
-            };
-            recipes = recipes.child(ui::muted(format!("{prefix}{}", recipe.label())));
-            if let Some((index, _)) = self.sequence
-                && index < self.queued_recipes.len()
-            {
-                let remaining = self.queued_recipes[index..].iter().map(|r| r.label()).collect::<Vec<_>>().join(" → ");
-                recipes = recipes.child(ui::dim(format!("Up next  ·  {remaining}")));
-            }
-        } else {
-            for row in SetRecipe::ALL.chunks(3) {
-                recipes = recipes.child(ui::segmented(
-                    row.iter()
-                        .copied()
-                        .map(|option| {
-                            (
-                                option.label(),
-                                recipe == option,
-                                cx.listener(
-                                    move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                        page.recipe = option;
-                                        cx.notify();
-                                    },
-                                ),
-                            )
-                        })
-                        .collect(),
-                ));
-            }
-        }
-        let recipes = recipes.gap(px(7.)).child(ui::dim(match recipe {
-            SetRecipe::Baseline => "Whole card with set balancing.",
-            SetRecipe::Balanced => "Reduce repeat photos and give rare sets more weight.",
-            SetRecipe::Details => "Keep the whole card and enlarge the symbol, art corners and footer.",
-            SetRecipe::Hard => "Focus on similar reprints and simulate small cards in camera frames.",
-            SetRecipe::Combined => "Combine printing balance, detail crops and hard pairs.",
-        }));
-        let mut recipes = recipes.child(
-            Switch::new("set-early-stop")
-                .label("Early stopping")
-                .checked(self.early_stop_enabled())
-                .disabled(self.is_busy || unfinished)
-                .on_click(cx.listener(|page, enabled: &bool, _, cx| {
-                    page.early_stop = *enabled;
-                    cx.notify();
-                })),
-        );
-        if self.early_stop_enabled() {
-            recipes = recipes.child(ui::dim("From epoch 12, stop after 5 epochs without validation improvement."));
-        }
-        if !self.training {
-            let mut buttons = h_flex().flex_wrap().gap(px(6.));
-            if !unfinished {
-                buttons = buttons.child(
-                    ui::secondary_button("set-train-all", "Train all recipes", Some(IconName::ListPlus))
-                        .tooltip("Run Baseline, Balanced, Details, Hard pairs and Combined in order")
-                        .disabled(!can_train)
-                        .on_click(cx.listener(|page, _, _, cx| page.confirm_sequence(&SetRecipe::ALL, cx))),
-                );
-            }
-            if let Some(last) = snapshot.filter(|s| s.model_version.is_some())
-                && let Some(index) = SetRecipe::ALL.iter().position(|r| *r == last.recipe)
-            {
-                let start = index + usize::from(!unfinished);
-                let count = SetRecipe::ALL.len() - start;
-                if count > 0 && (!unfinished || count > 1) {
-                    let label = if unfinished { "Resume Sequence" } else { "Train Remaining" };
-                    buttons = buttons.child(
-                        ui::secondary_button("set-train-next", format!("{label} ({count})"), None)
-                            .disabled(!can_train)
-                            .on_click(
-                                cx.listener(move |page, _, _, cx| page.confirm_sequence(&SetRecipe::ALL[start..], cx)),
-                            ),
-                    );
-                }
-            }
-            recipes = recipes.child(buttons);
-        }
+            .gap(px(7.))
+            .child(ui::muted(format!("{} · {}{EPOCHS} epochs", recipe.label(), if early_stop { "up to " } else { "" })))
+            .child(
+                Switch::new("set-early-stop")
+                    .label("Early stopping")
+                    .checked(early_stop)
+                    .disabled(self.is_busy || unfinished)
+                    .on_click(cx.listener(|page, enabled: &bool, _, cx| {
+                        page.early_stop = *enabled;
+                        cx.notify();
+                    })),
+            )
+            .when(early_stop, |el| {
+                el.child(ui::dim("From epoch 12, stop after 5 epochs without validation improvement."))
+            });
         let scores = scores.when_some(evaluation.filter(|e| e["recipe"].is_string()), |el, report| {
             el.child(ui::dim(format!(
                 "{} calibration photos · confidence scale {}",
@@ -643,7 +526,7 @@ impl Render for SetTrainingPage {
             })
             .child(summary)
             .child(readiness)
-            .child(recipes);
+            .when(!self.training, |el| el.child(settings));
 
         ui::page("set-training", false)
             .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, actions))

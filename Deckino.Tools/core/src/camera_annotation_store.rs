@@ -18,6 +18,7 @@ use sha1::{Digest, Sha1};
 
 use crate::camera_annotation::{
     CameraDeleteResult, CameraImportDescriptor, CameraPhoto, CardAnnotation, CardIdentity, CardIdentityStatus,
+    NormalizedPoint,
 };
 use crate::camera_dataset_sync_service::CameraDatasetSyncService;
 use crate::paths::TrainingPaths;
@@ -29,8 +30,20 @@ const IMAGE_EXTENSIONS: [&str; 3] = ["jpg", "jpeg", "png"];
 // DateTime ticks (100 ns since 0001-01-01) at the Unix epoch.
 const UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
 
-/// (Valid, SourceGroup, CaptureCondition) of an annotation sidecar.
-type AnnotationSummary = (bool, Option<String>, Option<String>);
+#[derive(Clone, Default)]
+struct AnnotationSummary {
+    valid: bool,
+    source_group: Option<String>,
+    capture_condition: Option<String>,
+    corners: Option<[NormalizedPoint; 4]>,
+}
+
+/// The metadata selected by a queue and the validated corners from the same scan.
+pub struct QueuePhoto<T> {
+    pub photo: CameraPhoto,
+    pub label: T,
+    pub corners: Option<[NormalizedPoint; 4]>,
+}
 
 pub struct CameraAnnotationStore {
     paths: TrainingPaths,
@@ -160,14 +173,24 @@ impl CameraAnnotationStore {
     /// Every photo below the imports root, by path, and how many image files could not be read (corrupt, locked, or
     /// removed mid-scan).
     pub fn scan_photos(&self) -> Result<(Vec<CameraPhoto>, usize)> {
-        let imports_root = self.imports_root();
+        let (items, skipped) = self.scan_queue(|_, _| Some(()))?;
+        Ok((items.into_iter().map(|item| item.photo).collect(), skipped))
+    }
+
+    /// Select by path and annotation presence before opening photos. The selector runs on the scan workers.
+    /// A filtered photo is not counted as unreadable.
+    pub fn scan_queue<T: Send>(
+        &self,
+        select: impl Fn(&Path, bool) -> Option<T> + Sync,
+    ) -> Result<(Vec<QueuePhoto<T>>, usize)> {
+        let imports_root = full_path(self.imports_root());
         if !imports_root.is_dir() {
             return Ok((Vec::new(), 0));
         }
 
         // One directory walk; its entries already carry size and write time, so no per-file stat calls follow.
         let mut all = Vec::new();
-        for entry in walkdir::WalkDir::new(imports_root) {
+        for entry in walkdir::WalkDir::new(&imports_root) {
             // A folder or file removed mid-walk must not hide the rest of the library either.
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_file() {
@@ -175,7 +198,7 @@ impl CameraAnnotationStore {
             }
             let Ok(metadata) = entry.metadata() else { continue };
             all.push(ScannedFile {
-                path: full_path(entry.path()),
+                path: entry.into_path(),
                 length: metadata.len(),
                 modified: metadata.modified().unwrap_or(UNIX_EPOCH),
             });
@@ -184,7 +207,9 @@ impl CameraAnnotationStore {
         // differ by case.
         let mut files: HashMap<String, &ScannedFile> = HashMap::new();
         for file in &all {
-            files.entry(upper(&file.path)).or_insert(file);
+            if file.path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+                files.entry(upper(&file.path)).or_insert(file);
+            }
         }
         let descriptors = load_descriptors(&all);
         let mut images: Vec<&ScannedFile> = all.iter().filter(|file| has_image_extension(&file.path)).collect();
@@ -192,21 +217,39 @@ impl CameraAnnotationStore {
 
         let threads = std::thread::available_parallelism().map_or(4, |count| count.get());
         let chunk = images.len().div_ceil(threads).max(1);
-        let scanned: Vec<Option<CameraPhoto>> = std::thread::scope(|scope| {
+        let select = &select;
+        let mut skipped = 0;
+        let photos = std::thread::scope(|scope| {
             let workers: Vec<_> = images
                 .chunks(chunk)
                 .map(|images| {
-                    let (files, descriptors) = (&files, &descriptors);
+                    let (files, descriptors, root) = (&files, &descriptors, &imports_root);
                     scope.spawn(move || {
-                        images.iter().map(|image| self.scan_photo(image, files, descriptors)).collect::<Vec<_>>()
+                        let mut found = Vec::new();
+                        let mut unreadable = 0;
+                        for image in images {
+                            let annotation_path = Self::annotation_path_for(&image.path);
+                            let sidecar = files.get(&upper(&annotation_path));
+                            let Some(label) = select(&image.path, sidecar.is_some()) else { continue };
+                            let summary = sidecar.map(|file| self.summarize_annotation(file));
+                            let corners = summary.as_ref().and_then(|s| s.corners);
+                            match self.scan_photo(image, root, annotation_path, summary, descriptors) {
+                                Some(photo) => found.push(QueuePhoto { photo, label, corners }),
+                                None => unreadable += 1,
+                            }
+                        }
+                        (found, unreadable)
                     })
                 })
                 .collect();
-            workers.into_iter().flat_map(|worker| worker.join().expect("scan worker panicked")).collect()
+            let mut photos = Vec::new();
+            for worker in workers {
+                let (mut found, unreadable) = worker.join().expect("scan worker panicked");
+                photos.append(&mut found);
+                skipped += unreadable;
+            }
+            photos
         });
-        let total = scanned.len();
-        let photos: Vec<CameraPhoto> = scanned.into_iter().flatten().collect();
-        let skipped = total - photos.len();
         Ok((photos, skipped))
     }
 
@@ -214,14 +257,12 @@ impl CameraAnnotationStore {
     fn scan_photo(
         &self,
         image: &ScannedFile,
-        files: &HashMap<String, &ScannedFile>,
+        root: &Path,
+        annotation_path: PathBuf,
+        annotation: Option<AnnotationSummary>,
         descriptors: &[(String, CameraImportDescriptor)],
     ) -> Option<CameraPhoto> {
         let image_path = &image.path;
-        let annotation_path = Self::annotation_path_for(image_path);
-        let annotation_file = files.get(&upper(&annotation_path));
-        let (valid, source_group, capture_condition) =
-            annotation_file.map(|file| self.summarize_annotation(file)).unwrap_or_default();
         let stamp = stamp_of(image);
         let cached = self.dimensions.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&stamp).copied();
         let (width, height) = match cached {
@@ -232,25 +273,25 @@ impl CameraAnnotationStore {
                 dimensions
             }
         };
+        let has_annotation = annotation.is_some();
+        let summary = annotation.unwrap_or_default();
         let upper_image = upper(image_path);
         let descriptor = find_descriptor(&upper_image, descriptors);
         Some(CameraPhoto {
             image_path: image_path.clone(),
-            relative_path: image_path
-                .strip_prefix(full_path(self.imports_root()))
-                .unwrap_or(image_path)
-                .to_string_lossy()
-                .into_owned(),
+            relative_path: image_path.strip_prefix(root).unwrap_or(image_path).to_string_lossy().into_owned(),
             annotation_path,
-            source_group: match source_group {
+            source_group: match summary.source_group {
                 Some(group) if !group.trim().is_empty() => group,
                 _ => resolve_source_group(&upper_image, descriptor),
             },
-            capture_condition: capture_condition.or_else(|| descriptor.and_then(|d| d.capture_condition.clone())),
+            capture_condition: summary
+                .capture_condition
+                .or_else(|| descriptor.and_then(|d| d.capture_condition.clone())),
             image_width: width,
             image_height: height,
-            is_annotated: valid,
-            has_invalid_annotation: annotation_file.is_some() && !valid,
+            is_annotated: summary.valid,
+            has_invalid_annotation: has_annotation && !summary.valid,
             modified_utc: DateTime::<Utc>::from(image.modified),
             file_length: image.length,
         })
@@ -263,14 +304,21 @@ impl CameraAnnotationStore {
         }
         let Ok(loaded) = deserialize::<CardAnnotation>(&file.path) else {
             // Locked or just removed: report it as unreadable this time, but read it again on the next scan.
-            return (false, None, None);
+            return AnnotationSummary::default();
         };
-        let summary = match loaded {
-            Some(annotation) => {
-                (Self::is_valid(&annotation), Some(annotation.source_group), annotation.capture_condition)
+        let summary = loaded.map_or_else(AnnotationSummary::default, |annotation| {
+            let valid = Self::is_valid(&annotation);
+            let corners = match annotation.points() {
+                [Some(tl), Some(tr), Some(br), Some(bl)] if valid => Some([tl, tr, br, bl]),
+                _ => None,
+            };
+            AnnotationSummary {
+                valid,
+                corners,
+                source_group: Some(annotation.source_group),
+                capture_condition: annotation.capture_condition,
             }
-            None => (false, None, None),
-        };
+        });
         self.annotations.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(stamp, summary.clone());
         summary
     }
@@ -304,9 +352,6 @@ impl CameraAnnotationStore {
 
     pub fn try_load_identity(&self, image_path: &Path) -> Option<CardIdentity> {
         let path = Self::identity_path_for(image_path);
-        if !path.exists() {
-            return None;
-        }
         deserialize::<CardIdentity>(&path).ok().flatten().filter(Self::is_valid_identity)
     }
 

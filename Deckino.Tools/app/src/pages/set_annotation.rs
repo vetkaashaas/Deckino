@@ -17,7 +17,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use chrono::Utc;
 use deckino_core::camera_annotation::{CameraPhoto, CardIdentity, CardIdentityStatus, NormalizedPoint};
-use deckino_core::camera_annotation_store::{CameraAnnotationStore, order_by_queue_by};
+use deckino_core::camera_annotation_store::order_by_queue_by;
 use deckino_core::card_catalogue_lookup::CataloguePrinting;
 use deckino_core::card_geometry::CardGeometryService;
 use deckino_core::collector_ocr;
@@ -174,7 +174,7 @@ struct QueueItem {
     /// The card's width in the photo (px): CardGeometryService::card_width.
     card_width: f64,
     /// The printings sharing the labelled printing's artwork, newest first; at least two.
-    candidates: Vec<CataloguePrinting>,
+    candidates: Arc<[CataloguePrinting]>,
 }
 
 /// What a refresh found.
@@ -1035,64 +1035,59 @@ impl SetAnnotationPage {
 /// The identified photos with drawn corners, each with the printings that share its artwork. Photos whose artwork has
 /// one printing get it saved straight away (under the workspace lease, like every label save).
 async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result<Scan> {
-    let lookup = &services.card_catalogue_lookup;
-    if !lookup.has_all_printings()? {
-        bail!("Every paper printing isn't on this PC yet: run Scryfall Sync first.");
-    }
-    let store: Arc<CameraAnnotationStore> = services.photo_store(benchmark).clone();
-    let photos = tokio::task::spawn_blocking(
-        move || -> Result<Vec<(CameraPhoto, CardIdentity, Option<Vec<NormalizedPoint>>)>> {
-            let (photos, _) = store.scan_photos()?;
-            Ok(photos
-                .into_iter()
-                .filter_map(|photo| {
-                    let identity = store.try_load_identity(&photo.image_path)?;
-                    let labelled = (identity.status == CardIdentityStatus::CONFIRMED
-                        || identity.status == CardIdentityStatus::CORRECTED)
-                        && identity.oracle_id.is_some();
-                    let done = identity.printing_reviewed_utc.is_some()
-                        || identity.printing_unreadable_utc.is_some()
-                        || identity.printing_proxy_utc.is_some();
-                    let wanted = match shown {
-                        Shown::ToDo => !done,
-                        Shown::All => true,
-                        Shown::Saved => done,
-                    };
-                    if !labelled || !wanted {
-                        return None;
-                    }
-                    let annotation = photo.is_annotated.then(|| store.try_load(&photo.annotation_path)).flatten();
-                    let corners = annotation
-                        .filter(|annotation| annotation.card_present)
-                        .map(|annotation| annotation.points().into_iter().flatten().collect::<Vec<_>>())
-                        .filter(|corners| corners.len() == 4);
-                    Some((photo, identity, corners))
-                })
-                .collect())
-        },
-    )
+    let lookup = services.card_catalogue_lookup.clone();
+    let store = services.photo_store(benchmark).clone();
+    let (photos, groups) = tokio::task::spawn_blocking(move || -> Result<_> {
+        if !lookup.has_all_printings()? {
+            bail!("Every paper printing isn't on this PC yet: run Scryfall Sync first.");
+        }
+        let (photos, _) = store.scan_queue(|path, _| {
+            let identity = store.try_load_identity(path)?;
+            let labelled =
+                matches!(identity.status.as_str(), CardIdentityStatus::CONFIRMED | CardIdentityStatus::CORRECTED)
+                    && identity.oracle_id.is_some();
+            let done = identity.printing_reviewed_utc.is_some()
+                || identity.printing_unreadable_utc.is_some()
+                || identity.printing_proxy_utc.is_some();
+            let wanted = match shown {
+                Shown::ToDo => !done,
+                Shown::All => true,
+                Shown::Saved => done,
+            };
+            (labelled && wanted).then_some(identity)
+        })?;
+        let groups = lookup.shared_art_printings(photos.iter().filter_map(|item| item.label.printing_id.as_deref()))?;
+        Ok((photos, groups))
+    })
     .await??;
 
     let (mut queue, mut single, mut not_ready, mut unknown_printing) = (Vec::new(), Vec::new(), 0, 0);
-    for (photo, identity, corners) in photos {
-        let Some(printing_id) = identity.printing_id.clone() else {
+    for item in photos {
+        let (photo, identity) = (item.photo, item.label);
+        let Some(printing_id) = identity.printing_id.as_ref() else {
             not_ready += 1;
             continue;
         };
-        let mut candidates = lookup.shared_art_printings(&printing_id).await?;
+        let candidates = &groups[printing_id];
         // A printing the catalogue doesn't know (or no longer lists on paper, or Art Series): nothing to save it as.
-        if !candidates.iter().any(|candidate| candidate.printing_id.eq_ignore_ascii_case(&printing_id)) {
+        if !candidates.iter().any(|candidate| candidate.printing_id.eq_ignore_ascii_case(printing_id)) {
             unknown_printing += 1;
             continue;
         }
-        match (candidates.len(), corners) {
+        match (candidates.len(), item.corners) {
             (1, _) if identity.printing_reviewed_utc.is_none() => {
-                single.push((photo, identity, candidates.remove(0).printing_id))
+                single.push((photo, identity, candidates[0].printing_id.clone()))
             }
             (1, _) => {}
             (_, Some(corners)) => {
                 let card_width = CardGeometryService::card_width(photo.image_width, photo.image_height, &corners);
-                queue.push(QueueItem { photo, identity, corners, card_width, candidates })
+                queue.push(QueueItem {
+                    photo,
+                    identity,
+                    corners: corners.to_vec(),
+                    card_width,
+                    candidates: candidates.clone(),
+                })
             }
             (_, None) => not_ready += 1,
         }

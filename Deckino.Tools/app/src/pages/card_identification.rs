@@ -882,45 +882,48 @@ impl CardIdentificationPage {
             preferred,
             cx,
         );
-        let corners_task = self.corners_for(item.clone(), cx).shared();
-        self.current_corners = corners_task.clone();
+        self.current_corners = self.corners_for(item.clone(), cx).shared();
         cx.spawn(async move |this, cx| {
-            // The corners the photo came with show at once; the model's (its worker takes seconds to start) replace
-            // them when they come.
             let known = Corners { points: item.corners.clone(), source: item.corner_source.clone() };
             let crop = crop_card(item.photo.image_path.clone(), known.points.clone()).await;
-            let shown = this.update(cx, |page, cx| {
+            this.update(cx, |page, cx| {
                 if page.load_generation != generation {
-                    return false;
+                    return;
                 }
                 page.capture_details = describe(&item, &known, None);
                 images::release(std::mem::replace(&mut page.card_crop, crop.map(images::from_rgba)), cx);
-                cx.notify();
-                true
-            })?;
-            if shown {
-                let corners = corners_task.await;
-                let changed = corners.source != item.corner_source
-                    && this.update(cx, |page, cx| {
-                        if page.load_generation != generation {
-                            return false;
-                        }
-                        page.capture_details = describe(&item, &corners, None);
-                        cx.notify();
-                        true
-                    })?;
-                if changed {
-                    let crop = crop_card(item.photo.image_path.clone(), corners.points).await;
-                    this.update(cx, |page, cx| {
-                        if page.load_generation == generation {
-                            images::release(std::mem::replace(&mut page.card_crop, crop.map(images::from_rgba)), cx);
-                            cx.notify();
-                        }
-                    })?;
+                if item.corner_source == PHONE_CORNERS {
+                    page.refine_crop(item, cx);
                 }
-            }
+                cx.notify();
+            })?;
             candidates.await
         })
+    }
+
+    // The phone crop is usable while the extractor starts. Suggest cards still awaits the refined corners.
+    fn refine_crop(&self, item: Rc<QueueItem>, cx: &mut Context<Self>) {
+        let generation = self.load_generation;
+        let corners = self.current_corners.clone();
+        cx.spawn(async move |this, cx| {
+            let corners = corners.await;
+            if corners.source == item.corner_source
+                || !this.read_with(cx, |page, _| page.load_generation == generation).unwrap_or(false)
+            {
+                return;
+            }
+            let Some(crop) = crop_card(item.photo.image_path.clone(), corners.points.clone()).await else {
+                return;
+            };
+            let _ = this.update(cx, |page, cx| {
+                if page.load_generation == generation {
+                    page.capture_details = describe(&item, &corners, page.suggestion.as_ref());
+                    images::release(page.card_crop.replace(images::from_rgba(crop)), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn show_candidates(
@@ -1800,32 +1803,37 @@ fn scan_queue(
     order: QueueOrder,
     found_by: FoundBy,
 ) -> Result<Vec<QueueItem>> {
-    let (photos, _) = store.scan_photos()?;
     let mut flags = report.map_or_else(HashMap::new, |report| {
         report.open_flags(store.imports_root(), |path| store.try_load_identity(path))
     });
+    let (photos, _) = store.scan_queue(|path, has_annotation| {
+        let identity = store.try_load_identity(path);
+        if !found_by.matches(identity.as_ref()) {
+            return None;
+        }
+        if identity.as_ref().is_some_and(|i| i.status != CardIdentityStatus::UNREVIEWED)
+            && (flags.is_empty() || !flags.contains_key(&skip_key(path)))
+        {
+            return None;
+        }
+        if !has_annotation && identity.as_ref().and_then(|i| i.predicted_corners.as_ref()).is_none() {
+            return None;
+        }
+        Some(identity)
+    })?;
     let mut queue: Vec<QueueItem> = photos
         .into_iter()
-        .filter_map(|photo| {
-            let identity = store.try_load_identity(&photo.image_path);
-            let flag = flags.remove(&skip_key(&photo.image_path));
-            if !found_by.matches(identity.as_ref()) {
+        .filter_map(|item| {
+            let (photo, identity) = (item.photo, item.label);
+            if photo.has_invalid_annotation {
                 return None;
             }
-            if flag.is_none()
-                && identity.as_ref().is_some_and(|identity| identity.status != CardIdentityStatus::UNREVIEWED)
-            {
-                return None;
-            }
-            let annotation = if photo.is_annotated { store.try_load(&photo.annotation_path) } else { None };
-            if annotation.as_ref().is_some_and(|annotation| !annotation.card_present) || photo.has_invalid_annotation {
-                return None;
-            }
-            let (corners, source) = match &annotation {
-                Some(annotation) => (Some(annotation.points().into_iter().flatten().collect()), "annotated corners"),
-                None => (identity.as_ref().and_then(|identity| identity.predicted_corners.clone()), PHONE_CORNERS),
+            let (corners, source) = if photo.is_annotated {
+                (item.corners?.to_vec(), "annotated corners")
+            } else {
+                (identity.as_ref()?.predicted_corners.clone()?, PHONE_CORNERS)
             };
-            let corners: Vec<NormalizedPoint> = corners.filter(|corners: &Vec<NormalizedPoint>| corners.len() == 4)?;
+            let flag = flags.remove(&skip_key(&photo.image_path));
             Some(QueueItem { photo, identity, corners, corner_source: source.to_string(), flag })
         })
         .collect();

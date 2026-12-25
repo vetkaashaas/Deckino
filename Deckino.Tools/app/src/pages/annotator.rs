@@ -346,20 +346,17 @@ impl AnnotatorPage {
         let store = services.photo_store(benchmark).clone();
         let mut photos = rt::spawn(async move {
             tokio::task::spawn_blocking(move || -> Result<Vec<CameraPhoto>> {
-                let (all, _) = store.scan_photos()?;
-                let mut photos: Vec<CameraPhoto> = all
-                    .into_iter()
-                    .filter(|photo| {
-                        if reviewing {
-                            photo.is_annotated
-                        } else {
-                            !photo.is_annotated
-                                && !photo.has_invalid_annotation
-                                && (!named_only
-                                    || store.try_load_identity(&photo.image_path).as_ref().is_some_and(is_named))
-                        }
-                    })
-                    .collect();
+                let (matches, _) = store.scan_queue(|path, has_annotation| {
+                    if reviewing != has_annotation {
+                        return None;
+                    }
+                    if !reviewing && named_only && !store.try_load_identity(path).as_ref().is_some_and(is_named) {
+                        return None;
+                    }
+                    Some(())
+                })?;
+                let mut photos: Vec<_> =
+                    matches.into_iter().map(|item| item.photo).filter(|photo| !photo.has_invalid_annotation).collect();
                 order_by_queue(&mut photos, newest_first);
                 Ok(photos)
             })

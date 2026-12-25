@@ -250,9 +250,15 @@ impl CardCatalogueLookup {
 
     /// The paper printings that show the same illustration as a printing's faces, the printing itself among them,
     /// newest first: the set identifier's candidates. One printing alone means its set needs no picking.
-    pub async fn shared_art_printings(&self, printing_id: &str) -> Result<Vec<CataloguePrinting>> {
+    /// Reuse one statement for the queue, including repeated photos of the same printing.
+    pub fn shared_art_printings<'a>(
+        &self,
+        printing_ids: impl Iterator<Item = &'a str>,
+    ) -> Result<HashMap<String, Arc<[CataloguePrinting]>>> {
         let connection = self.database.open()?;
-        let mut statement = connection.prepare(&format!(
+        // Keep one consistent catalogue snapshot even if Scryfall Sync commits during a long review scan.
+        let transaction = connection.unchecked_transaction()?;
+        let mut statement = transaction.prepare(&format!(
             "SELECT c.scryfall_id AS PrintingId, c.set_code AS SetCode, s.name AS SetName,
                    c.collector_number AS CollectorNumber,
                    {PRINTING_ART} AS ArtPath
@@ -266,7 +272,14 @@ impl CardCatalogueLookup {
                 UNION SELECT $printingId)
             ORDER BY c.released_at DESC, c.set_code, length(c.collector_number), c.collector_number",
         ))?;
-        self.read_printings(&mut statement, named_params! {"$printingId": printing_id})
+        let mut groups = HashMap::new();
+        for id in printing_ids {
+            if !groups.contains_key(id) {
+                let candidates = self.read_printings(&mut statement, named_params! {"$printingId": id})?;
+                groups.insert(id.to_owned(), Arc::from(candidates));
+            }
+        }
+        Ok(groups)
     }
 
     fn read_printings(

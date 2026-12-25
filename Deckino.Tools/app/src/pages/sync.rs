@@ -177,7 +177,7 @@ impl SyncPage {
                 SyncStage::new("Prepare printing images"),
                 SyncStage::new("Download printing images"),
             ],
-            log: cx.new(|_| LogView::new("Activity log", Some(logs_root)).bounded(MAXIMUM_LOG_LINES)),
+            log: cx.new(|_| LogView::new("Activity log", Some(logs_root)).bounded(MAXIMUM_LOG_LINES).fill_when_empty()),
             busy: false,
             active_run: None,
             checked_freshness: false,
@@ -204,6 +204,7 @@ impl SyncPage {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.log.update(cx, LogView::expand);
         cx.spawn(async move |this, cx| {
             let refreshed = async {
                 Self::refresh_counts(&this, cx).await?;
@@ -269,6 +270,7 @@ impl SyncPage {
         let cancel = CancellationToken::new();
         self.active_run = Some(cancel.clone());
         self.busy = true;
+        self.log.update(cx, LogView::expand);
         self.error_message.clear();
         for stage in &mut self.stages {
             stage.reset();
@@ -912,8 +914,20 @@ impl Render for SyncPage {
             cx.listener(|page, _, _, cx| page.cancel(cx)),
         ));
 
-        let stages: Vec<ui::Stage> =
-            self.stages.iter().filter(|s| busy || s.status != PENDING).map(SyncStage::view).collect();
+        let stages = self.stages.each_ref().map(SyncStage::view);
+        let progress = gpui_kit::component::v_flex()
+            .gap(px(12.))
+            .child(ui::section(Some("Sync progress"), None, vec![]).child(ui::stage_list("sync-stages", &stages)))
+            .when(!busy, |el| {
+                el.child(
+                    ui::section(Some("Previous sync"), Some(&self.last_run_text), vec![]).gap(px(6.)).children(
+                        self.last_run_details
+                            .split(". ")
+                            .filter(|detail| !detail.is_empty())
+                            .map(|detail| ui::muted(detail.trim_end_matches('.').to_owned())),
+                    ),
+                )
+            });
         ui::page("sync-page", false)
             .child(ui::page_header(
                 DISPLAY_NAME,
@@ -975,32 +989,7 @@ impl Render for SyncPage {
                     )
                 }),
             )
-            .child(ui::split(
-                ui::section(
-                    Some(if busy { "Sync progress" } else { "Previous sync" }),
-                    (!busy).then_some(self.last_run_text.as_str()),
-                    vec![],
-                )
-                .when(!busy, |el| {
-                    el.child(
-                        gpui_kit::component::v_flex().gap(px(6.)).children(
-                            self.last_run_details
-                                .split(". ")
-                                .filter(|detail| !detail.is_empty())
-                                .map(|detail| ui::muted(detail.trim_end_matches('.').to_owned())),
-                        ),
-                    )
-                })
-                .when(
-                    !stages.is_empty()
-                        && (busy
-                            || self.has_failures
-                            || self.stages.iter().any(|s| matches!(s.status, FAILED | CANCELLED))),
-                    |el| el.child(ui::stage_list("sync-stages", &stages)),
-                ),
-                self.log.clone(),
-                window,
-            ))
+            .child(ui::split(progress, self.log.clone(), window))
     }
 }
 

@@ -446,6 +446,7 @@ pub fn step_list(id: &str, stages: &[Stage]) -> Div {
 /// (`cx.new(|_| LogView::new(...))`) and adds lines with `push`.
 pub struct LogView {
     expanded: bool,
+    fill_when_empty: bool,
     /// Empty shows "Activity log"; the training pages put the job's status here.
     pub title: SharedString,
     folder: Option<PathBuf>,
@@ -462,6 +463,7 @@ impl LogView {
         Self {
             title: title.into(),
             expanded: false,
+            fill_when_empty: false,
             folder,
             lines: Vec::new(),
             selected: None,
@@ -469,6 +471,17 @@ impl LogView {
             max_lines: None,
             on_clear: None,
         }
+    }
+
+    /// Reserve the log column even before the first line arrives.
+    pub fn fill_when_empty(mut self) -> Self {
+        self.fill_when_empty = true;
+        self
+    }
+
+    pub fn expand(&mut self, cx: &mut Context<Self>) {
+        self.expanded = true;
+        cx.notify();
     }
 
     /// Keeps only the newest `max_lines`.
@@ -519,6 +532,7 @@ impl Render for LogView {
             let title_is_log = self.title.is_empty() || self.title.as_ref() == "Activity log";
             let title = if self.title.is_empty() { "Activity log".into() } else { self.title.clone() };
             return h_flex()
+                .when(self.fill_when_empty && self.expanded, |el| el.size_full().items_start())
                 .justify_between()
                 .gap(px(12.))
                 .p(px(16.))

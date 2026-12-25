@@ -2,14 +2,14 @@
   "expo": {
     "name": "Deckino",
     "slug": "deckino",
-    "version": "0.1.11",
+    "version": "0.1.12",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "deckino",
     "userInterfaceStyle": "dark",
     "ios": {
       "bundleIdentifier": "com.deckino.app",
-      "buildNumber": "12",
+      "buildNumber": "13",
       "supportsTablet": false,
       "associatedDomains": [
         "applinks:deckino.com"
@@ -21,7 +21,7 @@
     },
     "android": {
       "package": "com.deckino.app",
-      "versionCode": 12,
+      "versionCode": 13,
       "adaptiveIcon": {
         "backgroundColor": "#7911CB",
         "foregroundImage": "./assets/images/android-icon-foreground.png",

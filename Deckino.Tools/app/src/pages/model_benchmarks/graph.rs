@@ -136,147 +136,22 @@ impl ModelBenchmarksPage {
             )
     }
     fn trend(&self, selected: usize, height: f32, count: bool, target: Option<f64>, cx: &mut Context<Self>) -> Div {
-        let values = self.runs.iter().map(|r| r.value(self.metric)).collect::<Vec<_>>();
-        if values.iter().all(Option::is_none) {
-            return ui::dim("No results recorded for this metric.").py(px(24.));
-        }
-        let mut lo = f64::INFINITY;
-        let mut hi = f64::NEG_INFINITY;
-        for v in values.iter().flatten().copied().chain(target) {
-            lo = lo.min(v);
-            hi = hi.max(v)
-        }
-        let step = [0.05, 0.1, 0.25, 0.5, 1., 2., 2.5, 5., 10., 15., 20., 25., 50., 100.]
-            .into_iter()
-            .find(|s| *s >= (hi - lo) / 4. && (!count || *s >= 1.))
-            .unwrap_or(((hi - lo) / 4.).ceil().max(1.));
-        lo = ((lo / step - 0.05).floor() * step).max(0.);
-        hi = ((hi / step + 0.05).ceil() * step).max(lo + 2. * step);
-        if !count {
-            hi = hi.min(100.);
-            lo = lo.min(hi - 2. * step).max(0.)
-        }
-        let y = |v: f64| ((hi - v) / (hi - lo)) as f32;
-        let n = values.len();
-        let x = |i: usize| if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
-        let mut points = Vec::with_capacity(n);
-        for (i, value) in values.iter().enumerate() {
-            if i > 0 && !self.runs[i].comparable {
-                points.push(None);
-            }
-            points.push(value.map(|v| (x(i), y(v))));
-        }
-        let ticks = ((hi - lo) / step).round() as usize;
-        let goal_y = target.map(y);
-        let plot = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                let at = |x: f32, y: f32| {
-                    point(bounds.origin.x + bounds.size.width * x, bounds.origin.y + bounds.size.height * y)
-                };
-                for i in 0..=ticks {
-                    let yy = i as f32 / ticks as f32;
-                    line(window, &[at(0., yy), at(1., yy)], 1., theme::hairline(), false);
-                }
-                if let Some(yy) = goal_y {
-                    line(window, &[at(0., yy), at(1., yy)], 1.4, theme::success().opacity(0.82), true)
-                }
-                // Leave gaps at missing runs and between different benchmark samples.
-                for chunk in points.split(Option::is_none) {
-                    if chunk.len() < 2 {
-                        continue;
-                    }
-                    let mut path: Vec<_> = chunk.iter().flatten().map(|&(x, y)| at(x, y)).collect();
-                    let bottom = at(0., 1.).y;
-                    path.push(point(path.last().unwrap().x, bottom));
-                    path.push(point(path[0].x, bottom));
-                    let mut area = PathBuilder::fill();
-                    area.add_polygon(&path, true);
-                    if let Ok(p) = area.build() {
-                        window.paint_path(
-                            p,
-                            linear_gradient(
-                                180.,
-                                linear_color_stop(theme::violet().opacity(0.31), 0.),
-                                linear_color_stop(theme::purple().opacity(0.025), 1.),
-                            ),
-                        )
-                    }
-                    line(window, &path[..path.len() - 2], 2.5, theme::violet(), false);
-                }
-            },
+        let runs = self
+            .runs
+            .iter()
+            .map(|run| TrendPoint {
+                version: run.version(self.pipeline_group),
+                value: run.value(self.metric),
+                comparable: run.comparable,
+            })
+            .collect::<Vec<_>>();
+        trend_chart(
+            &runs,
+            selected,
+            TrendOptions { height, count, target, precise: self.tab == EXTRACTOR && self.metric >= 2 },
+            cx,
+            |p, i, cx| p.select_run(i, true, cx),
         )
-        .absolute()
-        .size_full();
-        let mut grid =
-            div().relative().h(px(height)).flex_none().ml(px(58.)).mr(px(28.)).mt(px(12.)).mb(px(24.)).child(plot);
-        for i in 0..=ticks {
-            let v = lo + step * i as f64;
-            let label = format!("{:.2}", v);
-            let label = label.trim_end_matches('0').trim_end_matches('.');
-            grid = grid.child(
-                ui::dim(format!("{label}{}", if count { "" } else { "%" }))
-                    .absolute()
-                    .text_size(px(11.))
-                    .text_right()
-                    .top(relative(y(v)))
-                    .mt(px(-8.))
-                    .left(px(-60.))
-                    .w(px(50.)),
-            );
-        }
-        let marks = n.min(7);
-        for j in 0..marks {
-            let i = if marks == 1 { 0 } else { (j * (n - 1) + (marks - 1) / 2) / (marks - 1) };
-            grid = grid.child(
-                ui::dim(date(self.runs[i].version(self.pipeline_group), true))
-                    .absolute()
-                    .text_size(px(11.))
-                    .truncate()
-                    .top(px(height + 6.))
-                    .left(relative(x(i)))
-                    .ml(px(-31.))
-                    .w(px(62.))
-                    .text_center(),
-            );
-        }
-        for (i, value) in values.iter().enumerate() {
-            let Some(v) = *value else { continue };
-            let tip = format!(
-                "{} UTC · {}",
-                date(self.runs[i].version(self.pipeline_group), false),
-                score(v, count, self.tab == EXTRACTOR && self.metric >= 2)
-            );
-            let focus = i == selected;
-            grid = grid.child(
-                div()
-                    .id(("point", i))
-                    .absolute()
-                    .left(relative(x(i)))
-                    .top(relative(y(v)))
-                    .ml(px(-11.))
-                    .mt(px(-11.))
-                    .size(px(22.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .when(focus, |el| el.bg(theme::violet().opacity(0.24)))
-                    .hover(|s| s.bg(theme::violet().opacity(0.32)))
-                    .cursor_pointer()
-                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                    .on_click(cx.listener(move |p, _, _, cx| p.select_run(i, true, cx)))
-                    .child(
-                        div()
-                            .size(px(if focus { 12. } else { 9. }))
-                            .rounded_full()
-                            .border_2()
-                            .border_color(theme::violet())
-                            .bg(if focus { theme::text() } else { theme::surface() }),
-                    ),
-            );
-        }
-        grid
     }
     fn distribution(&self, r: &Run) -> (&'static str, &'static str, Vec<(&'static str, usize, usize)>) {
         if let Some(s) = &r.set {
@@ -378,4 +253,170 @@ fn line(window: &mut Window, points: &[Point<Pixels>], width: f32, color: Hsla, 
     if let Ok(path) = p.build() {
         window.paint_path(path, color);
     }
+}
+
+pub(in crate::pages) struct TrendPoint<'a> {
+    pub version: &'a str,
+    pub value: Option<f64>,
+    pub comparable: bool,
+}
+
+#[derive(Default)]
+pub(in crate::pages) struct TrendOptions {
+    pub height: f32,
+    pub target: Option<f64>,
+    pub count: bool,
+    pub precise: bool,
+}
+
+pub(in crate::pages) fn trend_chart<T: 'static>(
+    runs: &[TrendPoint<'_>],
+    selected: usize,
+    options: TrendOptions,
+    cx: &mut Context<T>,
+    select: impl Fn(&mut T, usize, &mut Context<T>) + Copy + 'static,
+) -> Div {
+    let TrendOptions { height, count, target, precise } = options;
+    let values = runs.iter().map(|r| r.value).collect::<Vec<_>>();
+    if values.iter().all(Option::is_none) {
+        return ui::dim("No results recorded for this metric.").py(px(24.));
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for v in values.iter().flatten().copied().chain(target) {
+        lo = lo.min(v);
+        hi = hi.max(v)
+    }
+    let step = [0.05, 0.1, 0.25, 0.5, 1., 2., 2.5, 5., 10., 15., 20., 25., 50., 100.]
+        .into_iter()
+        .find(|s| *s >= (hi - lo) / 4. && (!count || *s >= 1.))
+        .unwrap_or(((hi - lo) / 4.).ceil().max(1.));
+    lo = ((lo / step - 0.05).floor() * step).max(0.);
+    hi = ((hi / step + 0.05).ceil() * step).max(lo + 2. * step);
+    if !count {
+        hi = hi.min(100.);
+        lo = lo.min(hi - 2. * step).max(0.)
+    }
+    let y = |v: f64| ((hi - v) / (hi - lo)) as f32;
+    let n = values.len();
+    let x = |i: usize| if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
+    let mut points = Vec::with_capacity(n);
+    for (i, value) in values.iter().enumerate() {
+        if i > 0 && !runs[i].comparable {
+            points.push(None);
+        }
+        points.push(value.map(|v| (x(i), y(v))));
+    }
+    let ticks = ((hi - lo) / step).round() as usize;
+    let goal_y = target.map(y);
+    let plot = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let at = |x: f32, y: f32| {
+                point(bounds.origin.x + bounds.size.width * x, bounds.origin.y + bounds.size.height * y)
+            };
+            for i in 0..=ticks {
+                let yy = i as f32 / ticks as f32;
+                line(window, &[at(0., yy), at(1., yy)], 1., theme::hairline(), false);
+            }
+            if let Some(yy) = goal_y {
+                line(window, &[at(0., yy), at(1., yy)], 1.4, theme::success().opacity(0.82), true)
+            }
+            // Leave gaps at missing runs and between different benchmark samples.
+            for chunk in points.split(Option::is_none) {
+                if chunk.len() < 2 {
+                    continue;
+                }
+                let mut path: Vec<_> = chunk.iter().flatten().map(|&(x, y)| at(x, y)).collect();
+                let bottom = at(0., 1.).y;
+                path.push(point(path.last().unwrap().x, bottom));
+                path.push(point(path[0].x, bottom));
+                let mut area = PathBuilder::fill();
+                area.add_polygon(&path, true);
+                if let Ok(p) = area.build() {
+                    window.paint_path(
+                        p,
+                        linear_gradient(
+                            180.,
+                            linear_color_stop(theme::violet().opacity(0.31), 0.),
+                            linear_color_stop(theme::purple().opacity(0.025), 1.),
+                        ),
+                    )
+                }
+                line(window, &path[..path.len() - 2], 2.5, theme::violet(), false);
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+    let mut grid =
+        div().relative().h(px(height)).flex_none().ml(px(58.)).mr(px(28.)).mt(px(12.)).mb(px(24.)).child(plot);
+    for i in 0..=ticks {
+        let v = lo + step * i as f64;
+        let label = format!("{:.2}", v);
+        let label = label.trim_end_matches('0').trim_end_matches('.');
+        grid = grid.child(
+            ui::dim(format!("{label}{}", if count { "" } else { "%" }))
+                .absolute()
+                .text_size(px(11.))
+                .text_right()
+                .top(relative(y(v)))
+                .mt(px(-8.))
+                .left(px(-60.))
+                .w(px(50.)),
+        );
+    }
+    let marks = n.min(if height <= 100. { 4 } else { 7 });
+    let mut last_date = String::new();
+    for j in 0..marks {
+        let i = if marks == 1 { 0 } else { (j * (n - 1) + (marks - 1) / 2) / (marks - 1) };
+        let day = date(runs[i].version, true);
+        let stamp = date(runs[i].version, false);
+        let label = if day == last_date { stamp.rsplit(" · ").next().unwrap_or(&day) } else { &day };
+        grid = grid.child(
+            ui::dim(label.to_owned())
+                .absolute()
+                .text_size(px(11.))
+                .truncate()
+                .top(px(height + 6.))
+                .left(relative(x(i)))
+                .ml(px(-31.))
+                .w(px(62.))
+                .text_center(),
+        );
+        last_date = day;
+    }
+    for (i, value) in values.iter().enumerate() {
+        let Some(v) = *value else { continue };
+        let tip = format!("{} UTC · {}", date(runs[i].version, false), score(v, count, precise));
+        let focus = i == selected;
+        grid = grid.child(
+            div()
+                .id(("point", i))
+                .absolute()
+                .left(relative(x(i)))
+                .top(relative(y(v)))
+                .ml(px(-11.))
+                .mt(px(-11.))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when(focus, |el| el.bg(theme::violet().opacity(0.24)))
+                .hover(|s| s.bg(theme::violet().opacity(0.32)))
+                .cursor_pointer()
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_click(cx.listener(move |p, _, _, cx| select(p, i, cx)))
+                .child(
+                    div()
+                        .size(px(if focus { 12. } else { 9. }))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(theme::violet())
+                        .bg(if focus { theme::text() } else { theme::surface() }),
+                ),
+        );
+    }
+    grid
 }

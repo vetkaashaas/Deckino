@@ -27,6 +27,7 @@ pub fn sync_activity(label: &'static str) -> Button {
 
 pub enum Artwork {
     Catalogue(Option<Arc<RenderImage>>),
+    Training(Option<Arc<RenderImage>>, IconName, bool),
     Bucket,
     Models,
 }
@@ -41,8 +42,10 @@ pub fn hero(
     let compact = window.viewport_size().width < px(1190.);
     let narrow = window.viewport_size().width < px(1020.);
     let scale = if compact { 0.74 } else { 1. };
+    let spinning = matches!(&artwork, Artwork::Training(_, _, true));
     let (asset, icon, fan) = match artwork {
         Artwork::Catalogue(fan) => ("deckino/catalogue.png", IconName::Sparkles, fan),
+        Artwork::Training(fan, icon, _) => ("deckino/catalogue.png", icon, fan),
         Artwork::Bucket => ("deckino/bucket.png", IconName::Cloud, None),
         Artwork::Models => ("deckino/model-sync.png", IconName::Package, None),
     };
@@ -75,7 +78,8 @@ pub fn hero(
                         .text_size(px(12.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::lavender())
-                        .child(ui::icon(icon))
+                        .when(spinning, |el| el.child(ui::refresh_spinner()))
+                        .when(!spinning, |el| el.child(ui::icon(icon)))
                         .child(eyebrow),
                 )
                 .child(heading(title, if compact { 32. } else { 43. }).line_height(px(if compact { 38. } else { 51. })))

@@ -28,6 +28,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::extraction_training::{MAXIMUM_LOG_LINES, display_line, to_stages};
 use super::runner::{QUEUED_STATUS, share_run};
+use super::{
+    sync_ui::{line, link},
+    training_ui::{self as training, Dashboard, Panel as Dialog, Screen, TrainingPage, clickable, open, setting},
+};
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName, LogView, Tone};
 use crate::{events, rt};
@@ -80,6 +84,7 @@ impl Feed {
 }
 
 struct SetTrainingPage {
+    view: Dashboard,
     services: Arc<Services>,
     log: Entity<LogView>,
     status: SharedString,
@@ -93,7 +98,6 @@ struct SetTrainingPage {
     current_model: Option<String>,
     current_scores: Option<Value>,
     visible: bool,
-    training: bool,
     panel: Panel,
     report: Option<SetDashboard>,
     report_error: Option<String>,
@@ -119,6 +123,7 @@ impl SetTrainingPage {
         });
         Self {
             services,
+            view: Dashboard::default(),
             log,
             status: "Checking for an NVIDIA GPU…".into(),
             profile: None,
@@ -130,7 +135,6 @@ impl SetTrainingPage {
             current_model: None,
             current_scores: None,
             visible: false,
-            training: false,
             panel: Panel::Dataset,
             report: None,
             report_error: None,
@@ -145,6 +149,9 @@ impl SetTrainingPage {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.is_busy {
+            self.view.refresh(&self.services, cx);
+        }
         self.visible = true;
         self.refresh_snapshot(cx);
         self.refresh_dashboard(cx);
@@ -204,13 +211,12 @@ impl SetTrainingPage {
         }
     }
 
-    fn train(&mut self, cx: &mut Context<Self>) {
+    fn start_training(&mut self, cx: &mut Context<Self>) {
         if self.is_busy {
             return;
         }
         self.stop_dashboard();
-        self.panel = Panel::Activity;
-        self.training = true;
+        self.panel = Panel::Dataset;
         let options = self.run_options();
         let profile = self.profile.clone();
         self.start("Training the set identifier…", cx, move |services, feed, cancel| async move {
@@ -295,6 +301,7 @@ impl SetTrainingPage {
             return;
         }
         self.is_busy = true;
+        self.view.notice = None;
         self.status = working.to_string().into();
         let cancel = CancellationToken::new();
         self.cancel = Some(cancel.clone());
@@ -309,6 +316,7 @@ impl SetTrainingPage {
             }
             let result = job.await;
             let _ = this.update(cx, |page, cx| {
+                let failed = result.is_err();
                 match result {
                     Ok(status) => page.status = status.into(),
                     Err(error) if is_cancelled(&error) => page.status = "Cancelled.".into(),
@@ -322,8 +330,12 @@ impl SetTrainingPage {
                 page.is_busy = false;
                 page.cancel = None;
                 page.refresh_snapshot(cx);
-                if page.training {
-                    page.training = false;
+                if failed || page.view.training || page.status.starts_with("Previous run") {
+                    page.view.notice = Some((if failed { Tone::Warning } else { Tone::Success }, page.status.clone()));
+                }
+                if page.view.training {
+                    page.view.refresh(&page.services, cx);
+                    page.view.training = false;
                     page.refresh_dashboard(cx);
                 }
                 cx.notify();
@@ -338,17 +350,22 @@ impl SetTrainingPage {
                 if let Some(progress) = parsed.as_ref()
                     && let Some(status) = training_status(progress)
                 {
+                    self.view.record_progress(progress);
                     self.status = super::with_training_eta(progress, status).into();
                 }
                 self.log.update(cx, |log, cx| log.push(display_line(&line, parsed.as_ref()), cx));
             }
-            Update::Status(status) => self.status = status.into(),
+            Update::Status(status) => {
+                self.view.progress = None;
+                self.status = status.into();
+            }
             Update::Profile(profile, ready, blocker) => {
                 self.blocker = blocker;
                 self.profile = profile;
                 self.environment_ready = ready;
             }
             Update::Snapshot(snapshot) => {
+                self.view.progress = None;
                 if !snapshot.unfinished && snapshot.export_path.is_some() {
                     self.current_model = snapshot.model_version.clone();
                     self.current_scores = snapshot.evaluation.clone();
@@ -407,61 +424,25 @@ fn score_row(evaluation: Option<&Value>, key: &str, label: &str) -> AnyElement {
         .into_any_element()
 }
 
+impl TrainingPage for SetTrainingPage {
+    const MODEL: events::BenchmarkModel = events::BenchmarkModel::Set;
+    fn dashboard(&mut self) -> &mut Dashboard {
+        &mut self.view
+    }
+    fn train(&mut self, cx: &mut Context<Self>) {
+        self.view.notice = None;
+        self.view.training = true;
+        self.start_training(cx);
+    }
+}
+
 impl Render for SetTrainingPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.clone();
         self.log.update(cx, |log, _| log.title = status);
         let queue = !self.is_busy && self.services.coordinator.is_busy();
-        let can_train = !self.is_busy && self.environment_ready && self.profile.is_some() && self.snapshot.is_some();
-        let unfinished = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.unfinished);
+        let unfinished = self.snapshot.as_ref().is_some_and(|s| s.unfinished);
         let SetRunOptions { recipe, early_stop } = self.run_options();
-        let verb = if queue && can_train {
-            "Queue"
-        } else if unfinished {
-            "Resume"
-        } else {
-            "Train"
-        };
-        let mut actions = vec![
-            ui::benchmark_button(events::BenchmarkModel::Set, self.current_model.clone()),
-            ui::icon_button("set-open-folder", IconName::FolderOpen, "Open the training folder")
-                .on_click(cx.listener(|page, _, _, _| events::open_folder(&page.services.paths.artifacts_root)))
-                .into_any_element(),
-            ui::secondary_button("set-check", "Check requirements", Some(IconName::Stethoscope))
-                .disabled(self.is_busy)
-                .on_click(cx.listener(|page, _, _, cx| page.check_requirements(cx)))
-                .into_any_element(),
-        ];
-        if unfinished && !self.is_busy {
-            actions.push(
-                ui::secondary_button("set-start-fresh", "Start Fresh", Some(IconName::RotateCcw))
-                    .disabled(queue)
-                    .on_click(cx.listener(|page, _, _, cx| page.start_fresh(cx)))
-                    .into_any_element(),
-            );
-        }
-        if self.is_busy && !self.training {
-            actions.push(ui::cancel_check(cx.listener(|p, _, _, _| {
-                if let Some(token) = &p.cancel {
-                    token.cancel();
-                }
-            })));
-        } else {
-            actions.push(ui::run_button(
-                "set-train",
-                self.is_busy,
-                if queue && can_train { IconName::ListPlus } else { IconName::Play },
-                format!("{verb} {}", recipe.label()),
-                !can_train,
-                false,
-                cx.listener(|page, _, _, cx| page.train(cx)),
-                cx.listener(|page, _, _, _| {
-                    if let Some(cancel) = &page.cancel {
-                        cancel.cancel();
-                    }
-                }),
-            ));
-        }
         let snapshot = self.snapshot.as_ref();
         let evaluation = snapshot
             .and_then(|snapshot| snapshot.evaluation.as_ref())
@@ -473,7 +454,7 @@ impl Render for SetTrainingPage {
             (None, _) => "No compatible NVIDIA GPU detected. You can pull a trained model in Model Sync.".into(),
         };
         let readiness = ui::training_readiness(
-            self.is_busy && !self.training,
+            self.is_busy && !self.view.training,
             self.profile.is_some() && self.environment_ready,
             detail,
         );
@@ -491,23 +472,6 @@ impl Render for SetTrainingPage {
             .child(score_row(evaluation, "synthetic", "Scryfall scans"))
             .child(score_row(evaluation, "real_validation", "Held-out photos"))
             .child(score_row(evaluation, "benchmark", "Benchmark photos"));
-        let settings = ui::section(Some("Training settings"), None, vec![])
-            .py(px(12.))
-            .gap(px(7.))
-            .child(ui::muted(format!("{} · {}{EPOCHS} epochs", recipe.label(), if early_stop { "up to " } else { "" })))
-            .child(
-                Switch::new("set-early-stop")
-                    .label("Early stopping")
-                    .checked(early_stop)
-                    .disabled(self.is_busy || unfinished)
-                    .on_click(cx.listener(|page, enabled: &bool, _, cx| {
-                        page.early_stop = *enabled;
-                        cx.notify();
-                    })),
-            )
-            .when(early_stop, |el| {
-                el.child(ui::dim("From epoch 12, stop after 5 epochs without validation improvement."))
-            });
         let scores = scores.when_some(evaluation.filter(|e| e["recipe"].is_string()), |el, report| {
             el.child(ui::dim(format!(
                 "{} calibration photos · confidence scale {}",
@@ -516,20 +480,120 @@ impl Render for SetTrainingPage {
             )))
         });
         let summary = summary.when(evaluation.is_some(), |el| el.child(scores));
-        let column = v_flex()
-            .gap(px(10.))
-            .when(self.training, |el| el.child(ui::heading(self.status.clone(), 16.)))
-            .when_some(snapshot.filter(|s| s.unfinished), |el, s| {
-                el.when(!self.training, |el| el.child(ui::muted(s.summary.clone()))).when(s.completed_epoch > 0, |el| {
-                    el.child(ui::dim(format!("Epoch {} of {EPOCHS}", s.completed_epoch)))
-                })
-            })
-            .child(summary)
-            .child(readiness)
-            .when(!self.training, |el| el.child(settings));
-
-        ui::page("set-training", false)
-            .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, actions))
-            .child(ui::split(column, self.dashboard_panel(cx), window))
+        let requirements = v_flex().child(readiness).child(
+            ui::secondary_button("set-check", "Check requirements", Some(IconName::Stethoscope))
+                .disabled(self.is_busy)
+                .on_click(cx.listener(|p, _, _, cx| p.check_requirements(cx))),
+        );
+        let recipe_detail = match recipe {
+            SetRecipe::Combined => "Balances sets, details and difficult pairs",
+            SetRecipe::Baseline => "Standard printing recognition",
+            SetRecipe::Balanced => "Balances examples across sets",
+            SetRecipe::Details => "Emphasizes fine printing details",
+            SetRecipe::Hard => "Focuses on difficult pairs",
+        };
+        let mut settings = v_flex()
+            .gap(px(9.))
+            .child(clickable(
+                "set-changes",
+                self.photo_summary(),
+                cx.listener(|p, _, _, cx| {
+                    p.panel = Panel::Dataset;
+                    p.view.panel = Some(Dialog::Library);
+                    cx.notify();
+                }),
+            ))
+            .child(line())
+            .child(clickable(
+                "set-recipe",
+                setting(IconName::Layers, 0xb882ff, format!("{} recipe", recipe.label()), recipe_detail),
+                open(cx, Dialog::Recipe),
+            ))
+            .child(line())
+            .child(
+                setting(
+                    IconName::RotateCcw,
+                    0x56efde,
+                    "Early stopping",
+                    if early_stop {
+                        format!("Up to {EPOCHS} epochs · Check from epoch 12")
+                    } else {
+                        format!("Train all {EPOCHS} epochs")
+                    },
+                )
+                .child(
+                    Switch::new("set-early-stop").checked(early_stop).disabled(self.is_busy || unfinished).on_click(
+                        cx.listener(|page, enabled: &bool, _, cx| {
+                            page.early_stop = *enabled;
+                            cx.notify();
+                        }),
+                    ),
+                ),
+            );
+        if let Some(run) = snapshot.filter(|s| s.unfinished && !self.is_busy) {
+            settings = settings.child(ui::muted(run.summary.clone())).child(
+                link("set-start-fresh", "Start fresh", IconName::RotateCcw)
+                    .disabled(queue)
+                    .on_click(cx.listener(|p, _, _, cx| p.start_fresh(cx))),
+            );
+        }
+        let custom = match self.view.panel {
+            Some(Dialog::Library) => {
+                let height = (f32::from(window.viewport_size().height) - 220.).clamp(280., 640.);
+                Some(("Training photos", v_flex().h(px(height)).child(self.dashboard_panel(cx))))
+            }
+            Some(Dialog::Recipe) => {
+                let resume = "New runs use Combined. Resuming keeps the saved recipe and early stopping setting.";
+                let stop = "Checks begin at epoch 12. Early stopping ends the run after five epochs without improvement on validation photos.";
+                let content = v_flex()
+                    .child(ui::heading(recipe.label(), 20.))
+                    .child(ui::muted(recipe_detail))
+                    .child(ui::muted(resume))
+                    .child(ui::muted(stop));
+                Some(("Training recipe", content))
+            }
+            _ => None,
+        };
+        let stages = snapshot.map(|s| to_stages(&s.stages)).unwrap_or_default();
+        Screen {
+            current: self.current_model.as_deref(),
+            ready: self.environment_ready && self.profile.is_some() && snapshot.is_some(),
+            checking: self.is_busy && !self.view.training,
+            busy: self.is_busy,
+            queued: queue,
+            resume: unfinished,
+            status: self.status.clone(),
+            stages: &stages,
+            log: &self.log,
+            workspace: link("set-open-folder", "Workspace", IconName::FolderOpen)
+                .on_click(cx.listener(|p, _, _, _| events::open_folder(&p.services.paths.artifacts_root))),
+            secondary: ui::secondary_button("set-coverage", "Set coverage", Some(IconName::Layers)).on_click(
+                cx.listener(|p, _, _, cx| {
+                    p.panel = Panel::Coverage;
+                    p.view.panel = Some(Dialog::Library);
+                    cx.notify();
+                }),
+            ),
+            cancel: training::stop(
+                if self.view.training { "Stop training" } else { "Cancel" },
+                cx.listener(|p, _, _, _| {
+                    if let Some(token) = &p.cancel {
+                        token.cancel();
+                    }
+                }),
+            ),
+            settings,
+            requirements,
+            details: summary,
+            custom,
+            label: format!("Train {}", recipe.label()),
+            run_summary: format!(
+                "{} · {EPOCHS} epochs · Early stopping {}",
+                recipe.label(),
+                if early_stop { "on" } else { "off" }
+            ),
+            description: DESCRIPTION,
+        }
+        .render(&self.view, window, cx)
     }
 }

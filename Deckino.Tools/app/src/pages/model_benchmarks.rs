@@ -23,6 +23,7 @@ use crate::{events, images, rt, theme};
 mod dashboard;
 mod goals;
 mod graph;
+pub(super) use graph::{TrendOptions, TrendPoint, trend_chart};
 mod guide;
 mod history;
 mod review;

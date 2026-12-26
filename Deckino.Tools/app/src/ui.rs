@@ -139,28 +139,6 @@ pub fn section(title: Option<&str>, subtitle: Option<&str>, actions: Vec<AnyElem
     )
 }
 
-/// pages.module.css `.split`: a fixed-width column of cards, scrolling on its own, beside one that takes the rest.
-pub fn split(left: impl IntoElement, right: impl IntoElement, window: &Window) -> Div {
-    let column = if window.viewport_size().width <= px(1350.) { 346. } else { 400. };
-    h_flex()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .items_stretch()
-        .gap(px(16.))
-        .child(
-            v_flex()
-                .id("split-column")
-                .flex_none()
-                .w(px(column))
-                .min_h_0()
-                .gap(px(16.))
-                .overflow_y_scroll()
-                .child(left),
-        )
-        .child(v_flex().flex_1().min_w_0().min_h_0().child(right))
-}
-
 pub fn stats(tiles: Vec<AnyElement>) -> Div {
     // Stretched: tiles in a row are as tall as the tallest, whatever their label wraps to.
     h_flex().flex_wrap().items_stretch().gap(px(12.)).children(tiles)
@@ -321,6 +299,7 @@ pub fn step_list(id: &str, stages: &[Stage]) -> Div {
             _ => (theme::text_dim(), theme::color_alpha(0x0000004D), theme::color_alpha(0xFFFFFF1F)),
         };
         let badge: AnyElement = match tone {
+            Tone::Accent => refresh_spinner().into_any_element(),
             Tone::Success => icon(IconName::Check).small().into_any_element(),
             Tone::Danger => icon(IconName::X).small().into_any_element(),
             Tone::Warning => div().child("!").into_any_element(),
@@ -868,9 +847,6 @@ pub fn benchmark_button(kind: crate::events::BenchmarkModel, version: Option<Str
             })
         })
         .into_any_element()
-}
-pub fn cancel_check(on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
-    secondary_button("cancel-check", "Cancel check", Some(IconName::CircleStop)).on_click(on_cancel).into_any_element()
 }
 
 /// Keep the stage list in view when the log is collapsed. Expanded logs retain a bounded viewport.

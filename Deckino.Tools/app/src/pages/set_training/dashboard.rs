@@ -29,7 +29,7 @@ impl SetTrainingPage {
     }
 
     pub(super) fn refresh_dashboard(&mut self, cx: &mut Context<Self>) {
-        if !self.visible || self.training || self.report_cancel.is_some() {
+        if !self.visible || self.view.training || self.report_cancel.is_some() {
             return;
         }
         let cancel = CancellationToken::new();
@@ -60,6 +60,44 @@ impl SetTrainingPage {
         cx.notify();
     }
 
+    pub(super) fn photo_summary(&self) -> Div {
+        let Some(changes) = self.report.as_ref().map(|r| &r.changes).filter(|c| c.error.is_none() && c.added.is_some())
+        else {
+            return super::setting(
+                IconName::Image,
+                0xffbd78,
+                "Training photos",
+                if self.report_cancel.is_some() {
+                    "Checking eligible photos…"
+                } else {
+                    "Open the dataset report for details"
+                },
+            );
+        };
+        let added = changes.added.unwrap_or_default();
+        let label = match changes.mode {
+            Comparison::First => "eligible photos",
+            Comparison::Estimate => "estimated new photos",
+            _ => "new photos",
+        };
+        let detail = if self.report_cancel.is_some() {
+            "Refreshing · previous counts".into()
+        } else if added < TARGET {
+            format!("{} more to reach the suggested target", n0(TARGET - added))
+        } else {
+            "Suggested target reached".into()
+        };
+        v_flex()
+            .gap(px(2.))
+            .flex_1()
+            .child(super::setting(IconName::Image, 0xffbd78, format!("{} of {TARGET} {label}", n0(added)), detail))
+            .child(
+                div()
+                    .ml(px(52.))
+                    .child(Progress::new("set-target").value(100. * added.min(TARGET) as f32 / TARGET as f32)),
+            )
+    }
+
     pub(super) fn dashboard_panel(&self, cx: &mut Context<Self>) -> Div {
         let tabs = ui::segmented(
             [("Dataset", Panel::Dataset), ("Set coverage", Panel::Coverage), ("Activity", Panel::Activity)]
@@ -83,7 +121,8 @@ impl SetTrainingPage {
                 })
                 .child(
                     ui::icon_button("set-data-refresh", IconName::RefreshCw, "Refresh training photos and coverage")
-                        .disabled(self.report_cancel.is_some() || self.training)
+                        .when(self.report_cancel.is_some(), |el| el.icon(ui::refresh_spinner()))
+                        .disabled(self.report_cancel.is_some() || self.view.training)
                         .on_click(cx.listener(|page, _, _, cx| page.refresh_dashboard(cx))),
                 )
             });
@@ -101,7 +140,7 @@ impl SetTrainingPage {
         if let Some(error) = &self.report_error {
             return panel.child(body.child(ui::muted(error.clone()).text_color(ui::tone_color(Tone::Warning))));
         }
-        if self.training {
+        if self.view.training {
             body = body.child(ui::muted(format!("{} · Dataset refreshes when training ends.", self.status)));
         } else if self.report_cancel.is_some() && self.report.is_none() {
             body = body.child(ui::muted("Checking local photos, artwork and training eligibility…"));

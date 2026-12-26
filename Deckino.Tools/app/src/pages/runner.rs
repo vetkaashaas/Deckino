@@ -16,7 +16,6 @@ use deckino_core::training_environment::{CudaTrainingProfile, TrainingEnvironmen
 use deckino_core::training_run_sync::TrainingRunSyncService;
 use futures::StreamExt;
 use futures::channel::mpsc::UnboundedSender;
-use gpui_kit::component::button::{Button, ButtonVariants};
 
 use gpui_kit::component::{Disableable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -25,6 +24,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::extraction_training::{MAXIMUM_LOG_LINES, display_line, to_stages};
+use super::{
+    sync_ui::{line, link},
+    training_ui::{self as training, Dashboard, Panel as Dialog, Screen, TrainingPage, clickable, open, setting},
+};
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName, LogView};
 use crate::{events, rt, theme};
@@ -32,7 +35,7 @@ use crate::{events, rt, theme};
 /// Shown while Train waits for the running operation; Cancel takes it out of the queue.
 pub(super) const QUEUED_STATUS: &str =
     "Queued: starts when the running training or other workspace operation finishes. Cancel to leave the queue.";
-const DESCRIPTION: &str = "Train the model to recognize cards by their artwork.";
+const DESCRIPTION: &str = "Recognize a card from its artwork, across reprints.";
 const REQUIREMENT_NAMES: [&str; 10] = [
     "Compatible NVIDIA GPU",
     "NVIDIA driver",
@@ -118,6 +121,7 @@ struct RequirementCheck {
 }
 
 struct RunnerPage {
+    view: Dashboard,
     services: Arc<Services>,
     log: Entity<LogView>,
     status: SharedString,
@@ -130,8 +134,6 @@ struct RunnerPage {
     // Export requires the CLI and its packages, but no GPU or pretrained weights.
     cli_ready: bool,
     selected_profile: Option<CudaTrainingProfile>,
-    show_requirement_details: bool,
-    checklist_focus: FocusHandle,
     is_busy: bool,
     production_summary: SharedString,
     production_stages: Vec<ui::Stage>,
@@ -155,6 +157,7 @@ impl RunnerPage {
         });
         let mut page = Self {
             services,
+            view: Dashboard::default(),
             log,
             status: "Activity log".into(),
             requirement_checks: REQUIREMENT_NAMES
@@ -172,8 +175,6 @@ impl RunnerPage {
             paper_cache_ready: false,
             cli_ready: false,
             selected_profile: None,
-            show_requirement_details: false,
-            checklist_focus: cx.focus_handle(),
             is_busy: false,
             production_summary: "Ready to train the card recognizer.".into(),
             production_stages: Vec::new(),
@@ -200,22 +201,22 @@ impl RunnerPage {
     /// A run pulled on Model Sync changes the current model while this page is closed. The first visit also checks the
     /// requirements quickly, without opening the checklist.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.is_busy {
+            self.view.refresh(&self.services, cx);
+        }
         self.refresh_artwork_model_summary();
         cx.notify();
         if !self.automatic_requirements_check_completed {
             self.automatic_requirements_check_completed = true;
-            self.refresh_requirements(false, cx);
+            self.refresh_requirements(cx);
         }
     }
 
-    fn refresh_requirements(&mut self, show_details: bool, cx: &mut Context<Self>) {
+    fn refresh_requirements(&mut self, cx: &mut Context<Self>) {
         if self.is_busy {
             return;
         }
         self.checking = true;
-        if show_details {
-            self.show_requirement_details = true;
-        }
         self.run_guarded(
             "Checking Python, CUDA, and disk space…".into(),
             false,
@@ -359,6 +360,8 @@ impl RunnerPage {
             let status = "Nothing to export: no artwork model has been pulled to this PC. Pull one on Model Sync (the training PC uploads each finished run).";
             self.status = status.into();
             self.append_log(status, cx);
+            self.view.notice = Some((ui::Tone::Warning, self.status.clone()));
+            cx.notify();
             return;
         };
         let cli_ready = self.cli_ready;
@@ -524,6 +527,7 @@ impl RunnerPage {
             return;
         }
         self.is_busy = true;
+        self.view.notice = None;
         self.services.log.information("operation", &format!("Started: {working_status}"));
         self.status = working_status.into();
         let cancel = CancellationToken::new();
@@ -542,6 +546,7 @@ impl RunnerPage {
             }
             let result = job.await;
             let _ = this.update(cx, |page, cx| {
+                let failed = result.is_err();
                 match result {
                     Ok(status) => {
                         page.services.log.information("operation", &format!("Completed: {status}"));
@@ -558,7 +563,22 @@ impl RunnerPage {
                 }
                 page.cancel = None;
                 page.is_busy = false;
+                if failed || !page.checking {
+                    page.view.notice = Some((
+                        if failed || page.view.training && page.unfinished_run {
+                            ui::Tone::Warning
+                        } else {
+                            ui::Tone::Success
+                        },
+                        page.status.clone(),
+                    ));
+                }
                 page.checking = false;
+                if page.view.training {
+                    page.view.training = false;
+                    page.refresh_artwork_model_summary();
+                    page.view.refresh(&page.services, cx);
+                }
                 page.refresh_production_state(cx);
                 cx.notify();
             });
@@ -591,13 +611,18 @@ impl RunnerPage {
                 if let Some(progress) = parsed.as_ref()
                     && let Some(status) = runner_status(progress)
                 {
+                    self.view.record_progress(progress);
                     self.status = super::with_training_eta(progress, status).into();
                 }
             }
-            Update::Status(status) => self.status = status.into(),
+            Update::Status(status) => {
+                self.view.progress = None;
+                self.status = status.into();
+            }
             Update::Readiness(readiness, paper_cache_ready) => self.apply_readiness(&readiness, paper_cache_ready),
             Update::Production(Ok(snapshot)) => {
                 self.production_summary = snapshot.summary.into();
+                self.view.progress = None;
                 self.production_stages = to_stages(&snapshot.stages);
                 self.unfinished_run = snapshot.unfinished;
             }
@@ -758,7 +783,7 @@ impl RunnerPage {
         if !readiness.packages_ready {
             block(8, "Downloaded during package setup");
         }
-        self.requirements_caption = match (&self.selected_profile, training_blocker(&readiness)) {
+        self.requirements_caption = match (&self.selected_profile, training_blocker(readiness)) {
             (_, Some(reason)) => reason.into(),
             (_, None) if !paper_cache_ready => "Complete Scryfall Sync to download the remaining images.".into(),
             (Some(profile), None) => format!("{} is ready at batch {}.", profile.gpu_name, profile.batch_size).into(),
@@ -767,104 +792,79 @@ impl RunnerPage {
         self.requirement_checks = checks;
     }
 
-    fn render_checklist(&self, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .id("checklist-overlay")
-            .track_focus(&self.checklist_focus)
-            .on_key_down(cx.listener(|page, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    page.show_requirement_details = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_end()
-            .bg(theme::color_alpha(0x0B061099))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.show_requirement_details = false;
-                    cx.notify();
-                }),
-            )
+    fn render_checklist(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .child(ui::training_readiness(self.checking, self.environment_ready, self.requirements_caption.clone()))
             .child(
-                v_flex()
-                    .id("checklist")
-                    .w(px(420.))
-                    .max_w_full()
-                    .h_full()
-                    .p(px(20.))
-                    .bg(theme::surface())
-                    .border_l_1()
-                    .border_color(theme::hairline())
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(8.))
                     .child(
-                        h_flex()
-                            .flex_none()
-                            .justify_between()
-                            .mb(px(8.))
-                            .child(div().font_weight(FontWeight::BOLD).child("Environment checklist"))
-                            .child(ui::icon_button("close-checklist", IconName::X, "Close").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.show_requirement_details = false;
-                                    cx.notify();
-                                },
-                            ))),
+                        ui::secondary_button("check-requirements", "Check requirements", Some(IconName::Stethoscope))
+                            .disabled(self.is_busy)
+                            .on_click(cx.listener(|page, _, _, cx| page.refresh_requirements(cx))),
                     )
-                    .when(self.selected_profile.is_none() && !self.packages_ready && !self.checking, |el| {
+                    .when(!self.packages_ready && !self.checking, |el| {
                         el.child(
                             ui::secondary_button(
-                                "install-for-export",
-                                "Install local packages",
+                                "install-packages",
+                                if self.selected_profile.is_none() {
+                                    "Install local packages"
+                                } else {
+                                    "Install required packages"
+                                },
                                 Some(IconName::Package),
                             )
-                            .tooltip("Install the local tools. Training still requires a compatible NVIDIA GPU.")
                             .disabled(!self.can_install_packages())
                             .on_click(cx.listener(|page, _, _, cx| {
-                                page.show_requirement_details = false;
+                                page.view.panel = None;
                                 page.install_packages(cx);
                             })),
                         )
-                    })
-                    .child(v_flex().id("checklist-items").flex_1().min_h_0().overflow_y_scroll().children(
-                        self.requirement_checks.iter().enumerate().map(|(index, check)| {
-                            h_flex()
-                                .items_start()
-                                .gap(px(10.))
-                                .py(px(10.))
-                                .border_b_1()
-                                .border_color(theme::color_alpha(0xFFFFFF0F))
-                                .child(div().pt(px(5.)).child(ui::dot(
-                                    SharedString::from(format!("check-dot-{index}")),
-                                    ui::status_tone(check.state),
-                                    false,
-                                )))
-                                .child(
-                                    v_flex()
-                                        .gap(px(2.))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(format!("{} · {}", check.name, check.state)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(theme::text_muted())
-                                                .child(check.detail.clone()),
-                                        ),
-                                )
-                        }),
-                    )),
+                    }),
             )
-            .into_any_element()
+            .children(self.requirement_checks.iter().enumerate().map(|(index, check)| {
+                h_flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(theme::color_alpha(0xFFFFFF0F))
+                    .child(div().pt(px(5.)).child(ui::dot(
+                        SharedString::from(format!("check-dot-{index}")),
+                        ui::status_tone(check.state),
+                        false,
+                    )))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("{} · {}", check.name, check.state)),
+                            )
+                            .child(
+                                div().text_size(px(12.)).text_color(theme::text_muted()).child(check.detail.clone()),
+                            ),
+                    )
+            }))
+    }
+}
+
+impl TrainingPage for RunnerPage {
+    const MODEL: events::BenchmarkModel = events::BenchmarkModel::Recognizer;
+    fn dashboard(&mut self) -> &mut Dashboard {
+        &mut self.view
+    }
+    fn train(&mut self, cx: &mut Context<Self>) {
+        self.view.notice = None;
+        if !self.can_run_production() {
+            return;
+        }
+        self.view.training = true;
+        self.run_production(cx);
     }
 }
 
@@ -872,116 +872,92 @@ impl Render for RunnerPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = if self.checking { "Activity log".into() } else { self.status.clone() };
         self.log.update(cx, |log, _| log.title = status);
-        let mut actions = vec![
-            ui::benchmark_button(events::BenchmarkModel::Recognizer, self.current_artwork.clone()),
-            ui::icon_button("open-training-folder", IconName::FolderOpen, "Open training folder")
-                .on_click(cx.listener(|this, _, _, _| this.open_training_folder()))
-                .into_any_element(),
-            ui::secondary_button("check-requirements", "Check requirements", Some(IconName::Stethoscope))
-                .disabled(self.is_busy)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.refresh_requirements(true, cx);
-                    this.checklist_focus.focus(window, cx);
-                }))
-                .into_any_element(),
-        ];
-        if self.unfinished_run {
-            actions.push(
-                ui::secondary_button("runner-clear-run", "Clear unfinished run", Some(IconName::RotateCcw))
-                    .disabled(self.is_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_unfinished_run(cx)))
-                    .into_any_element(),
-            );
-        }
-        // Another operation holds the workspace (Card Extraction training, say): Train joins the queue behind it.
-        let queue = !self.is_busy && self.services.coordinator.is_busy();
-        if self.checking {
-            actions.push(ui::cancel_check(cx.listener(|this, _, _, _| this.cancel())));
+        let cache = if self.checking {
+            "Checking cache"
+        } else if self.paper_cache_ready {
+            "Cache ready"
         } else {
-            actions.push(ui::run_button(
-                "runner-train",
-                self.is_busy,
-                if queue { IconName::ListPlus } else { IconName::Play },
-                if queue {
-                    "Queue"
-                } else if self.unfinished_run {
-                    "Resume"
-                } else {
-                    "Train"
-                },
-                !self.can_run_production(),
-                false,
-                cx.listener(|this, _, _, cx| this.run_production(cx)),
-                cx.listener(|this, _, _, _| this.cancel()),
-            ));
-        }
-        let header = ui::page_header("Card recognizer", DESCRIPTION, None, actions);
-        let readiness = ui::training_readiness(
-            self.checking,
-            self.environment_ready,
-            self.requirements_caption.clone(),
-        )
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(
-                    Button::new("toggle-checklist")
-                        .ghost()
-                        .rounded(px(8.))
-                        .icon(ui::icon(IconName::ListChecks))
-                        .label("Checklist")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_requirement_details = !this.show_requirement_details;
-                            if this.show_requirement_details {
-                                this.checklist_focus.focus(window, cx);
-                            }
-                            cx.notify();
-                        })),
+            "Check Scryfall Sync"
+        };
+        let settings = v_flex()
+            .gap(px(9.))
+            .child(clickable(
+                "artwork-library",
+                setting(IconName::Layers, 0xb882ff, "Artwork library", self.view.library.source.clone()),
+                open(cx, Dialog::Library),
+            ))
+            .child(line())
+            .child(clickable(
+                "artwork-changes",
+                setting(IconName::Image, 0x56efde, "Since the current model", self.view.library.changes.clone()),
+                open(cx, Dialog::Library),
+            ))
+            .child(line())
+            .child(clickable(
+                "training-pc",
+                setting(
+                    IconName::Stethoscope,
+                    0xb882ff,
+                    "Training PC",
+                    if self.checking {
+                        SharedString::from("Checking GPU and training packages…")
+                    } else {
+                        self.requirements_caption.clone()
+                    },
+                ),
+                open(cx, Dialog::Requirements),
+            ))
+            .when(self.unfinished_run && !self.is_busy, |el| {
+                el.child(ui::muted(self.production_summary.clone())).child(
+                    link("runner-clear-run", "Clear unfinished run", IconName::RotateCcw)
+                        .on_click(cx.listener(|page, _, _, cx| page.clear_unfinished_run(cx))),
                 )
-                .when(!self.packages_ready && !self.checking && self.selected_profile.is_some(), |el| {
-                    el.child(
-                        ui::secondary_button("install-packages", "Install required packages", Some(IconName::Package))
-                            .disabled(!self.can_install_packages())
-                            .on_click(cx.listener(|this, _, _, cx| this.install_packages(cx))),
-                    )
-                }),
-        );
-        let current = ui::current_model(
+            });
+        let details = ui::current_model(
             self.current_artwork.as_deref(),
             self.artwork_model_summary.clone(),
             vec![
-                ui::icon_button(
-                    "open-results-folder",
-                    IconName::FolderOpen,
-                    "Open the results folder, to share runs between PCs",
-                )
-                .on_click(cx.listener(|this, _, _, _| this.open_results_folder()))
-                .into_any_element(),
+                link("open-results-folder", "Results folder", IconName::FolderOpen)
+                    .on_click(cx.listener(|page, _, _, _| page.open_results_folder()))
+                    .into_any_element(),
             ],
-        )
-        .child(
-            h_flex().mt(px(6.)).child(
-                ui::secondary_button("export-artwork-for-app", "Export phone files", Some(IconName::Smartphone))
-                    .disabled(self.is_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.export_artwork_for_app(cx))),
-            ),
         );
-        let production = v_flex()
-            .gap(px(12.))
-            .child(current)
-            .child(readiness)
-            .when(self.unfinished_run || self.is_busy && !self.checking, |el| {
-                el.child(ui::muted(self.production_summary.clone()))
-            });
-
-        let split =
-            ui::split(production, ui::job_detail("runner-stages", &self.production_stages, self.log.clone()), window);
-        ui::page("runner", false)
-            .relative()
-            .child(header)
-            .child(split)
-            .when(self.show_requirement_details, |el| el.child(self.render_checklist(cx)))
+        let custom = (self.view.panel == Some(Dialog::Library))
+            .then(|| ("Artwork library", self.view.library.details().child(ui::muted(cache))));
+        Screen {
+            current: self.current_artwork.as_deref(),
+            ready: self.environment_ready && self.selected_profile.is_some(),
+            checking: self.checking,
+            busy: self.is_busy,
+            queued: self.services.coordinator.is_busy(),
+            resume: self.unfinished_run,
+            status: self.status.clone(),
+            stages: &self.production_stages,
+            log: &self.log,
+            workspace: link("open-training-folder", "Workspace", IconName::FolderOpen)
+                .on_click(cx.listener(|page, _, _, _| page.open_training_folder())),
+            secondary: ui::secondary_button("export-artwork-for-app", "Export phone files", Some(IconName::Smartphone))
+                .disabled(self.is_busy)
+                .on_click(cx.listener(|page, _, _, cx| page.export_artwork_for_app(cx))),
+            cancel: training::stop(
+                if self.checking {
+                    "Cancel check"
+                } else if self.view.training {
+                    "Stop training"
+                } else {
+                    "Cancel"
+                },
+                cx.listener(|page, _, _, _| page.cancel()),
+            ),
+            settings,
+            requirements: self.render_checklist(cx),
+            details,
+            custom,
+            label: "Train model".into(),
+            run_summary: format!("{} · {}", self.view.library.source, self.requirements_caption),
+            description: DESCRIPTION,
+        }
+        .render(&self.view, window, cx)
     }
 }
 

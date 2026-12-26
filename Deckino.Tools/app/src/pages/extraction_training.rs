@@ -29,16 +29,20 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::runner::QUEUED_STATUS;
+use super::{
+    sync_ui::{line, link},
+    training_ui::{self as training, Dashboard, Panel as Dialog, Screen, TrainingPage, clickable, open, setting},
+};
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName, LogView};
 use crate::{events, rt, theme};
 
 pub(super) const MAXIMUM_LOG_LINES: usize = 400;
 const AUTOMATIC_FULL_CARD_LIMIT: i64 = 5000;
-const DESCRIPTION: &str = "Train the model to find all four corners of a card in a photo.";
+const DESCRIPTION: &str = "Locate the four corners and straighten each card.";
 const RUN_OPERATION: &str = "run full extraction workflow";
 const DIAGNOSTIC_OPERATION: &str = "run extraction diagnostic";
-const SYNTHETIC_OFF: &str = "Synthetic cards are off; no full-card cache is needed.";
+const SYNTHETIC_OFF: &str = "Use marked photos only.";
 const NO_HANDOFF: &str = "None yet: train one, or pull one on Model Sync.";
 
 pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
@@ -93,16 +97,10 @@ impl Feed {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ExtractionTab {
-    Train,
-    Diagnostic,
-}
-
 struct ExtractionTrainingPage {
+    view: Dashboard,
     services: Arc<Services>,
     log: Entity<LogView>,
-    tab: ExtractionTab,
     stages: Vec<ui::Stage>,
     status: SharedString,
     asset_summary: SharedString,
@@ -154,8 +152,8 @@ impl ExtractionTrainingPage {
         .detach();
         Self {
             services,
+            view: Dashboard::default(),
             log,
-            tab: ExtractionTab::Train,
             stages: Vec::new(),
             status: "Ready to inspect the extraction workspace.".into(),
             asset_summary: SYNTHETIC_OFF.into(),
@@ -191,6 +189,9 @@ impl ExtractionTrainingPage {
 
     /// The page was opened: check the CUDA profile, the full-card cache and the workflow state again.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if !self.is_busy {
+            self.view.refresh(&self.services, cx);
+        }
         if self.is_busy {
             return;
         }
@@ -261,6 +262,7 @@ impl ExtractionTrainingPage {
                     }
                     Err(error) => {
                         page.status = format!("{error:#}").into();
+                        page.view.notice = Some((ui::Tone::Danger, page.status.clone()));
                         page.environment_ready = false;
                         page.gpu_summary = "Requirements check failed. See the activity log.".into();
                         page.services.log.error(
@@ -278,11 +280,8 @@ impl ExtractionTrainingPage {
 
     fn set_include_synthetic_cards(&mut self, value: bool, cx: &mut Context<Self>) {
         self.include_synthetic_cards = value;
-        self.asset_summary = if value {
-            "Synthetic cards are on; full-card assets will be cached automatically when training starts.".into()
-        } else {
-            SYNTHETIC_OFF.into()
-        };
+        self.asset_summary =
+            if value { "Cache full cards automatically when training starts.".into() } else { SYNTHETIC_OFF.into() };
         cx.notify();
     }
 
@@ -345,6 +344,12 @@ impl ExtractionTrainingPage {
             if let Some(path) = events::pick_file("Choose a card photo", &[".jpg", ".jpeg", ".png"]).await {
                 let _ = this.update(cx, |page, cx| {
                     page.diagnostic_image_path = path.display().to_string();
+                    page.diagnostic_overlay = None;
+                    page.rectified_preview = None;
+                    page.recognition_crop_preview = None;
+                    page.diagnostic_output_path.clear();
+                    page.diagnostic_summary = "".into();
+                    page.diagnostic_crop_status = "Run a preview to inspect this photo.".into();
                     cx.notify();
                 });
             }
@@ -478,8 +483,11 @@ impl ExtractionTrainingPage {
                 }
             }
             let result = job.await;
-            let snapshot = rt::spawn(async move { services.extraction_workflow.inspect() }).await;
+            let snapshot =
+                rt::spawn(async move { Ok((services.extraction_workflow.inspect(), handoff_summary(&services))) })
+                    .await;
             let _ = this.update(cx, |page, cx| {
+                let failed = result.is_err();
                 let terminal: SharedString = match result {
                     Ok(()) => page.status.clone(),
                     Err(error) if is_cancelled(&error) => {
@@ -496,11 +504,21 @@ impl ExtractionTrainingPage {
                 };
                 page.cancel = None;
                 page.is_busy = false;
-                if let Ok(snapshot) = snapshot {
+                page.view.training = false;
+                if operation == RUN_OPERATION {
+                    page.view.refresh(&page.services, cx);
+                }
+                if let Ok((Ok(snapshot), handoff)) = snapshot {
+                    page.handoff_summary = handoff.0.into();
+                    page.current_extractor = handoff.1;
                     page.apply_snapshot(snapshot);
                 }
                 if !terminal.trim().is_empty() {
                     page.status = terminal;
+                    page.view.notice = Some((
+                        if failed || page.unfinished_run { ui::Tone::Warning } else { ui::Tone::Success },
+                        page.status.clone(),
+                    ));
                 }
                 cx.notify();
             });
@@ -515,10 +533,14 @@ impl ExtractionTrainingPage {
                 if let Some(progress) = parsed.as_ref()
                     && let Some(status) = extraction_status(progress)
                 {
+                    self.view.record_progress(progress);
                     self.status = super::with_training_eta(progress, status).into();
                 }
             }
-            Update::Status(status) => self.status = status.into(),
+            Update::Status(status) => {
+                self.view.progress = None;
+                self.status = status.into();
+            }
             Update::AssetSummary(summary) => self.asset_summary = summary.into(),
             Update::Snapshot(snapshot) => self.apply_snapshot(snapshot),
             Update::DiagnosticStarted => {
@@ -543,40 +565,9 @@ impl ExtractionTrainingPage {
 
     fn apply_snapshot(&mut self, snapshot: ExtractionWorkflowSnapshot) {
         self.status = snapshot.summary.into();
+        self.view.progress = None;
         self.stages = to_stages(&snapshot.stages);
         self.unfinished_run = snapshot.unfinished;
-    }
-
-    fn render_train(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let current = ui::current_model(
-            self.current_extractor.as_deref(),
-            self.handoff_summary.clone(),
-            vec![
-                ui::icon_button(
-                    "open-handoff-folder",
-                    IconName::FolderOpen,
-                    "Open the handoff folder, to share runs between PCs",
-                )
-                .on_click(cx.listener(|this, _, _, _| this.open_handoff_folder()))
-                .into_any_element(),
-            ],
-        );
-        let readiness = ui::training_readiness(self.checking, self.environment_ready, self.gpu_summary.clone());
-        let config =
-            ui::section(Some(if self.unfinished_run { "Run settings" } else { "Next training run" }), None, vec![])
-                .child(
-                    Switch::new("include-synthetic-cards")
-                        .label("Include synthetic cards")
-                        .checked(self.include_synthetic_cards)
-                        .disabled(self.is_busy)
-                        .on_click(
-                            cx.listener(|this, checked: &bool, _, cx| this.set_include_synthetic_cards(*checked, cx)),
-                        ),
-                )
-                .child(ui::muted(self.asset_summary.clone()).mt(px(8.)));
-        let options = v_flex().gap(px(12.)).child(current).child(readiness).child(config);
-        ui::split(options, ui::job_detail("extraction-stages", &self.stages, self.log.clone()), window)
-            .into_any_element()
     }
 
     fn render_diagnostic(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -606,11 +597,14 @@ impl ExtractionTrainingPage {
                 )
             };
         v_flex()
-            .flex_1()
+            .when(!self.diagnostic_image_path.is_empty(), |el| el.flex_1())
             .min_h_0()
             .gap(px(16.))
             .child(
-                ui::section(Some("Card straightening preview"), Some(&self.diagnostic_summary), vec![])
+                ui::section(None, Some(&self.diagnostic_summary), vec![])
+                    .when(!self.environment_ready && !self.checking, |el| {
+                        el.child(ui::muted(self.gpu_summary.clone()).text_color(theme::warning()))
+                    })
                     .child(
                         h_flex()
                             .gap(px(8.))
@@ -621,6 +615,7 @@ impl ExtractionTrainingPage {
                                     "Choose image",
                                     Some(IconName::ScanSearch),
                                 )
+                                .disabled(self.is_busy)
                                 .on_click(cx.listener(|this, _, _, cx| this.pick_diagnostic_image(cx))),
                             )
                             .child(
@@ -658,6 +653,21 @@ impl ExtractionTrainingPage {
     }
 }
 
+impl TrainingPage for ExtractionTrainingPage {
+    const MODEL: events::BenchmarkModel = events::BenchmarkModel::Finder;
+    fn dashboard(&mut self) -> &mut Dashboard {
+        &mut self.view
+    }
+    fn train(&mut self, cx: &mut Context<Self>) {
+        if !self.can_run() {
+            return;
+        }
+        self.view.notice = None;
+        self.view.training = true;
+        self.run_full(cx);
+    }
+}
+
 impl Render for ExtractionTrainingPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = if self.checking || (!self.environment_ready && !self.is_busy && self.status.starts_with("Ready"))
@@ -667,63 +677,92 @@ impl Render for ExtractionTrainingPage {
             self.status.clone()
         };
         self.log.update(cx, |log, _| log.title = status);
-        let mut actions = vec![
-            ui::benchmark_button(events::BenchmarkModel::Finder, self.current_extractor.clone()),
-            ui::icon_button("open-extraction-folder", IconName::FolderOpen, "Open workspace folder")
-                .on_click(cx.listener(|this, _, _, _| this.open_extraction_folder()))
-                .into_any_element(),
-            ui::secondary_button("check-requirements", "Check requirements", Some(IconName::Stethoscope))
-                .disabled(self.is_busy || self.checking)
-                .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
-                .into_any_element(),
-        ];
-        if self.unfinished_run {
-            actions.push(
-                ui::secondary_button("extraction-clear-run", "Clear unfinished run", Some(IconName::RotateCcw))
-                    .disabled(self.is_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_unfinished_run(cx)))
-                    .into_any_element(),
+        let settings = v_flex()
+            .gap(px(9.))
+            .child(clickable(
+                "finder-library",
+                setting(IconName::Focus, 0xb882ff, "Training photos", self.view.library.source.clone()),
+                open(cx, Dialog::Library),
+            ))
+            .child(line())
+            .child(
+                setting(IconName::Layers, 0x56efde, "Include synthetic cards", self.asset_summary.clone()).child(
+                    Switch::new("include-synthetic-cards")
+                        .checked(self.include_synthetic_cards)
+                        .disabled(self.is_busy)
+                        .on_click(
+                            cx.listener(|page, checked: &bool, _, cx| page.set_include_synthetic_cards(*checked, cx)),
+                        ),
+                ),
+            )
+            .child(line())
+            .child(clickable(
+                "finder-changes",
+                setting(IconName::Image, 0xffbd78, "Since the current model", self.view.library.changes.clone()),
+                open(cx, Dialog::Library),
+            ))
+            .when(self.unfinished_run && !self.is_busy, |el| {
+                el.child(ui::muted(self.status.clone())).child(
+                    link("extraction-clear-run", "Clear unfinished run", IconName::RotateCcw)
+                        .on_click(cx.listener(|page, _, _, cx| page.clear_unfinished_run(cx))),
+                )
+            });
+        let requirements = v_flex()
+            .child(ui::training_readiness(self.checking, self.environment_ready, self.gpu_summary.clone()))
+            .child(
+                ui::secondary_button("check-requirements", "Check requirements", Some(IconName::Stethoscope))
+                    .disabled(self.checking || self.is_busy)
+                    .on_click(cx.listener(|page, _, _, cx| page.refresh(cx))),
             );
-        }
-        // Another operation holds the workspace (Embedding Training, say): Train joins the queue behind it.
-        let queue = !self.is_busy && self.services.coordinator.is_busy();
-        actions.push(ui::run_button(
-            "extraction-train",
-            self.is_busy,
-            if queue { IconName::ListPlus } else { IconName::Play },
-            if queue {
-                "Queue"
-            } else if self.unfinished_run {
-                "Resume"
-            } else {
-                "Train"
-            },
-            !self.can_run(),
-            !self.is_busy,
-            cx.listener(|this, _, _, cx| this.run_full(cx)),
-            cx.listener(|this, _, _, _| this.cancel()),
-        ));
-        let header = ui::page_header("Card finder", DESCRIPTION, None, actions);
-        let tabs = ui::segmented(
-            [("Training", ExtractionTab::Train), ("Preview", ExtractionTab::Diagnostic)]
-                .into_iter()
-                .map(|(label, tab)| {
-                    (
-                        label,
-                        self.tab == tab,
-                        cx.listener(move |page, _, _, cx| {
-                            page.tab = tab;
-                            cx.notify();
-                        }),
-                    )
-                })
-                .collect(),
+        let details = ui::current_model(
+            self.current_extractor.as_deref(),
+            self.handoff_summary.clone(),
+            vec![
+                link("open-handoff-folder", "Handoff folder", IconName::FolderOpen)
+                    .on_click(cx.listener(|page, _, _, _| page.open_handoff_folder()))
+                    .into_any_element(),
+            ],
         );
-        let body = match self.tab {
-            ExtractionTab::Train => self.render_train(window, cx),
-            ExtractionTab::Diagnostic => self.render_diagnostic(cx),
-        };
-        ui::page("extraction-training", false).child(header).child(div().flex_none().child(tabs)).child(body)
+        let custom = (self.view.panel == Some(Dialog::Preview)).then(|| {
+            (
+                "Preview crop",
+                v_flex()
+                    .when(!self.diagnostic_image_path.is_empty(), |el| el.h(px(480.)))
+                    .child(self.render_diagnostic(cx)),
+            )
+        });
+        Screen {
+            current: self.current_extractor.as_deref(),
+            ready: self.environment_ready,
+            checking: self.checking,
+            busy: self.is_busy,
+            queued: self.services.coordinator.is_busy(),
+            resume: self.unfinished_run,
+            status: self.status.clone(),
+            stages: &self.stages,
+            log: &self.log,
+            workspace: link("open-extraction-folder", "Workspace", IconName::FolderOpen)
+                .on_click(cx.listener(|page, _, _, _| page.open_extraction_folder())),
+            secondary: ui::secondary_button("preview-crop", "Preview crop", Some(IconName::Image))
+                .on_click(open(cx, Dialog::Preview)),
+            cancel: training::stop(
+                if self.view.training { "Stop training" } else { "Cancel preview" },
+                cx.listener(|page, _, _, _| page.cancel()),
+            ),
+            settings,
+            requirements,
+            details,
+            custom,
+            label: "Train model".into(),
+            run_summary: format!(
+                "{} · Synthetic cards {} · {}",
+                self.view.library.source,
+                if self.include_synthetic_cards { "on" } else { "off" },
+                self.gpu_summary
+            ),
+            description: DESCRIPTION,
+        }
+        .render(&self.view, window, cx)
     }
 }
 

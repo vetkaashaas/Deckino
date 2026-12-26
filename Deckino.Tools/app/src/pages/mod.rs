@@ -20,6 +20,7 @@ mod set_annotation;
 mod set_training;
 mod sync;
 mod sync_ui;
+mod training_ui;
 
 /// The estimate covers this trainer's epochs. Evaluation, export and any later trainers run separately.
 fn with_training_eta(progress: &serde_json::Value, status: String) -> String {

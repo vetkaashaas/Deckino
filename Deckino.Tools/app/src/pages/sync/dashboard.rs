@@ -13,18 +13,10 @@ pub(super) enum Panel {
 
 // Use the user's own cached lands. No card images are distributed with Toolbox.
 pub(super) fn card_fan(services: &Services) -> Result<Arc<RenderImage>> {
-    let connection = services.database.open()?;
     let mut fan = image::RgbaImage::new(920, 500);
     for (number, cx, cy, angle) in [("251", 117., 165., -17_f32), ("253", 342., 165., 17.), ("252", 230., 137., -2.)] {
-        let file: String = connection.query_row(
-            "SELECT i.file_path FROM cards c JOIN card_images i USING(scryfall_id)
-              WHERE c.set_code='thb' AND c.collector_number=?1 AND i.status='downloaded' LIMIT 1",
-            [number],
-            |row| row.get(0),
-        )?;
-        let card = image::open(CardImageService::absolute_path(&services.sync_options.data_root, &file))?
-            .resize_exact(300, 418, image::imageops::FilterType::Triangle)
-            .into_rgba8();
+        let card =
+            cached_land(services, number)?.resize_exact(300, 418, image::imageops::FilterType::Triangle).into_rgba8();
         let (sin, cos) = angle.to_radians().sin_cos();
         for (x, y, pixel) in fan.enumerate_pixels_mut() {
             let (dx, dy) = (x as f32 - cx * 2., y as f32 - cy * 2.);
@@ -38,6 +30,17 @@ pub(super) fn card_fan(services: &Services) -> Result<Arc<RenderImage>> {
         }
     }
     Ok(images::from_rgba(fan))
+}
+
+pub(in crate::pages) fn cached_land(services: &Services, number: &str) -> Result<image::DynamicImage> {
+    let connection = services.database.open()?;
+    let file: String = connection.query_row(
+        "SELECT i.file_path FROM cards c JOIN card_images i USING(scryfall_id)
+              WHERE c.set_code='thb' AND c.collector_number=?1 AND i.status='downloaded' LIMIT 1",
+        [number],
+        |row| row.get(0),
+    )?;
+    Ok(image::open(CardImageService::absolute_path(&services.sync_options.data_root, &file))?)
 }
 
 impl SyncPage {

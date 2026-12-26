@@ -23,19 +23,70 @@ $ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $codeRoot = Split-Path -Parent $projectRoot
 $trainingRoot = Join-Path $projectRoot "training"
-$publishRoot = Join-Path $projectRoot "publish\Deckino.Toolbox-win-x64"
+$publishRoot = Join-Path $projectRoot $(if ($SkipUpload) { "publish\Deckino.Toolbox-win-x64-local" } else { "publish\Deckino.Toolbox-win-x64" })
 $releasesRoot = Join-Path $projectRoot $(if ($SkipUpload) { "publish\releases-local" } else { "publish\releases" })
 
-# SemVer without leading zeros, rising with time: 2026.1019.930 is 19 October 2026 at 09:30 (UTC).
-$now = (Get-Date).ToUniversalTime()
-$version = "{0}.{1}{2:00}.{3}" -f $now.Year, $now.Month, $now.Day, ($now.Hour * 100 + $now.Minute)
+. (Join-Path $PSScriptRoot "toolbox-version.ps1")
+$localNewest = Get-NewestToolboxPackage $releasesRoot
+Push-Location $codeRoot
+try {
+    dotnet tool restore | Out-Null
+    if (-not $SkipUpload) {
+        # The Toolbox's own bucket connection (DPAPI), readable only by this Windows user.
+        $credentialsPath = Join-Path $env:LOCALAPPDATA "Deckino\dataset-sync.credentials"
+        if (-not (Test-Path -LiteralPath $credentialsPath)) {
+            throw "No bucket connection on this PC. Save one on the Toolbox's Dataset Sync page, or pass -SkipUpload."
+        }
+        Add-Type -AssemblyName System.Security
+        $clear = [Security.Cryptography.ProtectedData]::Unprotect(
+            [IO.File]::ReadAllBytes($credentialsPath),
+            [Text.Encoding]::UTF8.GetBytes("Deckino.CameraDatasetSync.v1"),
+            [Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $bucket = [Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
+        $bucketArgs = @("--endpoint", $bucket.Endpoint, "--bucket", $bucket.Bucket, "--region", $bucket.Region, "--prefix", "toolbox")
+        if (-not $bucket.ForcePathStyle) { $bucketArgs += "--disablePathStyle" }
 
+        # The delta is built against the newest release in publish\releases, and installs patch the newest release the
+        # bucket has: when they differ every install fails to patch and loops on the update (2026.1201.736). Check first.
+        $remoteRoot = Join-Path ([IO.Path]::GetTempPath()) ("deckino-toolbox-feed-" + [guid]::NewGuid())
+        # The keys go through the environment (the AWS SDK reads them), not the command line other processes can read.
+        $env:AWS_ACCESS_KEY_ID = $bucket.AccessKeyId
+        $env:AWS_SECRET_ACCESS_KEY = $bucket.SecretAccessKey
+        try { dotnet vpk download s3 --outputDir $remoteRoot @bucketArgs }
+        finally { Remove-Item Env:AWS_ACCESS_KEY_ID, Env:AWS_SECRET_ACCESS_KEY -ErrorAction SilentlyContinue }
+        if ($LASTEXITCODE -ne 0) { throw "vpk download failed with exit code $LASTEXITCODE." }
+        $remoteNewest = Get-NewestToolboxPackage $remoteRoot
+        if (-not $remoteNewest) { throw "Could not find the bucket's newest Toolbox release." }
+        if (-not $NoDelta) {
+            if ($localNewest -ne $remoteNewest) {
+                $hint = if (-not $localNewest -or $localNewest -lt $remoteNewest) { "Copy it in from $remoteRoot" } else { "Remove the newer stray release" }
+                throw "The bucket's newest release is $remoteNewest but publish\releases has $localNewest. A delta built on it would make installs loop on the update. $hint, or pass -NoDelta."
+            }
+            $remoteFile = Join-Path $remoteRoot "Deckino.Toolbox-$remoteNewest-full.nupkg"
+            $localFile = Join-Path $releasesRoot "Deckino.Toolbox-$remoteNewest-full.nupkg"
+            if ((Get-FileHash $remoteFile -Algorithm SHA1).Hash -ne (Get-FileHash $localFile -Algorithm SHA1).Hash) {
+                throw "publish\releases' copy of $remoteNewest differs from the bucket's. A delta built on it would make installs loop on the update. Replace it with $remoteFile, or pass -NoDelta."
+            }
+        }
+        Remove-Item -LiteralPath $remoteRoot -Recurse -Force
+        # A failed upload may have left a newer local file. Never reuse its ID.
+        if (-not $localNewest -or $remoteNewest -gt $localNewest) { $localNewest = $remoteNewest }
+    }
+}
+finally { Pop-Location }
+
+$release = Get-NextToolboxVersion $localNewest
+$previousVersion = $env:DECKINO_TOOLBOX_VERSION
 Push-Location $projectRoot
 try {
+    $env:DECKINO_TOOLBOX_VERSION = $release.Display
     cargo build --release -p deckino-tools
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE." }
 }
-finally { Pop-Location }
+finally {
+    $env:DECKINO_TOOLBOX_VERSION = $previousVersion
+    Pop-Location
+}
 
 if (Test-Path -LiteralPath $publishRoot) { Remove-Item -LiteralPath $publishRoot -Recurse -Force }
 New-Item -ItemType Directory -Force $publishRoot | Out-Null
@@ -76,53 +127,9 @@ if ($missingFiles) { throw "Publish is missing required files: $($missingFiles -
 
 Push-Location $codeRoot
 try {
-    dotnet tool restore | Out-Null
-    if (-not $SkipUpload) {
-        # The Toolbox's own bucket connection (DPAPI), readable only by this Windows user.
-        $credentialsPath = Join-Path $env:LOCALAPPDATA "Deckino\dataset-sync.credentials"
-        if (-not (Test-Path -LiteralPath $credentialsPath)) {
-            throw "No bucket connection on this PC. Save one on the Toolbox's Dataset Sync page, or pass -SkipUpload."
-        }
-        Add-Type -AssemblyName System.Security
-        $clear = [Security.Cryptography.ProtectedData]::Unprotect(
-            [IO.File]::ReadAllBytes($credentialsPath),
-            [Text.Encoding]::UTF8.GetBytes("Deckino.CameraDatasetSync.v1"),
-            [Security.Cryptography.DataProtectionScope]::CurrentUser)
-        $bucket = [Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
-        $bucketArgs = @("--endpoint", $bucket.Endpoint, "--bucket", $bucket.Bucket, "--region", $bucket.Region, "--prefix", "toolbox")
-        if (-not $bucket.ForcePathStyle) { $bucketArgs += "--disablePathStyle" }
-
-        # The delta is built against the newest release in publish\releases, and installs patch the newest release the
-        # bucket has: when they differ every install fails to patch and loops on the update (2026.1201.736). Check first.
-        if (-not $NoDelta) {
-            $remoteRoot = Join-Path ([IO.Path]::GetTempPath()) "deckino-toolbox-feed-$version"
-            # The keys go through the environment (the AWS SDK reads them), not the command line other processes can read.
-            $env:AWS_ACCESS_KEY_ID = $bucket.AccessKeyId
-            $env:AWS_SECRET_ACCESS_KEY = $bucket.SecretAccessKey
-            try { dotnet vpk download s3 --outputDir $remoteRoot @bucketArgs }
-            finally { Remove-Item Env:AWS_ACCESS_KEY_ID, Env:AWS_SECRET_ACCESS_KEY -ErrorAction SilentlyContinue }
-            if ($LASTEXITCODE -ne 0) { throw "vpk download failed with exit code $LASTEXITCODE." }
-            $newest = { param($folder) Get-ChildItem $folder -Filter "Deckino.Toolbox-*-full.nupkg" -ErrorAction SilentlyContinue |
-                ForEach-Object { [version]($_.Name -replace '^Deckino\.Toolbox-(.+)-full\.nupkg$', '$1') } |
-                Sort-Object | Select-Object -Last 1 }
-            $remoteNewest = & $newest $remoteRoot
-            $localNewest = & $newest $releasesRoot
-            if (-not $remoteNewest) { throw "Could not find the bucket's newest Toolbox release." }
-            if ($localNewest -ne $remoteNewest) {
-                $hint = if (-not $localNewest -or $localNewest -lt $remoteNewest) { "Copy it in from $remoteRoot" } else { "Remove the newer stray release" }
-                throw "The bucket's newest release is $remoteNewest but publish\releases has $localNewest. A delta built on it would make installs loop on the update. $hint, or pass -NoDelta."
-            }
-            $remoteFile = Join-Path $remoteRoot "Deckino.Toolbox-$remoteNewest-full.nupkg"
-            $localFile = Join-Path $releasesRoot "Deckino.Toolbox-$remoteNewest-full.nupkg"
-            if ((Get-FileHash $remoteFile -Algorithm SHA1).Hash -ne (Get-FileHash $localFile -Algorithm SHA1).Hash) {
-                throw "publish\releases' copy of $remoteNewest differs from the bucket's. A delta built on it would make installs loop on the update. Replace it with $remoteFile, or pass -NoDelta."
-            }
-            Remove-Item -LiteralPath $remoteRoot -Recurse -Force
-        }
-    }
     dotnet vpk pack `
         --packId Deckino.Toolbox `
-        --packVersion $version `
+        --packVersion $release.Package `
         --packTitle "Deckino Toolbox" `
         --packAuthors "Deckino" `
         --packDir $publishRoot `
@@ -143,7 +150,7 @@ try {
 finally { Pop-Location }
 
 Write-Host ""
-Write-Host "Deckino Toolbox $version published" -ForegroundColor Green
+Write-Host "Deckino Toolbox $($release.Display) published" -ForegroundColor Green
 Write-Host "Release : $releasesRoot"
 Write-Host "Setup   : $(Join-Path $releasesRoot 'Deckino.Toolbox-win-Setup.exe')"
 if ($SkipUpload) { Write-Host "Not uploaded (-SkipUpload)." -ForegroundColor Yellow }

@@ -36,6 +36,17 @@ fn version(update: &UpdateInfo) -> String {
     update.TargetFullRelease.Version.to_string()
 }
 
+/// Keep the raw package version for Velopack and restart verification. See scripts/toolbox-version.ps1.
+fn display_version(package: &str) -> String {
+    let raw = package.trim_start_matches('v');
+    if let Some((minor, patch)) = raw.strip_prefix("10001.").and_then(|v| v.split_once('.'))
+        && let Ok(patch) = patch.parse::<u16>()
+    {
+        return format!("v1.{minor}.{patch:02}");
+    }
+    format!("v{raw}")
+}
+
 impl Updates {
     pub fn start(services: Arc<Services>, status: Entity<UpdateStatus>, cx: &mut App) -> Entity<Updates> {
         let updates = cx.new(|_| Updates {
@@ -122,7 +133,7 @@ impl Updates {
     fn label(&self, current: &str) -> String {
         match &self.failed {
             // A start the restart didn't make applies the downloaded update before anything else runs.
-            Some(target) => format!("{current} · v{target} didn't install; close and reopen the Toolbox"),
+            Some(target) => format!("{current} · {} failed to install. Reopen Toolbox.", display_version(target)),
             None => current.to_string(),
         }
     }
@@ -138,13 +149,17 @@ impl Updates {
         let services = entity.read_with(cx, |this, _| this.services.clone());
         let updates = &services.toolbox_update;
         if !updates.is_installed() {
-            entity.update(cx, |this, cx| this.set(cx, |status| status.version_status = "Development build".into()));
+            entity.update(cx, |this, cx| {
+                this.set(cx, |status| {
+                    status.version_status = concat!("v", env!("DECKINO_TOOLBOX_VERSION"), " · Dev").into()
+                })
+            });
             return;
         }
         if entity.read_with(cx, |this, _| this.downloading) {
             return;
         }
-        let current = updates.current_version();
+        let current = display_version(&updates.current_version());
         if !updates.is_bucket_connected() {
             entity.update(cx, |this, cx| {
                 this.set(cx, |status| {
@@ -163,7 +178,7 @@ impl Updates {
                 match found {
                     // New, or newer than the one offered (or already downloaded): offer that one instead.
                     Some(update) if offered.as_deref() != Some(version(&update).as_str()) => {
-                        let text = format!("Update to v{}", version(&update));
+                        let text = format!("Update to {}", display_version(&version(&update)));
                         this.update = Some(update);
                         this.downloaded = false;
                         let label = this.label(&current);
@@ -207,7 +222,7 @@ impl Updates {
         if self.downloading {
             return;
         }
-        let current = self.services.toolbox_update.current_version();
+        let current = display_version(&self.services.toolbox_update.current_version());
         if self.downloaded {
             // A restart would kill a training run or import; the update still installs at the next start.
             if self.services.coordinator.is_busy() {
@@ -284,7 +299,8 @@ impl Updates {
                     Err(error) => {
                         this.services.log.error("update", "Downloading the Toolbox update failed.", Some(&error));
                         this.set(cx, |status| {
-                            status.button_text = Some(format!("Update to v{}", version(&update)).into());
+                            status.button_text =
+                                Some(format!("Update to {}", display_version(&version(&update))).into());
                             status.button_enabled = true;
                             status.version_status = format!("{current} · download failed; see the log").into();
                         });
@@ -304,7 +320,7 @@ impl Updates {
         crate::stop_services(&self.services);
         if let Err(error) = self.services.toolbox_update.install_after_exit(update) {
             self.services.log.error("update", "Starting the update failed.", Some(&error));
-            let current = self.services.toolbox_update.current_version();
+            let current = display_version(&self.services.toolbox_update.current_version());
             self.set(cx, |status| {
                 status.version_status = format!("{current} · update failed to start; restart the Toolbox").into()
             });

@@ -27,6 +27,7 @@ use crate::ui::{self, IconName, LogView, Tone};
 
 mod dashboard;
 use dashboard::Panel;
+pub(super) use dashboard::cached_land;
 use deckino_core::bulk_data_sync::{BulkFreshness, PrintingPreview};
 
 const MAXIMUM_LOG_LINES: usize = 400;

@@ -301,7 +301,7 @@ fn lesson(tab: usize) -> Lesson {
                 ),
                 (
                     "Candidate printings",
-                    "The breakdown groups photos by how many versions could match. The 5+ group has at least five possible printings, which can include several from the same set. Each bar shows how many got an automatic answer.",
+                    "The breakdown groups photos by how many versions could match. The 5+ group has at least five possible printings, which can include several from the same set. Each bar shows the selected measure within that group. For example, Auto coverage shows how many got an automatic answer.",
                 ),
                 (
                     "Printing score margin",
@@ -326,7 +326,7 @@ const SHARED: &[(&str, &str)] = &[
     ),
     (
         "Change from the previous run",
-        "Goals compares each run to the one trained immediately before it, even after sorting. An arrow shows which way the number moved. Green means better, so fewer errors get a green down arrow. A dash means unchanged. N/A means a result is missing or the samples differ.",
+        "History compares each run to the one trained immediately before it, even after sorting. An arrow shows which way the number moved. Green means better, so fewer errors get a green down arrow. A dash means unchanged. N/A means a result is missing or the samples differ.",
     ),
     (
         "Percentage points (pp)",
@@ -338,7 +338,7 @@ const SHARED: &[(&str, &str)] = &[
     ),
     (
         "Trend and breakdown",
-        "Trend tracks one measure across runs. The dashed line marks the goal. Breakdown groups results for the highlighted run.",
+        "Trend tracks one measure across runs. The dashed line marks the goal. Choose a goal to plot it. Breakdown groups the selected run’s results and shows how they compare.",
     ),
     (
         "Reading the limits",

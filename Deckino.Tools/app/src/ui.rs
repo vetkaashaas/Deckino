@@ -86,32 +86,50 @@ pub fn dot(id: impl Into<ElementId>, tone: Tone, pulse: bool) -> AnyElement {
     }
 }
 
-/// The page itself: fills the main area; `scroll` pages scroll as a whole, the others lay out to fit.
-pub fn page(id: impl Into<ElementId>, scroll: bool) -> Stateful<Div> {
-    let page = v_flex().id(id).size_full().gap(px(14.)).pt(px(20.)).px(px(22.)).pb(px(16.));
-    if scroll { page.overflow_y_scroll() } else { page.overflow_hidden() }
-}
-
-pub fn page_header(
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-    status: Option<AnyElement>,
-    actions: Vec<AnyElement>,
-) -> Div {
-    let subtitle: SharedString = subtitle.into();
+/// Shared banner for photo review and benchmarks.
+pub fn workspace_header(title: &'static str, subtitle: String, symbol: IconName, actions: Div, window: &Window) -> Div {
+    let compact = window.viewport_size().height < px(770.);
+    let detail = subtitle.clone();
     h_flex()
+        .relative()
         .flex_none()
-        .justify_between()
-        .items_start()
-        .gap(px(20.))
+        .overflow_hidden()
+        .bg(theme::color(0x211137))
+        .border_b_1()
+        .border_color(theme::accent_border())
+        .child(img("deckino/catalogue.png").absolute().right_0().bottom_0().w(px(1010.)).h(px(235.)))
         .child(
-            v_flex()
-                .gap(px(4.))
-                .min_w_0()
-                .child(h_flex().flex_wrap().gap(px(10.)).child(heading(title, 29.)).children(status))
-                .when(!subtitle.is_empty(), |el| el.child(muted(subtitle).max_w(px(720.)))),
+            h_flex()
+                .relative()
+                .w_full()
+                .gap(px(12.))
+                .px(px(24.))
+                .py(px(if compact { 9. } else { 16. }))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .font_family(theme::BODY_FONT)
+                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(if compact { 27. } else { 34. }))
+                                .child(title)
+                                .line_height(px(if compact { 30. } else { 39. })),
+                        )
+                        .child(
+                            h_flex().gap(px(7.)).text_color(theme::lavender()).child(icon(symbol).small()).child(
+                                muted(subtitle)
+                                    .text_size(px(12.))
+                                    .truncate()
+                                    .id("workspace-subtitle")
+                                    .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx)),
+                            ),
+                        ),
+                )
+                .child(actions.flex_none().gap(px(8.))),
         )
-        .child(h_flex().min_w_0().gap(px(6.)).flex_wrap().justify_end().children(actions))
 }
 
 /// A glass card with an optional title, subtitle and actions on the right. Add the content with `.child`.

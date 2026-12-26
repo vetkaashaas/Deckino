@@ -1,4 +1,5 @@
 use super::*;
+use crate::pages::sync_ui::heading;
 use history::date;
 
 impl ModelBenchmarksPage {
@@ -6,11 +7,14 @@ impl ModelBenchmarksPage {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        mut actions: Vec<AnyElement>,
+        guide: AnyElement,
+        scoring: Div,
         loading: bool,
     ) -> Stateful<Div> {
         let compact = window.viewport_size().height < px(850.);
+        let narrow = window.viewport_size().width < px(1230.);
         let pipeline = self.tab == PIPELINE;
+        let mut actions = vec![guide];
         let id = self.active().map(|r| r.key.id().to_owned());
         let report =
             id.as_ref().map(|v| (self.tab, v.clone())).filter(|key| !pipeline && self.reports.contains_key(key));
@@ -52,9 +56,8 @@ impl ModelBenchmarksPage {
                     );
                 }
                 if self.active().is_some_and(|r| r.camera.is_some() || r.set.is_some()) {
-                    actions.insert(
-                        0,
-                        ui::secondary_button("inspect", "Inspect results", Some(IconName::Search))
+                    actions.push(
+                        ui::primary_button("inspect", "Inspect results", Some(IconName::Search))
                             .on_click(cx.listener(|p, _, _, cx| {
                                 p.examples = true;
                                 p.example_filter = 0;
@@ -66,7 +69,7 @@ impl ModelBenchmarksPage {
                 }
             }
         }
-        let tabs = h_flex().flex_none().gap(px(24.)).border_b_1().border_color(theme::hairline()).children(
+        let tabs = h_flex().flex_1().gap(px(if narrow { 15. } else { 27. })).children(
             [
                 ("Scan pipeline", PIPELINE, IconName::Workflow),
                 ("Card finder", EXTRACTOR, IconName::Scan),
@@ -80,14 +83,14 @@ impl ModelBenchmarksPage {
                     .id(("bench-tab", kind))
                     .gap(px(7.))
                     .cursor_pointer()
-                    .text_size(px(14.))
+                    .text_size(px(if narrow { 13. } else { 14. }))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .pb(px(9.))
+                    .h(px(if compact { 42. } else { 50. }))
                     .border_b_2()
                     .border_color(if active { theme::violet() } else { transparent_black() })
                     .text_color(if active { theme::text() } else { theme::text_dim() })
                     .hover(|el| el.text_color(theme::violet()))
-                    .child(ui::icon(icon))
+                    .child(ui::icon(icon).when(active, |el| el.text_color(theme::violet())))
                     .child(label)
                     .on_click(cx.listener(move |p, _, _, cx| {
                         p.open_tab(kind);
@@ -95,11 +98,64 @@ impl ModelBenchmarksPage {
                     }))
             }),
         );
-        let mut page = ui::page(("benchmarks", self.tab), false)
-            .gap(px(if compact { 8. } else { 12. }))
-            .pt(px(if compact { 9. } else { 16. }))
-            .child(ui::page_header(DISPLAY_NAME, "", None, actions))
-            .child(tabs);
+        let sample = if let Some(s) = self.active().and_then(|r| r.camera.as_ref()) {
+            if self.tab == ARTWORK {
+                format!("{} cards with hand-marked corners", n0(s.counts.cards))
+            } else {
+                format!("{} cards, {} empty frames", n0(s.counts.cards), n0(s.counts.no_card))
+            }
+        } else if let Some(s) = self.active().and_then(|r| r.set.as_ref()) {
+            format!(
+                "{} multi-set photos · {} under 180 px",
+                n0(s.summary.multi_set_photos),
+                n0(s.rows
+                    .iter()
+                    .filter(|r| r.task.as_deref() == Some("multi_set") && r.card_width_px.is_some_and(|w| w < 180.))
+                    .count())
+            )
+        } else if loading {
+            "Reading saved scores…".into()
+        } else {
+            "No scored sample".into()
+        };
+        let header = ui::workspace_header(DISPLAY_NAME, sample, IconName::Database, h_flex().children(actions), window);
+        let page = v_flex()
+            .id(("benchmarks", self.tab))
+            .size_full()
+            .overflow_hidden()
+            .bg(theme::color(0x100B19))
+            .child(header)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(theme::hairline())
+                    .px(px(20.))
+                    .child(tabs)
+                    .child(scoring),
+            );
+        let content = self.results(window, cx, compact, loading, report);
+        page.child(content)
+    }
+    fn results(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        compact: bool,
+        loading: bool,
+        report: Option<(usize, String)>,
+    ) -> Stateful<Div> {
+        let pipeline = self.tab == PIPELINE;
+        let inspecting = self.examples || self.changes;
+        let space = if compact { 9. } else { 16. };
+        let mut page = v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(space))
+            .px(px(20.))
+            .py(px(space))
+            .id(("benchmark-content", self.tab))
+            .overflow_y_scroll();
         if self.guide {
             return page.child(self.metric_guide());
         }
@@ -158,13 +214,13 @@ impl ModelBenchmarksPage {
                     })
                     .collect(),
             );
-            let mut history = h_flex().gap(px(12.)).flex_none().child(ui::dim("History")).child(modes);
+            let mut history = h_flex().gap(px(12.)).flex_none().child(modes);
             let fixed = match self.pipeline_group {
                 1 => self.artworks.last().map(|v| format!("Recognizer fixed at {}", date(v, false))),
                 2 => self.extractors.last().map(|v| format!("Finder fixed at {}", date(v, false))),
                 _ => None,
             };
-            history = history.children(fixed.map(ui::dim));
+            history = history.children(fixed.map(|text| ui::dim(text).truncate())).child(div().flex_1());
             if let Some((a, b)) = self.change_scores() {
                 let changes = model_benchmark::compare(&a.rows, &b.rows);
                 let n = changes.fixed.len() + changes.broken.len();
@@ -192,7 +248,14 @@ impl ModelBenchmarksPage {
         let active = self.active_index().unwrap_or(0);
         let run = &self.runs[active];
         if !run.goals.is_empty() {
-            page = page.child(self.graph(active, compact, cx));
+            page = page.child(
+                h_flex()
+                    .items_stretch()
+                    .flex_none()
+                    .gap(px(16.))
+                    .child(self.graph(active, compact, cx))
+                    .child(self.goal_panel(run, compact, cx)),
+            );
         } else {
             page = page.child(
                 ui::muted(if run.missing_files.is_some() {
@@ -221,79 +284,145 @@ impl ModelBenchmarksPage {
                 })
                 .collect(),
         );
-        let sample = if let Some(s) = &run.camera {
-            if self.tab == ARTWORK {
-                format!("{} cards with hand-marked corners", n0(s.counts.cards))
-            } else {
-                format!("{} cards, {} empty frames", n0(s.counts.cards), n0(s.counts.no_card))
-            }
-        } else if let Some(s) = &run.set {
-            format!(
-                "{} multi-set photos · {} under 180 px",
-                n0(s.summary.multi_set_photos),
-                n0(s.rows
-                    .iter()
-                    .filter(|r| r.task.as_deref() == Some("multi_set") && r.card_width_px.is_some_and(|w| w < 180.))
-                    .count())
-            )
-        } else {
-            "No sample".into()
-        };
         let missing = self.runs.iter().filter(|r| r.goals.is_empty()).count();
         let summary = format!(
-            "{} {} · {sample}{}",
-            self.runs.len(),
-            if pipeline { "pairs" } else { "trained models" },
-            if missing > 0 { format!(" · {missing} unscored") } else { String::new() }
+            "{} {}{} · {}",
+            n0(self.runs.len()),
+            if pipeline { "model pairs" } else { "models" },
+            if missing > 0 { format!(" · {missing} unscored") } else { String::new() },
+            if self.needed {
+                "Changes needed on the same sample"
+            } else {
+                "Change vs. previous run · pp = percentage points"
+            }
         );
         page.child(
             h_flex()
                 .justify_between()
                 .flex_none()
+                .gap(px(10.))
                 .child(
-                    h_flex()
-                        .gap(px(14.))
-                        .child(ui::heading(if pipeline { "Goals by pipeline" } else { "Goals by model" }, 21.))
-                        .child(ui::dim(summary)),
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(ui::icon(IconName::ListChecks).text_color(theme::violet()))
+                                .child(heading(if pipeline { "Pipeline history" } else { "Model history" }, 20.)),
+                        )
+                        .child(ui::dim(summary).text_size(px(12.)).truncate()),
                 )
-                .child(gaps),
+                .child(gaps.flex_none()),
         )
         .child(self.table(window, cx))
-        .child(
-            h_flex()
-                .flex_none()
-                .gap(px(14.))
-                .child(legend(theme::success(), "Goal met"))
-                .child(legend(theme::warning(), "Goal missed"))
-                .child(
-                    ui::dim(if self.needed {
-                        "Counts use the same sample size."
+    }
+    fn goal_panel(&self, run: &Run, compact: bool, cx: &mut Context<Self>) -> Div {
+        let met = run.met();
+        let total = run.goals.len();
+        let labels = self.metrics();
+        let mut panel = v_flex()
+            .w(relative(0.375))
+            .min_w(px(292.))
+            .max_w(px(520.))
+            .flex_none()
+            .bg(theme::color(0x191125))
+            .border_1()
+            .border_color(theme::hairline())
+            .rounded(px(15.))
+            .p(px(9.))
+            .child(
+                h_flex()
+                    .px(px(9.))
+                    .py(px(if compact { 3. } else { 8. }))
+                    .gap(px(8.))
+                    .child(ui::icon(IconName::Target).text_color(theme::violet()))
+                    .child(heading("Goals", 17.).flex_1())
+                    .child(ui::dim(format!("{met} of {total} met")).font_weight(FontWeight::SEMIBOLD)),
+            )
+            .child(h_flex().mx(px(9.)).mt(px(3.)).mb(px(if compact { 5. } else { 10. })).gap(px(4.)).children(
+                (0..total).map(|i| {
+                    div().flex_1().h(px(5.)).rounded_full().bg(if i < met {
+                        theme::success()
                     } else {
-                        "Change vs previous run · pp = percentage points · N/A = no comparable result"
+                        theme::color(0x40324D)
                     })
+                }),
+            ));
+        for (k, label) in labels.into_iter().enumerate() {
+            let goal = run.goals.get(k);
+            if k == total {
+                panel = panel.child(div().mx(px(9.)).my(px(3.)).h(px(1.)).bg(theme::hairline()));
+            }
+            let (icon, tone) = match goal.map(|g| g.met()) {
+                Some(Some(true)) => (IconName::CircleCheck, theme::success()),
+                Some(Some(false)) => (IconName::CircleAlert, theme::warning()),
+                Some(None) => (IconName::Circle, theme::text_dim()),
+                None => (IconName::ChartLine, theme::violet()),
+            };
+            let score = run.value(k).map_or_else(
+                || "N/A".into(),
+                |v| graph::score(v, goal.is_some_and(|g| g.count), goal.is_none() && self.tab == EXTRACTOR),
+            );
+            let selected = self.metric == k;
+            panel = panel.child(
+                h_flex()
+                    .id(("benchmark-goal", k))
                     .flex_1()
-                    .truncate(),
-                )
-                .child(ui::dim("Select a run for details")),
-        )
+                    .min_h(px(if compact { 38. } else { 45. }))
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .border_l(px(3.))
+                    .border_color(if selected { theme::violet() } else { transparent_black() })
+                    .when(selected, |el| el.bg(theme::color(0x332047)))
+                    .hover(|el| el.bg(theme::color(0x392350)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).truncate().child(label))
+                            .when_some(goal, |el, g| {
+                                el.child(ui::dim(format!("{} · {}", g.target_label(), g.gap())).text_size(px(12.)))
+                            })
+                            .when(goal.is_none() && self.tab == EXTRACTOR, |el| {
+                                el.child(ui::dim("Lower is better").text_size(px(12.)))
+                            }),
+                    )
+                    .child(div().font_weight(FontWeight::BOLD).child(score))
+                    .child(ui::icon(icon).text_color(tone))
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        p.metric = k;
+                        cx.notify();
+                    })),
+            );
+        }
+        panel
     }
     fn table(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let labels = self.labels();
         let template = self.runs.iter().find(|r| !r.goals.is_empty());
-        let wide = window.viewport_size().width >= px(if self.tab == SET { 1530. } else { 1300. });
+        let narrow = window.viewport_size().width < px(1280.);
         let size = labels.len();
-        let mut header = h_flex().flex_none().bg(theme::color(0x2B193D)).px(px(12.)).py(px(8.)).gap(px(7.));
+        let mut header = h_flex().flex_none().bg(theme::color(0x1F152D)).px(px(12.)).py(px(6.)).gap(px(7.));
         for col in 0..=size + 1 {
             let (name, hint) = if col == 0 {
-                (if self.tab == PIPELINE { "Finder + recognizer" } else { "Model run" }, "UTC".to_string())
+                (if self.tab == PIPELINE { "Finder + recognizer" } else { "Trained" }, "UTC".to_string())
             } else if col == size + 1 {
                 ("Met", format!("of {size}"))
             } else {
-                (labels[col - 1], template.map(|r| r.goals[col - 1].target_label()).unwrap_or_default())
+                let label = match (self.tab, col, narrow) {
+                    (SET, 4, true) => "Conf. errors",
+                    (SET, 5, true) => "First <180 px",
+                    (PIPELINE, 4, true) => "Rejected",
+                    _ => labels[col - 1],
+                };
+                (label, template.map(|r| r.goals[col - 1].target_label()).unwrap_or_default())
             };
             let sorted = self.sort.unwrap_or(0) == col;
             let title = format!("{name}{}", if sorted { if self.ascending { " ↑" } else { " ↓" } } else { "" });
-            let current = !self.breakdown && col > 0 && col <= size && col - 1 == self.metric;
+            let current = col > 0 && col <= size && col - 1 == self.metric;
             header = header.child(
                 column(col, size)
                     .id(("sort-benchmark", col))
@@ -301,7 +430,12 @@ impl ModelBenchmarksPage {
                     .gap(px(2.))
                     .text_color(if current { theme::violet() } else { theme::text() })
                     .hover(|el| el.text_color(theme::lavender()))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(
+                        div()
+                            .text_size(px(if narrow { 12. } else { 13. }))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
                     .child(ui::dim(hint).text_size(px(12.)).text_color(theme::lavender()))
                     .on_click(cx.listener(move |p, _, _, cx| {
                         p.ascending = if sorted {
@@ -318,114 +452,119 @@ impl ModelBenchmarksPage {
             );
         }
         let active = self.active_index();
-        let rows = self
-            .ordered()
-            .into_iter()
-            .map(|i| {
-                let r = &self.runs[i];
-                let expanded = self.selected.as_ref() == Some(&r.key);
-                let (title, sub) = match &r.key {
-                    RunKey::Pipeline(f, a) => {
-                        (format!("F · {}", date(f, false)), Some(format!("R · {}", date(a, false))))
-                    }
-                    RunKey::Single(id) => {
-                        if let Some(recipe) = r.set.as_ref().and_then(|s| s.recipe.as_deref()) {
-                            (ui::recipe_label(recipe).to_owned(), Some(date(id, false)))
-                        } else {
-                            (date(id, false), None)
+        let rows =
+            self.ordered()
+                .into_iter()
+                .map(|i| {
+                    let r = &self.runs[i];
+                    let expanded = self.selected.as_ref() == Some(&r.key);
+                    let (title, sub) = match &r.key {
+                        RunKey::Pipeline(f, a) => {
+                            (format!("F · {}", date(f, false)), Some(format!("R · {}", date(a, false))))
                         }
-                    }
-                };
-                let mut row = h_flex()
-                    .id(("bench-row", i))
-                    .px(px(12.))
-                    .py(px(9.))
-                    .gap(px(7.))
-                    .cursor_pointer()
-                    .when(active == Some(i), |el| el.bg(theme::tint()))
-                    .hover(|el| el.bg(theme::tint_strong()))
-                    .on_click(cx.listener(move |p, _, _, cx| p.select_run(i, false, cx)))
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .w(px(175.))
-                            .gap(px(6.))
-                            .child(ui::icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }))
-                            .child(
-                                v_flex()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(13.))
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .children(sub.map(|s| ui::dim(s).text_size(px(12.)).truncate())),
-                            ),
-                    );
-                if r.goals.is_empty() {
-                    let state = if r.missing_files.is_some() {
-                        "Missing phone files"
-                    } else if r.camera.is_some() || r.set.is_some() {
-                        "Incomplete score"
-                    } else {
-                        "Unscored"
+                        RunKey::Single(id) => {
+                            if let Some(recipe) = r.set.as_ref().and_then(|s| s.recipe.as_deref()) {
+                                (date(id, false), Some(ui::recipe_label(recipe).to_owned()))
+                            } else {
+                                (date(id, false), None)
+                            }
+                        }
                     };
-                    row = row.child(ui::dim(state).flex_1().text_right());
-                } else {
-                    for (k, g) in r.goals.iter().enumerate() {
-                        let color = match g.met() {
-                            Some(true) => theme::success(),
-                            Some(false) => theme::warning(),
-                            None => theme::text_dim(),
-                        };
-                        let text = if self.needed {
-                            g.gap()
-                        } else {
-                            g.value.map(|v| graph::score(v, g.count, false)).unwrap_or_else(|| "N/A".into())
-                        };
-                        let score = h_flex()
-                            .gap(px(6.))
-                            .child(div().rounded_full().size(px(7.)).bg(color))
-                            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(14.)).child(text));
-                        row = row.child(
-                            column(k + 1, size)
-                                .when(wide, |el| el.flex_row().items_center().justify_end())
-                                .child(score)
-                                .when(!self.needed, |el| {
+                    let mut row = h_flex()
+                        .id(("bench-row", i))
+                        .pr(px(12.))
+                        .py(px(6.))
+                        .min_h(px(50.))
+                        .border_l(px(3.))
+                        .border_color(if active == Some(i) { theme::violet() } else { transparent_black() })
+                        .pl(px(9.))
+                        .gap(px(7.))
+                        .cursor_pointer()
+                        .when(active == Some(i), |el| el.bg(theme::color(0x2A193E)))
+                        .hover(|el| el.bg(theme::tint_strong()))
+                        .on_click(cx.listener(move |p, _, _, cx| p.select_run(i, false, cx)))
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .w(px(175.))
+                                .gap(px(6.))
+                                .child(ui::icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight }))
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(px(13.))
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .children(sub.map(|s| ui::dim(s).text_size(px(12.)).truncate())),
+                                )
+                                .when(i + 1 == self.runs.len() && self.tab != PIPELINE, |el| {
                                     el.child(
-                                        self.delta(i, k).text_size(px(12.)).text_right().when(wide, |el| el.w(px(83.))),
+                                        div()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::lavender())
+                                            .rounded(px(5.))
+                                            .px(px(5.))
+                                            .py(px(2.))
+                                            .bg(theme::tint_strong())
+                                            .child("Latest"),
                                     )
                                 }),
                         );
+                    if r.goals.is_empty() {
+                        let state = if r.missing_files.is_some() {
+                            "Missing phone files"
+                        } else if r.camera.is_some() || r.set.is_some() {
+                            "Incomplete score"
+                        } else {
+                            "Unscored"
+                        };
+                        row = row.child(ui::dim(state).flex_1().text_right());
+                    } else {
+                        for (k, g) in r.goals.iter().enumerate() {
+                            let color = match g.met() {
+                                Some(true) => theme::success(),
+                                Some(false) => theme::warning(),
+                                None => theme::text_dim(),
+                            };
+                            let text = if self.needed {
+                                g.gap()
+                            } else {
+                                g.value.map(|v| graph::score(v, g.count, false)).unwrap_or_else(|| "N/A".into())
+                            };
+                            let score = div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(14.))
+                                .when(self.needed, |el| el.text_color(color))
+                                .child(text);
+                            row =
+                                row.child(column(k + 1, size).child(score).when(!self.needed, |el| {
+                                    el.child(self.delta(i, k).text_size(px(12.)).text_right())
+                                }));
+                        }
+                        row = row.child(
+                            column(size + 1, size)
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("{} / {size}", r.met()))),
+                        );
                     }
-                    row = row.child(
-                        column(size + 1, size).gap(px(4.)).child(ui::muted(format!("{} / {size}", r.met()))).child(
-                            h_flex().gap(px(3.)).children(r.goals.iter().map(|g| {
-                                div().w(px(8.)).h(px(4.)).rounded_full().bg(if g.met() == Some(true) {
-                                    theme::success()
-                                } else {
-                                    theme::hairline()
-                                })
-                            })),
-                        ),
-                    );
-                }
-                v_flex()
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(theme::hairline())
-                    .child(row)
-                    .when(expanded, |el| el.child(self.details(i, cx)))
-            })
-            .collect::<Vec<_>>();
+                    v_flex()
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(theme::hairline())
+                        .child(row)
+                        .when(expanded, |el| el.child(self.details(i, cx)))
+                })
+                .collect::<Vec<_>>();
         v_flex()
             .flex_1()
-            .min_h_0()
+            .min_h(px(170.))
             .rounded(px(12.))
             .overflow_hidden()
-            .bg(theme::surface())
+            .bg(theme::color(0x150E20))
             .border_1()
             .border_color(theme::hairline())
             .child(header)
@@ -541,7 +680,4 @@ fn column(i: usize, size: usize) -> Div {
         x if x == size + 1 => v_flex().items_end().w(px(66.)).flex_none(),
         _ => v_flex().items_end().flex_1().min_w_0().text_right(),
     }
-}
-fn legend(color: Hsla, label: &'static str) -> Div {
-    h_flex().gap(px(6.)).child(div().size(px(7.)).rounded_full().bg(color)).child(ui::dim(label))
 }

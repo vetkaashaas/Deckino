@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use crate::pages::sync_ui::heading;
 use gpui_kit::component::tooltip::Tooltip;
 use history::date;
 
@@ -47,7 +47,10 @@ impl ModelBenchmarksPage {
         let k = self.metric;
         let metrics = self.metrics();
         let selected = if self.selected.is_some() { "Selected" } else { "Latest scored" };
-        let stamp = format!("{selected}  ·  {} UTC", date(run.version(self.pipeline_group), false));
+        let mut stamp = format!("{selected} · {} UTC", date(run.version(self.pipeline_group), false));
+        if let Some(recipe) = run.set.as_ref().and_then(|s| s.recipe.as_deref()) {
+            stamp.push_str(&format!(" · {}", ui::recipe_label(recipe)));
+        }
         let mode = ui::segmented(
             ["Trend", "Breakdown"]
                 .into_iter()
@@ -65,36 +68,22 @@ impl ModelBenchmarksPage {
                 .collect(),
         );
         let panel = ui::section(None, None, vec![])
-            .gap(px(7.))
-            .py(px(if compact { 9. } else { 14. }))
-            .bg(theme::color(0x1E112D));
-        let height = if compact { 116. } else { 165. };
-        if self.breakdown {
-            let (title, detail, bars) = self.distribution(run);
-            return panel
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(v_flex().child(ui::heading(title, 18.)).child(ui::dim(detail)))
-                        .child(mode),
-                )
-                .child(histogram(&bars, height))
-                .child(ui::dim(stamp));
-        }
-        let weak = cx.entity().downgrade();
-        let picker = ui::secondary_button("metric", metrics[k], Some(IconName::ChartLine))
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                metrics.iter().enumerate().fold(menu, |menu, (i, label)| {
-                    let weak = weak.clone();
-                    menu.item(PopupMenuItem::new(*label).checked(i == k).on_click(move |_, _, cx| {
-                        let _ = weak.update(cx, |page, cx| {
-                            page.metric = i;
-                            cx.notify()
-                        });
-                    }))
-                })
-            });
+            .flex_1()
+            .min_w_0()
+            .rounded(px(15.))
+            .gap(px(if compact { 3. } else { 6. }))
+            .py(px(if compact { 8. } else { 13. }))
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(theme::color(0x211432), 0.),
+                linear_color_stop(theme::color(0x181024), 1.),
+            ));
+        let height = if compact { 94. } else { 153. };
+        let title = h_flex()
+            .min_w_0()
+            .gap(px(8.))
+            .child(ui::icon(IconName::ChartLine).text_color(theme::violet()))
+            .child(heading(metrics[k], 17.).truncate());
         let goal = run.goals.get(k);
         let count = goal.is_some_and(|g| g.count);
         let sample = goal.and_then(|g| g.sample).or_else(|| {
@@ -107,7 +96,19 @@ impl ModelBenchmarksPage {
                 (SET, 5) => "printing examples",
                 _ => "cards",
             };
-            format!("{} / {} {unit}", n0(n), n0(total))
+            let mut text = if count {
+                format!("{} {}", n0(total), if self.tab == SET { "automatic answers" } else { "card photos" })
+            } else {
+                format!("{} of {} {unit}", n0(n), n0(total))
+            };
+            if let Some(g) = goal {
+                match g.met() {
+                    Some(true) => text.push_str(" · Goal met"),
+                    Some(false) => text.push_str(&format!(" · {} to reach goal", g.gap())),
+                    None => {}
+                }
+            }
+            text
         });
         let headline = run
             .value(k)
@@ -115,22 +116,50 @@ impl ModelBenchmarksPage {
             .unwrap_or_else(|| "Not recorded".into());
         let value = h_flex()
             .gap(px(12.))
-            .child(ui::heading(headline, if compact { 30. } else { 39. }))
-            .child(self.delta(index, k).font_weight(FontWeight::SEMIBOLD))
-            .children(caption.map(ui::dim));
+            .child(heading(headline, if compact { 32. } else { 44. }).line_height(px(if compact { 36. } else { 49. })))
+            .child(
+                self.delta(index, k)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(13.))
+                    .rounded(px(6.))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .bg(theme::hairline()),
+            );
+        let chart = if !self.breakdown {
+            self.trend(index, height, count, goal.map(|g| g.target), cx)
+        } else if let Some(set) = &run.set {
+            set_breakdown(set, k, count)
+        } else {
+            self.camera_breakdown(index, k, count, height)
+        };
         panel
-            .child(h_flex().justify_between().child(picker).child(mode))
+            .child(h_flex().justify_between().gap(px(6.)).child(title).child(mode.flex_none()))
             .child(value)
-            .child(self.trend(index, height, count, goal.map(|g| g.target), cx))
+            .child(
+                ui::muted(caption.unwrap_or_else(|| {
+                    if self.tab == EXTRACTOR && k >= 2 {
+                        "Distance from marked corners as a percentage of the card diagonal".into()
+                    } else {
+                        "Sample counts unavailable".into()
+                    }
+                }))
+                .text_size(px(13.))
+                .truncate(),
+            )
+            .child(v_flex().flex_1().justify_center().min_h(px(height + 36.)).child(chart))
             .child(
                 h_flex()
                     .justify_between()
                     .pt(px(5.))
                     .border_t_1()
                     .border_color(theme::hairline())
-                    .child(ui::dim(stamp))
+                    .gap(px(6.))
+                    .child(ui::dim(stamp).text_size(px(12.)).truncate())
                     .child(match goal {
-                        Some(g) => ui::dim(format!("– –  Goal {}", g.target_label())).text_color(theme::success()),
+                        Some(g) => {
+                            ui::dim(format!("– –  Goal {}", g.target_label())).text_color(theme::success()).flex_none()
+                        }
                         None => ui::dim(if self.tab == EXTRACTOR { "Lower is better" } else { "Higher is better" }),
                     }),
             )
@@ -153,21 +182,27 @@ impl ModelBenchmarksPage {
             |p, i, cx| p.select_run(i, true, cx),
         )
     }
-    fn distribution(&self, r: &Run) -> (&'static str, &'static str, Vec<(&'static str, usize, usize)>) {
-        if let Some(s) = &r.set {
-            let mut groups = vec![("2 printings", 0, 0), ("3–4 printings", 0, 0), ("5+ printings", 0, 0)];
-            for row in s.rows.iter().filter(|r| r.task.as_deref() == Some("multi_set")) {
-                let i = match row.candidates {
-                    Some(2) => 0,
-                    Some(3 | 4) => 1,
-                    Some(5..) => 2,
-                    _ => continue,
-                };
-                groups[i].2 += 1;
-                groups[i].1 += usize::from(row.confidence.is_some_and(|v| v >= 0.9));
+    fn camera_breakdown(&self, index: usize, k: usize, count: bool, height: f32) -> Div {
+        let run = &self.runs[index];
+        let (title, detail, bars) = self.distribution(run);
+        let mut chart = v_flex().gap(px(4.));
+        let goal = run.goals.get(k);
+        let previous = self.previous(index).and_then(|r| r.value(k));
+        let current = run.value(k);
+        let max = if count { current.unwrap_or_default().max(previous.unwrap_or_default()).max(1.) } else { 100. };
+        for (label, value) in [("Selected run", current), ("Previous run", previous)] {
+            if let Some(v) = value {
+                chart = chart.child(bar(label, score(v, count, goal.is_none()), v / max));
             }
-            return ("Automatic answers", "Share of multi-set photos by number of possible printings", groups);
         }
+        if let Some(g) = goal {
+            chart = chart.child(bar("Goal", g.target_label(), g.target / max));
+        }
+        chart
+            .child(ui::dim(format!("{title} · {detail}")).text_size(px(12.)).truncate())
+            .child(histogram(&bars, (height - 104.).max(26.)))
+    }
+    fn distribution(&self, r: &Run) -> (&'static str, &'static str, Vec<(&'static str, usize, usize)>) {
         let Some(s) = &r.camera else { return ("Unavailable", "No score", vec![]) };
         let cards = s.rows.iter().filter(|r| r.card_present);
         match self.tab {
@@ -221,6 +256,64 @@ impl ModelBenchmarksPage {
         }
     }
 }
+fn bar(label: &'static str, text: String, fill: f64) -> Div {
+    h_flex()
+        .gap(px(10.))
+        .child(ui::dim(label).w(px(105.)).flex_none())
+        .child(div().flex_1().h(px(7.)).rounded_full().bg(theme::hairline()).child(
+            div().h_full().rounded_full().w(relative(fill.clamp(0., 1.) as f32)).bg(linear_gradient(
+                90.,
+                linear_color_stop(theme::purple(), 0.),
+                linear_color_stop(theme::violet(), 1.),
+            )),
+        ))
+        .child(
+            div().w(px(135.)).flex_none().text_right().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child(text),
+        )
+}
+
+fn set_breakdown(set: &SetBenchmarkScore, metric: usize, count: bool) -> Div {
+    let mut groups = [("1 printing", 0, 0), ("2 printings", 0, 0), ("3–4 printings", 0, 0), ("5+ printings", 0, 0)];
+    for row in &set.rows {
+        let group = match row.candidates {
+            Some(1) => 0,
+            Some(2) => 1,
+            Some(3 | 4) => 2,
+            Some(5..) => 3,
+            _ => continue,
+        };
+        if metric != 5 && row.task.as_deref() != Some("multi_set") {
+            continue;
+        }
+        let accepted = row.confidence.is_some_and(|v| v >= 0.9);
+        let hit = match metric {
+            0 => row.set_correct,
+            1 => Some(accepted),
+            2 if accepted => row.set_correct,
+            3 if accepted => row.set_correct.map(|right| !right),
+            4 if row.card_width_px.is_some_and(|w| w < 180.) => row.set_correct,
+            5 => Some(row.correct),
+            _ => continue,
+        };
+        if let Some(hit) = hit {
+            groups[group].2 += 1;
+            groups[group].1 += usize::from(hit);
+        }
+    }
+    let max = groups.iter().map(|g| g.1).max().unwrap_or_default().max(1);
+    v_flex().gap(px(16.)).children(groups.into_iter().skip(usize::from(groups[0].2 == 0)).map(|(label, n, total)| {
+        if total == 0 {
+            return bar(label, "N/A".into(), 0.);
+        }
+        let ratio = n as f64 / total as f64;
+        if count {
+            bar(label, format!("{n} of {total}"), n as f64 / max as f64)
+        } else {
+            bar(label, format!("{n} / {total}   {}", score(100. * ratio, false, false)), ratio)
+        }
+    }))
+}
+
 fn counts<const N: usize>(labels: [&'static str; N], values: [usize; N]) -> Vec<(&'static str, usize, usize)> {
     labels.into_iter().zip(values).map(|(label, n)| (label, n, 0)).collect()
 }
@@ -366,7 +459,7 @@ pub(in crate::pages) fn trend_chart<T: 'static>(
                 .w(px(50.)),
         );
     }
-    let marks = n.min(if height <= 100. { 4 } else { 7 });
+    let marks = n.min(if height <= 100. { 4 } else { 6 });
     let mut last_date = String::new();
     for j in 0..marks {
         let i = if marks == 1 { 0 } else { (j * (n - 1) + (marks - 1) / 2) / (marks - 1) };

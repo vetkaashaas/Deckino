@@ -891,34 +891,39 @@ impl Render for ModelBenchmarksPage {
         let version = self.active().map(|r| r.key.id().to_owned());
         let active_report =
             if pipeline { None } else { version.as_ref().and_then(|id| self.reports.get(&(self.tab, id.clone()))) };
-        let actions = vec![
-            ui::secondary_button(
-                "benchmark-guide",
-                if self.guide { "Back to results" } else { "Metric guide" },
-                Some(IconName::BookOpen),
-            )
-            .on_click(cx.listener(|p, _, _, cx| {
-                p.guide = !p.guide;
-                cx.notify()
-            }))
-            .into_any_element(),
+        let guide = ui::secondary_button(
+            "benchmark-guide",
+            if self.guide { "Back to results" } else { "Metric guide" },
+            Some(IconName::BookOpen),
+        )
+        .on_click(cx.listener(|p, _, _, cx| {
+            p.guide = !p.guide;
+            cx.notify()
+        }))
+        .into_any_element();
+        let scoring = h_flex().gap(px(6.)).flex_none().child(
             ui::icon_button("benchmark-reload", IconName::RefreshCw, "Refresh saved scores")
                 .when(loading, |button| button.icon(ui::refresh_spinner()))
                 .disabled(busy)
-                .on_click(cx.listener(|p, _, _, cx| p.reload(cx)))
-                .into_any_element(),
-            ui::run_button(
+                .on_click(cx.listener(|p, _, _, cx| p.reload(cx))),
+        );
+        let disabled = busy || active_report.is_some() || if set { self.sets.is_empty() } else { jobs.is_empty() };
+        let scoring = if self.cancel.is_some() || window.viewport_size().width >= px(1230.) {
+            scoring.child(ui::run_button(
                 "benchmark-score",
                 self.cancel.is_some(),
                 IconName::Play,
                 label,
-                busy || active_report.is_some() || if set { self.sets.is_empty() } else { jobs.is_empty() },
+                disabled,
                 false,
                 cx.listener(move |p, _, _, cx| p.score_models(set, cx)),
                 cx.listener(|p, _, _, _| p.cancel()),
-            ),
-        ];
-        self.dashboard(window, cx, actions, loading)
+            ))
+        } else {
+            let button = ui::icon_button("benchmark-score", IconName::Play, label);
+            scoring.child(button.disabled(disabled).on_click(cx.listener(move |p, _, _, cx| p.score_models(set, cx))))
+        };
+        self.dashboard(window, cx, guide, scoring, loading)
     }
 }
 

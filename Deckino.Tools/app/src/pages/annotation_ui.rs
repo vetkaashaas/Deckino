@@ -30,51 +30,8 @@ pub fn page(id: &'static str) -> Stateful<Div> {
     v_flex().id(id).size_full().overflow_hidden().bg(theme::color(0x100B19)).relative()
 }
 pub fn header(title: &'static str, subtitle: String, actions: Div, window: &Window) -> Div {
-    let compact = window.viewport_size().height < px(770.);
-    let detail = subtitle.clone();
-    h_flex()
-        .relative()
-        .flex_none()
-        .overflow_hidden()
-        .bg(theme::color(0x211137))
-        .border_b_1()
-        .border_color(theme::accent_border())
-        .child(img("deckino/catalogue.png").absolute().right_0().bottom_0().w(px(1010.)).h(px(235.)))
-        .child(
-            h_flex()
-                .relative()
-                .w_full()
-                .gap(px(12.))
-                .px(px(24.))
-                .py(px(if compact { 9. } else { 16. }))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.))
-                        .child(
-                            super::sync_ui::heading(title, if compact { 27. } else { 34. })
-                                .line_height(px(if compact { 30. } else { 39. })),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(7.))
-                                .text_color(theme::lavender())
-                                .child(
-                                    ui::icon(if title == "Photo Library" { IconName::Image } else { IconName::Cpu })
-                                        .small(),
-                                )
-                                .child(
-                                    ui::muted(subtitle)
-                                        .text_size(px(12.))
-                                        .truncate()
-                                        .id("loaded-models")
-                                        .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx)),
-                                ),
-                        ),
-                )
-                .child(actions.flex_none().gap(px(8.))),
-        )
+    let icon = if title == "Photo Library" { IconName::Image } else { IconName::Cpu };
+    ui::workspace_header(title, subtitle, icon, actions, window)
 }
 
 pub fn refresh(busy: bool) -> Button {

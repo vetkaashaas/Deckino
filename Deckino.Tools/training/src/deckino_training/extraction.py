@@ -768,10 +768,9 @@ def prepare_extraction_dataset(
                 for item_split, item_orientation in real_positive_orientations)
                 for orientation in range(4)},
         }
-    quality_targets = {"validation": {"positive": 200, "negative": 200, "source_groups": 5,
-                                       "minimum_per_orientation": 25, "minimum_source_groups_per_condition": 3},
-                       "test": {"positive": 200, "negative": 200, "source_groups": 5,
-                                "minimum_per_orientation": 25, "minimum_source_groups_per_condition": 3}}
+    # Condition tags describe the available photos. Readiness must also work without any tags.
+    quality_targets = {split: {"positive": 200, "negative": 200, "source_groups": 5,
+                               "minimum_per_orientation": 25} for split in ("validation", "test")}
     quality_gaps = []
     for split, targets in quality_targets.items():
         actual = real_split_quality[split]
@@ -785,13 +784,6 @@ def prepare_extraction_dataset(
                                      "actual": orientation_count,
                                      "target": targets["minimum_per_orientation"],
                                      "shortfall": targets["minimum_per_orientation"] - orientation_count})
-        # Untagged photos are counted in capture_conditions, not a gap: tags are optional, so it never cleared.
-        for condition, condition_groups in actual["capture_condition_source_groups"].items():
-            if condition != "unlabeled" and condition_groups < targets["minimum_source_groups_per_condition"]:
-                quality_gaps.append({"split": split, "metric": f"condition_groups:{condition}",
-                                     "actual": condition_groups,
-                                     "target": targets["minimum_source_groups_per_condition"],
-                                     "shortfall": targets["minimum_source_groups_per_condition"] - condition_groups})
     report = {
         "schema_version": EXTRACTION_MANIFEST_SCHEMA,
         "dataset_version": dataset_version,

@@ -407,6 +407,11 @@ pub(super) fn render(report: &Report) -> Div {
             None => "unknown",
         };
         let calibration = if v["calibration"]["provisional"] == true { "provisional" } else { gate(&v["calibrated"]) };
+        let conditions = if v["evaluation_schema_version"].as_u64().is_some_and(|version| version >= 8) {
+            "Condition tags optional".to_owned()
+        } else {
+            format!("Conditions {} (previous rules)", gate(&v["gates"]["conditions"]))
+        };
         let qualification = notes([
             (hints::CHECKS, format!("Metric checks {}", gate(&v["gates"]["metrics"]))),
             (hints::CALIBRATION, format!("Calibration {calibration}")),
@@ -419,7 +424,7 @@ pub(super) fn render(report: &Report) -> Div {
                     metrics["negatives"]
                 ),
             ),
-            (hints::CONDITIONS, format!("Conditions {}", gate(&v["gates"]["conditions"]))),
+            (hints::CONDITIONS, conditions),
         ]);
         let warnings = v["coverage_warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
         panel.child(qualification).children(warnings.map(|w| ui::dim(w.to_owned()).text_color(theme::warning())))

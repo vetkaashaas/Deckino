@@ -900,11 +900,19 @@ def evaluate(manifest: Path, checkpoint_path: Path, output: Path, device_name: s
                    and at_most("p95_corner_error", .04) and at_least("all_four_within_4_percent", .95)
                    and at_least("valid_predicted_quadrilateral_rate", .99) and at_least("accepted_warp_success", .97))
     coverage_gate = metrics["positives"] >= 200 and metrics["negatives"] >= 200 and len({item.source_group for item in test}) >= 5
-    condition_gate = bool(conditions) and "unlabeled" not in conditions and all(item["source_groups"] >= 3
-        and (not item["positives"] or ((item["presence_recall"] or 0) >= .95 and (item["accepted_warp_success"] or 0) >= .9))
-        for item in conditions.values())
-    qualified = calibrated and metric_gate and coverage_gate and condition_gate
-    report = {"evaluation_schema_version": 7, "artifact_schema_version": checkpoint["artifact_schema_version"],
+    qualified = calibrated and metric_gate and coverage_gate
+    # Tags are optional. Keep weak results on well-represented conditions visible for review.
+    condition_warnings = []
+    for tag, item in conditions.items():
+        if tag == "unlabeled" or item["source_groups"] < 3 or not item["positives"]:
+            continue
+        if item["presence_recall"] < .95:
+            condition_warnings.append(f"Recall on {tag} photos fell below 95%.")
+        if item["accepted_warp_success"] is None:
+            condition_warnings.append(f"No card crops were accepted for {tag} photos.")
+        elif item["accepted_warp_success"] < .9:
+            condition_warnings.append(f"Fewer than 90% of accepted crops succeeded on {tag} photos.")
+    report = {"evaluation_schema_version": 8, "artifact_schema_version": checkpoint["artifact_schema_version"],
               "dataset_version": checkpoint["dataset_version"], "model_version": checkpoint["model_version"],
               "evaluation_identity": identity, "split": "test" if test else "unavailable",
               "development_only": not calibrated or not test, "validation_samples": len(validation),
@@ -920,12 +928,12 @@ def evaluate(manifest: Path, checkpoint_path: Path, output: Path, device_name: s
               "metric_contract": {"inference_pipeline": "phone-frame-480-nearest-grid-refiner-v1",
                                   "orientation_accuracy": "best-cyclic-final-semantic-corner-order",
                                   "orientation_population": "valid-positive-quadrilaterals"},
-              "gates": {"metrics": metric_gate, "real_camera_coverage": coverage_gate, "conditions": condition_gate},
+              "gates": {"metrics": metric_gate, "real_camera_coverage": coverage_gate},
               "qualified": qualified, "calibrated": calibrated,
               "calibration": calibration_evidence, "baseline_comparison": baseline_report,
               "test_usage": {"purpose": "locked regression check", "fresh_blind_qualification_claimed": False,
                              "note": "Prior supplied test failures were inspected during recipe design; they must not enter training."},
-              "coverage_warnings": (["Unlabeled real-camera conditions cannot qualify."] if "unlabeled" in conditions else [])
+              "coverage_warnings": condition_warnings
                   + (["Insufficient independent locked-test photographs/groups."] if not coverage_gate else [])
                   + (["Calibration constraints unavailable or unmet; using a labeled fallback threshold."] if not calibrated else [])
                   + (["Calibration is provisional: fewer than 200 validation negatives."] if calibration_evidence["provisional"] else [])}

@@ -357,10 +357,9 @@ capped at 20%. An EMA copy begins after backbone unfreezing; raw and EMA
 weights are evaluated each epoch and only the stronger candidate is exported.
 There is no separate precision-finishing stage.
 
-The preparation report includes real positive orientation counts per split and
-real capture-condition counts. Treat large class gaps as dataset-quality warnings before
-starting a long run. Untagged (`unlabeled`) photos are counted but are not a gap: tags are
-optional, so requiring every validation/test photo to carry one kept the warning on forever.
+The preparation report counts orientations and capture conditions by split.
+Condition tags are optional. Missing or rare tags do not affect dataset readiness.
+All photos count toward their split's totals, including untagged photos (`unlabeled`).
 
 Recipe 12 mines training positives with low geometry margins or low presence as
 well as invalid or inaccurate corners. High-presence negatives count even with
@@ -474,9 +473,12 @@ evaluates locked real test groups once for the checkpoint, and exports
 `deckino-extraction-results-*.zip` plus a compact cross-PC handoff ZIP. It optionally compares the previous model on
 the same validation photos and reports known/unknown previous training overlap.
 Development targets are mean ≤3%, p95 ≤8%, ≥80% all-four accuracy and ≥90% correct
-warp coverage; original strict production gates and real-camera coverage minimums
-remain unchanged. Missing held-outs/classes/conditions cannot qualify, but do not
-prevent previews or export. Schema-v2 exports include grouping evidence, split
+warp coverage. Qualification requires calibration, accuracy and real-camera test
+coverage. From evaluation schema 8, condition tags are diagnostic only. For tagged
+conditions with at least three source groups and a positive example, the report flags
+recall below 95% or accepted warp success below 90% for review. Earlier evaluations
+retain their original results. Previews and export remain available even when
+qualification fails. Schema-v2 exports include grouping evidence, split
 assignments, dataset metadata/manifest, learning-check report, training history,
 selection evidence, thresholds, failure previews and verified SHA-256 checksums.
 Source photographs and absolute machine paths are excluded. ONNX, TFLite,

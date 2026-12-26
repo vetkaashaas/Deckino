@@ -268,6 +268,6 @@ pub(super) const TEST_COVERAGE: Metric = metric(
 );
 pub(super) const CONDITIONS: Metric = metric(
     "Conditions",
-    "Did the finder meet the checks across different shooting conditions? Testing glare, lighting and \
-        backgrounds helps catch problems that an overall average can hide.",
+    "Optional tags help reveal problems with glare, lighting or sleeves. New evaluations count every \
+        test photo toward accuracy and coverage. Older reports keep their original condition checks.",
 );

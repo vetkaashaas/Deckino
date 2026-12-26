@@ -122,7 +122,7 @@ impl TrainingRunSyncService {
         {
             let zip_path = {
                 let _lease = self.coordinator.acquire("pack a training run")?;
-                self.exporter.export_extraction_handoff(&extraction, cancel).await?
+                self.exporter.pack_extraction_backup(extraction.clone(), cancel).await?
             };
             self.upload(Self::EXTRACTION_KIND, &extraction, &zip_path, cancel).await?;
             uploaded.push(extraction);
@@ -192,7 +192,7 @@ impl TrainingRunSyncService {
     }
 
     /// The runs on this PC: its training artifacts and its phone files, by version.
-    fn local_runs(&self) -> Vec<BucketTrainingRun> {
+    pub fn local_runs(&self) -> Vec<BucketTrainingRun> {
         let mobile = self.paths.training_root.join("mobile");
         let folders = [self.paths.artifacts_root.clone(), mobile.join("artwork"), mobile.join("extractor")];
         let mut seen = HashSet::new();
@@ -247,7 +247,7 @@ impl TrainingRunSyncService {
         let (_, deleted) = self.bucket_runs(cancel).await?;
         let local: HashSet<String> = self.local_runs().into_iter().map(|run| run.key()).collect();
         let mut removed = Vec::new();
-        for run in deleted.iter().filter(|run| local.contains(&run.key())) {
+        for run in deleted.iter().filter(|run| local.contains(&run.key()) || self.is_downloaded(run)) {
             if self.current_version(&run.kind).as_deref() == Some(run.model_version.as_str()) {
                 continue;
             }
@@ -299,40 +299,97 @@ impl TrainingRunSyncService {
         Ok(())
     }
 
-    /// Download a run and import it, which makes it this PC's current model of its kind. `report_percent` gets 0–100
-    /// while the run downloads; the import follows.
-    pub async fn sync_down(
+    fn validate(run: &BucketTrainingRun) -> Result<()> {
+        let prefix = match run.kind.as_str() {
+            Self::EXTRACTION_KIND => "extractor-run-",
+            Self::ARTWORK_KIND => "artwork-run-",
+            Self::SET_KIND => "set-run-",
+            _ => bail!("Unknown run type"),
+        };
+        anyhow::ensure!(
+            is_safe_model_version(&run.model_version) && run.model_version.starts_with(prefix),
+            "Invalid run version"
+        );
+        Ok(())
+    }
+
+    pub async fn backup_run(&self, run: &BucketTrainingRun, cancel: &CancellationToken) -> Result<()> {
+        Self::validate(run)?;
+        let _lease = self.coordinator.acquire("back up a training run")?;
+        let version = &run.model_version;
+        let path = match run.kind.as_str() {
+            Self::ARTWORK_KIND => self.exporter.pack_artwork_for_other_pcs(Some(version), cancel).await?,
+            Self::SET_KIND => self.exporter.export_set_identity(version, cancel).await?,
+            _ => self.exporter.pack_extraction_backup(version.clone(), cancel).await?,
+        };
+        let (runs, deleted) = self.bucket_runs(cancel).await?;
+        anyhow::ensure!(!deleted.iter().any(|r| r.key() == run.key()), "This run was deleted on another PC");
+        if !runs.iter().any(|r| r.key() == run.key()) {
+            self.upload(&run.kind, version, &path, cancel).await?;
+        }
+        Ok(())
+    }
+
+    fn bundle(&self, run: &BucketTrainingRun) -> std::path::PathBuf {
+        self.paths.incoming_root.join(format!("{}-{}.zip", run.kind, run.model_version))
+    }
+
+    pub fn has_artifacts(&self, run: &BucketTrainingRun) -> bool {
+        Self::validate(run).is_ok() && self.exporter.complete_run(&run.model_version)
+    }
+
+    pub fn is_downloaded(&self, run: &BucketTrainingRun) -> bool {
+        Self::validate(run).is_ok() && self.bundle(run).is_file()
+    }
+
+    /// Stage a verified bundle. Only activate() can change the current model.
+    pub async fn download_run(
         &self,
         run: &BucketTrainingRun,
         cancel: &CancellationToken,
-        report_percent: Option<&(dyn Fn(i32) + Sync)>,
-    ) -> Result<String> {
+        progress: &(dyn Fn(i32) + Sync),
+    ) -> Result<()> {
+        Self::validate(run)?;
+        let _lease = self.coordinator.acquire("download a training run")?;
         std::fs::create_dir_all(&self.paths.incoming_root)?;
-        let zip_path = self.paths.incoming_root.join(format!("{}-{}.zip", run.kind, run.model_version));
+        let path = self.bundle(run);
+        let partial = path.with_extension("partial");
         let result = async {
             let store = RailwayS3ObjectStore::connect(&self.credentials)?;
-            store.download_with_progress(&run.key(), &zip_path, report_percent.unwrap_or(&|_| {}), cancel).await?;
-            if run.kind == Self::ARTWORK_KIND {
-                let imported = self.exporter.import_artwork_identity_bundle(&zip_path, cancel).await?;
-                return Ok(format!(
-                    "{} ({} artwork prototypes{}",
-                    imported.model_version,
-                    crate::n0(imported.prototypes),
-                    if imported.qualified { ", qualified)" } else { ", not qualified)" }
-                ));
-            }
-            if run.kind == Self::SET_KIND {
-                return self.exporter.import_set_bundle(&zip_path, cancel).await;
-            }
-            let extraction = self.exporter.import_extraction_bundle(&zip_path, cancel).await?;
-            Ok(format!("{} ({} files)", extraction.model_version, extraction.file_count))
+            store.download_with_progress(&run.key(), &partial, progress, cancel).await?;
+            TrainingResultExporter::check_bundle_identity(&partial, &run.kind, &run.model_version)?;
+            self.exporter.verify(&partial, cancel).await?;
+            std::fs::rename(&partial, &path)?;
+            Ok(())
         }
         .await;
-        // Best effort: a leftover ZIP must not turn a finished import into a failure, or hide why one failed.
-        if zip_path.is_file() {
-            let _ = std::fs::remove_file(&zip_path);
+        if result.is_err() {
+            let _ = std::fs::remove_file(partial);
         }
         result
+    }
+
+    /// Caller keeps the workspace lease through mobile export.
+    pub async fn activate(&self, run: &BucketTrainingRun, cancel: &CancellationToken) -> Result<()> {
+        Self::validate(run)?;
+        let path = self.bundle(run);
+        if self.has_artifacts(run) || !path.is_file() {
+            return self.exporter.activate_local(run.model_version.clone(), cancel).await;
+        }
+        TrainingResultExporter::check_bundle_identity(&path, &run.kind, &run.model_version)?;
+        match run.kind.as_str() {
+            Self::ARTWORK_KIND => {
+                self.exporter.import_artwork_identity_bundle(&path, cancel).await?;
+            }
+            Self::SET_KIND => {
+                self.exporter.import_set_bundle(&path, cancel).await?;
+            }
+            _ => {
+                self.exporter.import_extraction_bundle(&path, cancel).await?;
+            }
+        }
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     /// The model version this PC uses now for a kind (its current-*.json pointer), if any.

@@ -192,14 +192,7 @@ impl ModelBenchmarksPage {
     fn component_score(&self, id: &str) -> Option<Arc<BenchmarkScore>> {
         let finder = self.tab == EXTRACTOR;
         let latest = if finder { self.artworks.last() } else { self.extractors.last() };
-        self.scores
-            .values()
-            .filter(|s| if finder { s.extractor_version == id } else { s.artwork_version == id })
-            .max_by_key(|s| {
-                let companion = if finder { &s.artwork_version } else { &s.extractor_version };
-                (Some(companion) == latest, s.scored_utc.as_deref(), companion)
-            })
-            .cloned()
+        component_score(&self.scores, id, finder, latest)
     }
     pub(super) fn rebuild(&mut self) {
         let mut runs: Vec<Run> = Vec::new();
@@ -303,4 +296,20 @@ impl ModelBenchmarksPage {
         }
         cx.notify()
     }
+}
+
+pub(super) fn component_score(
+    scores: &Scores,
+    id: &str,
+    finder: bool,
+    latest: Option<&String>,
+) -> Option<Arc<BenchmarkScore>> {
+    scores
+        .values()
+        .filter(|s| if finder { s.extractor_version == id } else { s.artwork_version == id })
+        .max_by_key(|s| {
+            let companion = if finder { &s.artwork_version } else { &s.extractor_version };
+            (Some(companion) == latest, s.scored_utc.as_deref(), companion)
+        })
+        .cloned()
 }

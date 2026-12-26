@@ -121,6 +121,7 @@ pub struct SyncPage {
     busy: bool,
     active_run: Option<CancellationToken>,
     checked_freshness: bool,
+    checking_freshness: bool,
     freshness_text: String,
     freshness_tone: Tone,
     status: String,
@@ -172,6 +173,7 @@ impl SyncPage {
             busy: false,
             active_run: None,
             checked_freshness: false,
+            checking_freshness: false,
             freshness_text: "Not checked".into(),
             freshness_tone: Tone::Neutral,
             status: "Ready.".into(),
@@ -196,7 +198,7 @@ impl SyncPage {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.panel = None;
-        if self.busy || self.scanning {
+        if self.busy || self.scanning || self.checking_freshness {
             return;
         }
         self.checked_freshness = false;
@@ -211,28 +213,34 @@ impl SyncPage {
                 this.update(cx, |page, cx| events::report_error(cx, &page.services.log, "sync.refresh", &error))?;
                 return Ok(());
             }
-            let check_now = this.update(cx, |page, _| {
-                let check_now = !page.checked_freshness && !page.busy && !page.scanning;
-                page.checked_freshness |= check_now;
-                check_now
+            let check_now = this.update(cx, |page, cx| {
+                if page.checked_freshness || page.busy || page.scanning {
+                    return false;
+                }
+                page.checked_freshness = true;
+                page.checking_freshness = true;
+                cx.notify();
+                true
             })?;
             if !check_now {
                 return anyhow::Ok(());
             }
-            if let Err(error) = Self::check_freshness(&this, cx).await {
+            let result = Self::check_freshness(&this, cx).await;
+            this.update(cx, |page, cx| {
+                page.checking_freshness = false;
+                cx.notify();
                 // Offline or an unreadable reply: the local sync date still shows; Sync now checks again.
-                this.update(cx, |page, cx| {
+                if let Err(error) = result {
                     if !page.busy {
                         page.files.clear();
                         page.freshness_text = "Could not check Scryfall. Sync now will try again.".into();
                         page.freshness_tone = Tone::Warning;
-                        cx.notify();
                     }
                     page.services
                         .log
                         .information("scryfall-sync", &format!("Automatic freshness check failed: {error:#}"))
-                })?;
-            }
+                }
+            })?;
             Ok(())
         })
         .detach();

@@ -51,6 +51,12 @@ fn server_files(kind: &str) -> &'static [&'static str] {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelExport {
+    pub schema: i32,
+    pub bytes: i64,
+}
+
 struct PhoneFile {
     name: String,
     path: PathBuf,
@@ -80,6 +86,52 @@ impl ModelPublishService {
         scripts_root: Option<PathBuf>,
     ) -> Self {
         Self { paths, credentials, runner, scripts_root }
+    }
+
+    /// Inspect existing files only. Preparing an export and publishing both require explicit actions.
+    pub fn inspect_export(&self, kind: &str, version: &str) -> Result<ModelExport> {
+        anyhow::ensure!(crate::training_result_exporter::is_safe_model_version(version), "Invalid model version");
+        let (_, field, files) = kind_spec(kind).ok_or_else(|| anyhow!("Unknown model type"))?;
+        let (folder, manifest) = if kind == "set" {
+            (self.paths.artifact_root(version), "printing-embeddings.json")
+        } else {
+            let folder = self.paths.training_root.join("mobile").join(kind).join(version);
+            let check = read_node(&folder.join("app-verification.json"))?.unwrap_or_default();
+            anyhow::ensure!(check["model_version"] == version && check["passed"] == true, "Mobile verification needed");
+            (folder, "mobile-manifest.json")
+        };
+        let meta = read_node(&folder.join(manifest))?.unwrap_or_default();
+        anyhow::ensure!(
+            kind == "set" || meta["model_version"] == version,
+            "Mobile manifest does not match this version"
+        );
+        let schema = meta[field]
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|v| *v > 0)
+            .ok_or_else(|| anyhow!("Missing or invalid {field}"))?;
+        let mut bytes = 0;
+        for file in files.iter().chain(server_files(kind)) {
+            let size = folder.join(file).metadata().ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+            anyhow::ensure!(size > 0, "Missing or empty {file}");
+            if files.contains(file) {
+                bytes += size as i64;
+            }
+        }
+        Ok(ModelExport { schema, bytes })
+    }
+
+    pub async fn live_version(&self, kind: &str, schema: i32, cancel: &CancellationToken) -> Result<Option<String>> {
+        let store = RailwayS3ObjectStore::connect(&self.credentials)?;
+        let key = format!("models/{kind}/schema-{schema}/latest.json");
+        let Some(bytes) = store.read_pointer(&key, cancel).await? else { return Ok(None) };
+        let pointer: Value = serde_json::from_slice(&bytes)?;
+        let version = pointer["modelVersion"].as_str().unwrap_or_default();
+        anyhow::ensure!(
+            pointer["schema"] == schema && crate::training_result_exporter::is_safe_model_version(version),
+            "Invalid {kind} channel pointer"
+        );
+        Ok(Some(version.into()))
     }
 
     /// `progress`: what the phone files' script is doing, line by line. `report_uploaded`: 0–100 while the phone files

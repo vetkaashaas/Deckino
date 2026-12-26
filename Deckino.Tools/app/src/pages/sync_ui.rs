@@ -1,4 +1,4 @@
-//! Shared layout for the catalogue and private bucket dashboards.
+//! Shared layout for the sync dashboards.
 use crate::{
     theme,
     ui::{self, IconName, Tone},
@@ -15,10 +15,24 @@ pub fn heading(text: impl Into<SharedString>, size: f32) -> Div {
     div().font_family(theme::BODY_FONT).font_weight(FontWeight::BOLD).text_size(px(size)).child(text.into())
 }
 
+/// Keep the moving indicator separate so Pause and Cancel remain interactive.
+pub fn sync_activity(label: &'static str) -> Button {
+    ui::primary_button("sync-activity", label, None)
+        .icon(ui::refresh_spinner())
+        .loading(true)
+        .h(px(42.))
+        .px(px(16.))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+pub enum Artwork {
+    Catalogue(Option<Arc<RenderImage>>),
+    Bucket,
+    Models,
+}
 pub fn hero(
     window: &Window,
-    catalogue: bool,
-    fan: Option<Arc<RenderImage>>,
+    artwork: Artwork,
     eyebrow: &'static str,
     title: String,
     subtitle: String,
@@ -27,7 +41,12 @@ pub fn hero(
     let compact = window.viewport_size().width < px(1190.);
     let narrow = window.viewport_size().width < px(1020.);
     let scale = if compact { 0.74 } else { 1. };
-    let asset = if catalogue || narrow { "deckino/catalogue.png" } else { "deckino/bucket.png" };
+    let (asset, icon, fan) = match artwork {
+        Artwork::Catalogue(fan) => ("deckino/catalogue.png", IconName::Sparkles, fan),
+        Artwork::Bucket => ("deckino/bucket.png", IconName::Cloud, None),
+        Artwork::Models => ("deckino/model-sync.png", IconName::Package, None),
+    };
+    let asset = if narrow { "deckino/catalogue.png" } else { asset };
     let mut art =
         div().absolute().right_0().bottom_0().w(px(1120. * scale)).h(px(260. * scale)).child(img(asset).size_full());
     if let Some(fan) = fan.filter(|_| !narrow) {
@@ -56,7 +75,7 @@ pub fn hero(
                         .text_size(px(12.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(theme::lavender())
-                        .child(ui::icon(if catalogue { IconName::Sparkles } else { IconName::Cloud }))
+                        .child(ui::icon(icon))
                         .child(eyebrow),
                 )
                 .child(heading(title, if compact { 32. } else { 43. }).line_height(px(if compact { 38. } else { 51. })))

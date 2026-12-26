@@ -138,7 +138,7 @@ impl SyncPage {
             ("Scryfall Sync".into(), self.freshness_text.clone())
         };
         let actions = if self.busy || self.scanning {
-            h_flex().child(
+            h_flex().child(sync_activity(if self.scanning { "Checking…" } else { "Syncing…" })).child(
                 ui::secondary_button(
                     "pause",
                     if self.scanning { "Cancel preview" } else { "Pause" },
@@ -155,6 +155,7 @@ impl SyncPage {
                         if self.paused_retry.is_some() { "Resume" } else { "Sync now" },
                         Some(IconName::RefreshCw),
                     )
+                    .when(self.checking_freshness, |button| button.icon(ui::refresh_spinner()))
                     .large()
                     .h(px(42.))
                     .px(px(16.))
@@ -177,8 +178,7 @@ impl SyncPage {
         };
         hero(
             window,
-            true,
-            self.fan.clone(),
+            Artwork::Catalogue(self.fan.clone()),
             if changed > 0 { "CATALOGUE UPDATE" } else { "SCRYFALL SYNC" },
             title,
             subtitle,
@@ -421,10 +421,14 @@ impl SyncPage {
                         }));
                 } else if self.scanning {
                     body = body.child(
-                        row().child(ui::muted(self.status.clone())).child(
-                            link("cancel-scan", "Cancel", IconName::X)
-                                .on_click(cx.listener(|page, _, _, cx| page.cancel(cx))),
-                        ),
+                        row()
+                            .child(
+                                h_flex().gap(px(9.)).child(ui::refresh_spinner()).child(ui::muted(self.status.clone())),
+                            )
+                            .child(
+                                link("cancel-scan", "Cancel", IconName::X)
+                                    .on_click(cx.listener(|page, _, _, cx| page.cancel(cx))),
+                            ),
                     );
                 } else if self.files.is_empty()
                     || self.files.iter().any(|f| f.r#type == "default_cards" && !f.up_to_date())

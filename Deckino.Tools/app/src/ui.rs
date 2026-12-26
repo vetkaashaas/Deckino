@@ -8,6 +8,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,6 +55,11 @@ pub fn status_tone(status: &str) -> Tone {
 
 pub fn icon(name: IconName) -> Icon {
     Icon::new(name)
+}
+
+/// Keep the refresh glyph and turn at a steady rate while work is in flight.
+pub fn refresh_spinner() -> Spinner {
+    Spinner::new().icon(icon(IconName::RefreshCw)).ease(|t| t)
 }
 
 pub fn heading(text: impl Into<SharedString>, size: f32) -> Div {

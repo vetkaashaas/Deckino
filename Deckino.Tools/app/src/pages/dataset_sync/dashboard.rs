@@ -200,7 +200,9 @@ impl DatasetSyncPage {
                     })),
             )
         } else if self.active_run.is_some() {
-            h_flex().child(self.stop_button(cx))
+            h_flex()
+                .child(sync_activity(if self.reviewing { "Checking…" } else { "Syncing…" }))
+                .child(self.stop_button(cx))
         } else {
             h_flex()
                 .child(
@@ -209,6 +211,7 @@ impl DatasetSyncPage {
                         if self.paused { "Resume" } else { "Sync now" },
                         Some(IconName::RefreshCw),
                     )
+                    .when(self.busy || self.is_sync_running, |button| button.icon(ui::refresh_spinner()))
                     .large()
                     .h(px(42.))
                     .px(px(16.))
@@ -226,7 +229,7 @@ impl DatasetSyncPage {
                         .on_click(cx.listener(|page, _, _, cx| page.inspect(None, false, cx))),
                 )
         };
-        hero(window, false, None, "DATASET SYNC", title, description, actions)
+        hero(window, Artwork::Bucket, "DATASET SYNC", title, description, actions)
     }
 
     fn collections_view(&self, cx: &mut Context<Self>) -> Div {
@@ -366,9 +369,12 @@ impl DatasetSyncPage {
     }
     fn plan_view(&self, cx: &mut Context<Self>) -> Div {
         if self.reviewing {
-            return v_flex().child(ui::muted(self.status.clone())).child(self.stop_button(cx));
+            return v_flex()
+                .child(h_flex().gap(px(9.)).child(ui::refresh_spinner()).child(ui::muted(self.status.clone())))
+                .child(self.stop_button(cx));
         }
         let refresh = link("refresh-plan", "Refresh", IconName::RefreshCw)
+            .when(self.is_sync_running, |button| button.icon(ui::refresh_spinner()))
             .disabled(!self.can_sync())
             .on_click(cx.listener(|page, _, _, cx| page.inspect(page.filter, true, cx)));
         let Some(plans) = &self.plans else {
@@ -465,6 +471,7 @@ impl DatasetSyncPage {
         }
         body.child(
             ui::primary_button("run-plan", "Sync both collections", Some(IconName::RefreshCw))
+                .when(self.is_sync_running, |button| button.icon(ui::refresh_spinner()))
                 .disabled(!self.can_sync())
                 .on_click(cx.listener(|page, _, _, cx| page.sync_now(cx))),
         )

@@ -149,6 +149,26 @@ impl RailwayS3ObjectStore {
         Ok(result)
     }
 
+    /// Small channel pointers only. A missing key is distinct from a failed lookup.
+    pub(crate) async fn read_pointer(&self, key: &str, cancel: &CancellationToken) -> Result<Option<Vec<u8>>> {
+        let response = match cancellable(cancel, self.client.get_object().bucket(&self.bucket).key(key).send())
+            .await?
+            .with_context(|| format!("Reading {key} failed"))
+        {
+            Ok(response) => response,
+            Err(error) if is_not_found(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut body = response.body;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = cancellable(cancel, body.next()).await? {
+            let chunk = chunk.map_err(std::io::Error::other)?;
+            anyhow::ensure!(bytes.len() + chunk.len() <= 256 * 1024, "Oversized model pointer: {key}");
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(Some(bytes))
+    }
+
     pub async fn download(&self, key: &str, destination: &Path, cancel: &CancellationToken) -> Result<()> {
         self.download_with_progress(key, destination, &|_| {}, cancel).await
     }

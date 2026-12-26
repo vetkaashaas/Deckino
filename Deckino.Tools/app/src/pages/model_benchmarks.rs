@@ -50,6 +50,54 @@ fn load_scores(services: &Services, cancel: &CancellationToken) -> anyhow::Resul
     Ok((fingerprint, scores, set_scores))
 }
 
+pub(super) fn model_date(version: &str) -> String {
+    history::date(version, false)
+}
+
+/// A read-only view of the same saved benchmarks used by the charts.
+#[derive(Default)]
+pub(super) struct SyncScores {
+    camera: Scores,
+    sets: SetScores,
+    finder: Option<String>,
+    recognizer: Option<String>,
+}
+impl SyncScores {
+    pub fn load(services: &Services, cancel: &CancellationToken) -> anyhow::Result<Self> {
+        let (_, camera, sets) = load_scores(services, cancel)?;
+        Ok(Self {
+            camera,
+            sets,
+            finder: model_benchmark::model_versions(&services.paths, "extractor").pop(),
+            recognizer: model_benchmark::model_versions(&services.paths, "artwork").pop(),
+        })
+    }
+
+    pub fn summary(&self, id: &str, previous: Option<&str>) -> (Option<f64>, Option<f64>) {
+        if let Some(score) = self.sets.get(id) {
+            let first = |s: &SetBenchmarkScore| goals::sets(s)?.first()?.value;
+            let value = first(score);
+            let prior = previous
+                .and_then(|p| self.sets.get(p))
+                .filter(|p| {
+                    !score.comparison_id.is_empty()
+                        && score.comparison_id == p.comparison_id
+                        && score.rows.len() == p.rows.len()
+                })
+                .and_then(|p| first(p));
+            return (value, value.zip(prior).map(|(v, p)| v - p));
+        }
+        let finder = id.starts_with("extractor-run-");
+        let latest = if finder { self.recognizer.as_ref() } else { self.finder.as_ref() };
+        let get = |v: &str| history::component_score(&self.camera, v, finder, latest);
+        let Some(score) = get(id) else { return (None, None) };
+        let first = |s: &BenchmarkScore| goals::camera(s, if finder { EXTRACTOR } else { ARTWORK })?.first()?.value;
+        let value = first(&score);
+        let prior = previous.and_then(get).filter(|p| same_camera_sample(&score, p)).and_then(|p| first(&p));
+        (value, value.zip(prior).map(|(v, p)| v - p))
+    }
+}
+
 /// One scoring run: an extractor with a recognizer, or a set model on its own.
 #[derive(Clone, PartialEq)]
 enum Job {
@@ -854,6 +902,7 @@ impl Render for ModelBenchmarksPage {
             }))
             .into_any_element(),
             ui::icon_button("benchmark-reload", IconName::RefreshCw, "Refresh saved scores")
+                .when(loading, |button| button.icon(ui::refresh_spinner()))
                 .disabled(busy)
                 .on_click(cx.listener(|p, _, _, cx| p.reload(cx)))
                 .into_any_element(),

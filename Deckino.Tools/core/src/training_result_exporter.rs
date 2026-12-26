@@ -90,6 +90,17 @@ const ARTWORK_IMPORT_REQUIRED: &[&str] = &[
 ];
 
 // A set identifier run: the checkpoint to resume or re-export, the phone-ready ONNX model and the printings it knows.
+const ARTWORK_FILES: &[&str] = &[
+    "embedding.pt",
+    "identity-report.json",
+    "retrieval-report.json",
+    "artwork-thresholds.json",
+    "retrieval-failures.jsonl",
+    r"index\index.f32",
+    r"index\index-metadata.json",
+    r"index\index-labels.json",
+];
+
 const SET_FILES: &[&str] = &[
     "best.pt",
     "printing.onnx",
@@ -246,16 +257,7 @@ impl TrainingResultExporter {
 
     fn export_artwork_identity_now(&self, model_version: &str, cancel: &CancellationToken) -> Result<PathBuf> {
         let artifact_root = self.paths.artifact_root(model_version);
-        let required = [
-            "embedding.pt",
-            "identity-report.json",
-            "retrieval-report.json",
-            "artwork-thresholds.json",
-            "retrieval-failures.jsonl",
-            r"index\index.f32",
-            r"index\index-metadata.json",
-            r"index\index-labels.json",
-        ];
+        let required = ARTWORK_FILES;
         for relative in required {
             if !artifact_root.join(relative).is_file() {
                 bail!("Cannot export: {relative} is missing.");
@@ -357,10 +359,19 @@ impl TrainingResultExporter {
 
     pub async fn export_extraction_handoff(&self, model_version: &str, cancel: &CancellationToken) -> Result<PathBuf> {
         let version = model_version.to_string();
-        self.blocking(cancel, move |this, cancel| this.export_extraction_handoff_now(&version, cancel)).await
+        self.blocking(cancel, move |this, cancel| this.export_extraction_handoff_now(&version, true, cancel)).await
     }
 
-    fn export_extraction_handoff_now(&self, model_version: &str, cancel: &CancellationToken) -> Result<PathBuf> {
+    pub(crate) async fn pack_extraction_backup(&self, version: String, cancel: &CancellationToken) -> Result<PathBuf> {
+        self.blocking(cancel, move |this, cancel| this.export_extraction_handoff_now(&version, false, cancel)).await
+    }
+
+    fn export_extraction_handoff_now(
+        &self,
+        model_version: &str,
+        make_current: bool,
+        cancel: &CancellationToken,
+    ) -> Result<PathBuf> {
         if !is_safe_model_version(model_version) {
             bail!("Cannot pack extraction handoff: invalid model version '{model_version}'.");
         }
@@ -392,10 +403,13 @@ impl TrainingResultExporter {
             Some(Self::handoff_zip_file_name(model_version)),
             true,
         )?;
+        if !make_current {
+            return Ok(zip_path);
+        }
         std::fs::copy(&zip_path, self.paths.handoff_root.join(TrainingResultExporter::LATEST_HANDOFF_ZIP_FILE_NAME))?;
         self.write_current_extraction_pointer(
             model_version,
-            &zip_path,
+            Some(&zip_path),
             TrainingResultExporter::EXTRACTION_HANDOFF_KIND,
         )?;
         Ok(zip_path)
@@ -443,7 +457,7 @@ impl TrainingResultExporter {
         if extracted == 0 {
             bail!("Extraction bundle did not contain any artifacts.");
         }
-        let pointer_path = self.write_current_extraction_pointer(&model_version, &full_zip_path, &kind)?;
+        let pointer_path = self.write_current_extraction_pointer(&model_version, Some(&full_zip_path), &kind)?;
         Ok(ExtractionImportResult {
             model_version,
             artifact_root,
@@ -515,7 +529,7 @@ impl TrainingResultExporter {
                 replaced_path = Some(replaced);
             }
             std::fs::rename(&staging, &artifact_root)?;
-            let pointer_path = self.write_current_artwork_pointer(&model_version, &full_zip_path, &index)?;
+            let pointer_path = self.write_current_artwork_pointer(&model_version, Some(&full_zip_path), &index)?;
             Ok(ArtworkImportResult {
                 model_version: model_version.clone(),
                 artifact_root: artifact_root.clone(),
@@ -537,7 +551,7 @@ impl TrainingResultExporter {
     fn write_current_artwork_pointer(
         &self,
         model_version: &str,
-        source_zip_path: &Path,
+        source_zip_path: Option<&Path>,
         index: &ArtworkIndexSummary,
     ) -> Result<PathBuf> {
         #[derive(Serialize)]
@@ -553,7 +567,7 @@ impl TrainingResultExporter {
             artifact_root: String,
             files: OrderedMap,
             updated_utc: String,
-            source_zip: String,
+            source_zip: Option<String>,
         }
         let pointer = Pointer {
             pointer_schema_version: TrainingResultExporter::CURRENT_ARTWORK_POINTER_SCHEMA,
@@ -573,7 +587,7 @@ impl TrainingResultExporter {
                 ("retrieval_report".into(), "retrieval-report.json".into()),
             ]),
             updated_utc: round_trip_utc_now(),
-            source_zip: self.pointer_source_zip(source_zip_path),
+            source_zip: source_zip_path.map(|path| self.pointer_source_zip(path)),
         };
         std::fs::create_dir_all(&self.paths.training_root)?;
         let path = &self.paths.current_artwork_pointer_path;
@@ -906,6 +920,57 @@ impl TrainingResultExporter {
         Ok(zip_path)
     }
 
+    pub(crate) fn check_bundle_identity(path: &Path, kind: &str, version: &str) -> Result<()> {
+        let mut archive = open_zip(path)?;
+        let metadata =
+            read_entry_json(&mut archive, "metadata.json")?.ok_or_else(|| anyhow!("Missing bundle metadata"))?;
+        let artifact = metadata["artifact_kind"].as_str().unwrap_or_default();
+        let valid = match kind {
+            "extraction" => matches!(artifact, "card-extraction" | Self::EXTRACTION_HANDOFF_KIND),
+            "artwork" => artifact == Self::ARTWORK_IDENTITY_KIND,
+            "set" => artifact == Self::SET_IDENTITY_KIND,
+            _ => false,
+        };
+        anyhow::ensure!(
+            valid && metadata["model_version"] == version,
+            "Bundle does not match the selected training run"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn complete_run(&self, version: &str) -> bool {
+        let files = if version.starts_with("artwork-run-") {
+            ARTWORK_FILES
+        } else if version.starts_with("set-run-") {
+            SET_FILES
+        } else {
+            EXTRACTION_HANDOFF_REQUIRED
+        };
+        let root = self.paths.artifact_root(version);
+        files.iter().all(|name| root.join(name).is_file())
+    }
+
+    /// Select existing artifacts in place. Re-importing a handoff could replace a full training folder.
+    pub(crate) async fn activate_local(&self, version: String, cancel: &CancellationToken) -> Result<()> {
+        self.blocking(cancel, move |this, cancel| {
+            anyhow::ensure!(this.complete_run(&version), "Incomplete training files for {version}");
+            let root = this.paths.artifact_root(&version);
+            if version.starts_with("artwork-run-") {
+                let index = validate_artwork_index(&root, &version, cancel)?;
+                this.write_current_artwork_pointer(&version, None, &index)?;
+            } else {
+                let set = version.starts_with("set-run-");
+                if set {
+                    this.write_current_set_pointer(&version, None)?;
+                } else {
+                    this.write_current_extraction_pointer(&version, None, "card-extraction")?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     pub async fn verify(&self, zip_path: &Path, cancel: &CancellationToken) -> Result<ZipVerificationResult> {
         let zip_path = zip_path.to_path_buf();
         self.blocking(cancel, move |this, cancel| this.verify_now(&zip_path, cancel)).await
@@ -1004,7 +1069,7 @@ impl TrainingResultExporter {
     fn write_current_extraction_pointer(
         &self,
         model_version: &str,
-        source_zip_path: &Path,
+        source_zip_path: Option<&Path>,
         source_kind: &str,
     ) -> Result<PathBuf> {
         let artifact_root = self.paths.artifact_root(model_version);
@@ -1039,7 +1104,7 @@ impl TrainingResultExporter {
             artifact_root: String,
             files: OrderedMap,
             updated_utc: String,
-            source_zip: String,
+            source_zip: Option<String>,
             source_kind: &'a str,
         }
         let pointer = Pointer {
@@ -1051,7 +1116,7 @@ impl TrainingResultExporter {
             artifact_root: self.paths.relative_to_data_root(&artifact_root),
             files,
             updated_utc: round_trip_utc_now(),
-            source_zip: self.pointer_source_zip(source_zip_path),
+            source_zip: source_zip_path.map(|path| self.pointer_source_zip(path)),
             source_kind,
         };
         std::fs::create_dir_all(&self.paths.training_root)?;

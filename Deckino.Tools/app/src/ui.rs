@@ -6,7 +6,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -627,9 +626,8 @@ pub fn empty_state(icon_name: IconName, title: impl Into<SharedString>, message:
         .into_any_element()
 }
 
-/// An image in a dark well, fitted inside it, or a quiet placeholder while there is none.
-pub fn image_well(source: Option<ImageSource>, placeholder: &str) -> Div {
-    let well = div()
+pub fn image_well_frame() -> Div {
+    div()
         .relative()
         .flex()
         .items_center()
@@ -639,9 +637,29 @@ pub fn image_well(source: Option<ImageSource>, placeholder: &str) -> Div {
         .rounded(px(14.))
         .bg(theme::color_alpha(0x00000059))
         .border_1()
-        .border_color(theme::color_alpha(0xFFFFFF0F));
+        .border_color(theme::color_alpha(0xFFFFFF0F))
+}
+
+/// An image in a dark well, fitted inside it, or a quiet placeholder while there is none.
+pub fn image_well(source: Option<ImageSource>, placeholder: &str) -> Div {
+    let well = image_well_frame();
     match source {
-        Some(source) => well.child(img(source).absolute().inset_0().size_full().object_fit(ObjectFit::Contain)),
+        Some(source) => well.child(
+            img(source)
+                .with_fallback(|| {
+                    div()
+                        .size_full()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(dim("Image unavailable"))
+                        .into_any_element()
+                })
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Contain),
+        ),
         None => well.child(
             div()
                 .px(px(16.))
@@ -675,68 +693,6 @@ pub fn file_name_link(file_name: String, path: Option<PathBuf>) -> Div {
             icon_button("copy-file-name", IconName::Copy, "Copy the file name")
                 .xsmall()
                 .on_click(move |_, _, cx| crate::events::copy_text(cx, file_name.clone())),
-        )
-}
-
-/// A photo that ticks on and off with a click. Its name and tick sit under it, then any further caption. A tick
-/// highlights it, or with `dim_unticked` (a list kept unless left out) an untick dims it.
-pub fn photo_tile(
-    id: (&'static str, usize),
-    image: Option<ImageSource>,
-    name: impl Into<SharedString>,
-    checked: bool,
-    dim_unticked: bool,
-    caption: Option<AnyElement>,
-    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let highlighted = checked && !dim_unticked;
-    let dimmed = dim_unticked && !checked;
-    let name: SharedString = name.into();
-    div()
-        .id(id)
-        .flex_1()
-        .flex_basis(px(210.))
-        .min_w(px(210.))
-        .overflow_hidden()
-        .rounded(px(14.))
-        .bg(theme::glass())
-        .border_1()
-        .border_color(if highlighted { theme::violet() } else { theme::hairline() })
-        .cursor_pointer()
-        .hover(|el| el.border_color(theme::color_alpha(0xB059FF80)))
-        .on_click(on_toggle)
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .h(px(158.))
-                .bg(theme::color_alpha(0x00000073))
-                .when(dimmed, |el| el.opacity(0.35))
-                .children(image.map(|image| img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Contain)))
-                .when(highlighted, |el| el.child(div().absolute().inset_0().bg(theme::tint_strong()))),
-        )
-        .child(
-            v_flex()
-                .gap(px(3.))
-                .pt(px(8.))
-                .px(px(10.))
-                .pb(px(10.))
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .truncate()
-                                .when(dimmed, |el| el.text_color(theme::text_dim()))
-                                .child(name.clone()),
-                        )
-                        .child(Checkbox::new(("photo-tick", id.1)).checked(checked).small()),
-                )
-                .children(caption),
         )
 }
 

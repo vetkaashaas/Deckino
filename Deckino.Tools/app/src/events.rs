@@ -32,8 +32,17 @@ pub enum BenchmarkModel {
     Set,
 }
 
+/// Direct handoff from the library. The editor rechecks eligibility against its own fresh scan.
+pub struct PhotoRequest {
+    pub editor: &'static str,
+    pub path: PathBuf,
+    pub benchmark: bool,
+    pub annotated: bool,
+}
+
 #[derive(Default)]
 pub struct AppEvents {
+    pub photo_request: Option<PhotoRequest>,
     pub benchmark_request: Option<(BenchmarkModel, Option<String>)>,
     pub dialogs: Vec<Dialog>,
     /// Toasts not shown yet; the shell takes them.

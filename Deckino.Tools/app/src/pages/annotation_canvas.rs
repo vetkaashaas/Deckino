@@ -14,6 +14,7 @@ pub const MAX_ZOOM: f32 = 8.;
 pub const WHEEL_STEP: f32 = 1.15;
 pub const BUTTON_STEP: f32 = 1.2;
 pub const HIT_RADIUS: f32 = 18.;
+const MARKER_RADIUS: f32 = 5.5;
 pub const DRAG_THRESHOLD: f32 = 3.;
 // Edges are drawn past each corner, so the lines can be laid along the card's straight edges.
 const GUIDE_EXTENSION: f32 = 0.12;
@@ -122,55 +123,60 @@ pub fn paint(scene: &Scene, bounds: Bounds<Pixels>, window: &mut Window, cx: &mu
 
     let shown: Vec<Point<Pixels>> = scene.points.iter().map(|point| at(geometry.to_canvas(*point))).collect();
 
-    if shown.len() == 4 {
-        for index in 0..4 {
-            let (start, end) = (shown[index], shown[(index + 1) % 4]);
-            let delta = point((end.x - start.x) * GUIDE_EXTENSION, (end.y - start.y) * GUIDE_EXTENSION);
-            let guide = theme::warning().opacity(0.7);
-            stroke(window, &[start - delta, start], false, 1.2, guide, true);
-            stroke(window, &[end, end + delta], false, 1.2, guide, true);
+    let closed = shown.len() == 4;
+    if closed {
+        let mut fill = PathBuilder::fill();
+        fill.add_polygon(&shown, true);
+        if let Ok(path) = fill.build() {
+            window.paint_path(path, theme::color_alpha(0x64EDC514));
         }
     }
 
-    if shown.len() > 1 {
-        let closed = shown.len() == 4;
-        if closed {
-            let mut fill = PathBuilder::fill();
-            fill.add_polygon(&shown, true);
-            if let Ok(path) = fill.build() {
-                window.paint_path(path, theme::color_alpha(0xB059FF14));
-            }
+    // Leave the center of each ring clear so the real corner stays visible while dragging.
+    let edge_count = if closed { 4 } else { shown.len().saturating_sub(1) };
+    for index in 0..edge_count {
+        let (start, end) = (shown[index], shown[(index + 1) % shown.len()]);
+        let delta = end - start;
+        let length = f32::from(delta.x).hypot(f32::from(delta.y));
+        if length <= 2. * MARKER_RADIUS {
+            continue;
         }
-        stroke(window, &shown, closed, 5., theme::color_alpha(0x0B0610CC), false);
-        stroke(window, &shown, closed, 2.5, theme::violet(), false);
+        let inset = delta * (MARKER_RADIUS / length);
+        let edge = [start + inset, end - inset];
+        stroke(window, edge, 3.5, theme::color_alpha(0x0B0610CC), false);
+        stroke(window, edge, 1.75, theme::color(0x64EDC5), false);
+        if closed && length * GUIDE_EXTENSION > MARKER_RADIUS {
+            let extension = delta * GUIDE_EXTENSION;
+            let guide = theme::warning().opacity(0.7);
+            stroke(window, [start - extension, start - inset], 1.2, guide, true);
+            stroke(window, [end + inset, end + extension], 1.2, guide, true);
+        }
     }
 
     for (index, center) in shown.iter().enumerate() {
         let selected = scene.selected == Some(index);
-        let shadow = if selected { 11. } else { 10. };
-        circle(window, *center, shadow, theme::color_alpha(0x0B0610D9), None);
-        // The SVG stroke straddles the edge; a quad's border sits inside it.
-        let fill = if selected { theme::warning() } else { theme::violet() };
-        circle(window, *center, if selected { 8.75 } else { 7.75 }, fill, Some((1.5, theme::text())));
+        let radius = MARKER_RADIUS + if selected { 1. } else { 0. };
+        let color = if selected { theme::warning() } else { theme::color(0x64EDC5) };
+        ring(window, *center, radius + 1., 3., theme::color_alpha(0x0B0610D9));
+        ring(window, *center, radius, 1.5, color);
         label(window, cx, (index + 1).to_string(), point(center.x + px(12.), center.y - px(21.)));
     }
 }
 
-fn stroke(window: &mut Window, points: &[Point<Pixels>], closed: bool, width: f32, color: Hsla, dashed: bool) {
+fn stroke(window: &mut Window, points: [Point<Pixels>; 2], width: f32, color: Hsla, dashed: bool) {
     let mut builder = PathBuilder::stroke(px(width));
     if dashed {
         builder = builder.dash_array(&[px(6.), px(4.)]);
     }
-    builder.add_polygon(points, closed);
+    builder.add_polygon(&points, false);
     if let Ok(path) = builder.build() {
         window.paint_path(path, color);
     }
 }
 
-fn circle(window: &mut Window, center: Point<Pixels>, radius: f32, color: Hsla, border: Option<(f32, Hsla)>) {
-    let (border_width, border_color) = border.unwrap_or((0., transparent_black()));
+fn ring(window: &mut Window, center: Point<Pixels>, radius: f32, width: f32, color: Hsla) {
     let bounds = Bounds::new(center - point(px(radius), px(radius)), size(px(radius * 2.), px(radius * 2.)));
-    window.paint_quad(quad(bounds, px(radius), color, px(border_width), border_color, BorderStyle::Solid));
+    window.paint_quad(quad(bounds, px(radius), transparent_black(), px(width), color, BorderStyle::Solid));
 }
 
 /// The marker's number in white with a dark outline (SVG's paint-order stroke), drawn as dark copies around it.

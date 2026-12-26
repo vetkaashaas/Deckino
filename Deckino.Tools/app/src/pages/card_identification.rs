@@ -25,7 +25,7 @@ use deckino_core::identity_label_check::{self, LabelFlag};
 use deckino_core::services::Services;
 use futures::StreamExt;
 use futures::future::{FutureExt, Shared};
-use gpui_kit::component::button::{Button, ButtonVariants};
+
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Sizable, h_flex, v_flex};
@@ -33,6 +33,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio_util::sync::CancellationToken;
 
+use super::{annotation_ui as review, sync_ui};
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
@@ -53,6 +54,16 @@ pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> Page
         opened: Some(Rc::new(move |window, cx| {
             opened.update(cx, |page, cx| {
                 page.focus.focus(window, cx);
+                if let Some(request) = review::requested(cx, page.is_busy || page.running.contains("refresh")) {
+                    page.queue_options = false;
+                    page.review_saved = false;
+                    page.benchmark = request.benchmark;
+                    page.found_by = FoundBy::All;
+                    page.queue.clear();
+                    page.skipped.clear();
+                    page.show(None, cx).detach();
+                    page.requested = Some(request.path);
+                }
                 page.execute("refresh", cx);
             })
         })),
@@ -193,6 +204,10 @@ enum Art {
 pub struct CardIdentificationPage {
     services: Arc<Services>,
     focus: FocusHandle,
+    queue_options: bool,
+    review_saved: bool,
+    artwork_only: bool,
+    requested: Option<PathBuf>,
     search_input: Entity<InputState>,
     filter_input: Entity<InputState>,
     // The text fields are emptied on the next render, which has the window they need.
@@ -259,6 +274,10 @@ impl CardIdentificationPage {
         Self {
             services,
             focus: cx.focus_handle(),
+            queue_options: false,
+            review_saved: false,
+            artwork_only: false,
+            requested: None,
             search_input,
             filter_input,
             reset_search: false,
@@ -304,7 +323,9 @@ impl CardIdentificationPage {
 
     // Every label names the exact printing: training learns artworks, and skips labels without one.
     fn can_confirm(&self) -> bool {
-        self.can_use_photo() && self.selected.is_some() && self.selected_printing.is_some()
+        self.can_use_photo()
+            && self.selected.is_some()
+            && self.selected_printing.as_ref().is_some_and(|p| p.matches(self.printing_filter.trim()))
     }
 
     fn can(&self, command: &'static str) -> bool {
@@ -362,6 +383,9 @@ impl CardIdentificationPage {
         if self.is_busy {
             return Task::ready(Ok(()));
         }
+        let requested = self.requested.take();
+        let target = requested.clone();
+        let review_saved = self.review_saved;
         let warm = self.services.clone();
         let artwork = rt::spawn(async move { warm.card_identity_suggestions.warm_up().await });
         self.artwork_model_version = "Loading…".into();
@@ -393,7 +417,7 @@ impl CardIdentificationPage {
         let scan = rt::spawn(async move {
             tokio::task::spawn_blocking(move || {
                 let report = if benchmark { None } else { identity_label_check::load_report(&paths) };
-                scan_queue(&store, report.as_ref(), order, found_by)
+                scan_queue(&store, report.as_ref(), order, found_by, target.as_deref(), review_saved)
             })
             .await?
         });
@@ -406,6 +430,13 @@ impl CardIdentificationPage {
                         order_queue(&mut queue, page.order);
                     }
                     page.queue = queue.into_iter().map(Rc::new).collect();
+                    if let Some(target) = requested {
+                        let item = page.queue.iter().find(|item| item.photo.image_path == target).cloned();
+                        if item.is_none() {
+                            review::unavailable(cx);
+                        }
+                        return page.show(item, cx);
+                    }
                     let first = page
                         .queue
                         .iter()
@@ -425,6 +456,7 @@ impl CardIdentificationPage {
                     (Err(error), _) => {
                         format!("Could not load the identification queue: {error:#}")
                     }
+                    (Ok(()), None) if page.review_saved => "No saved card choices in this view.".into(),
                     (Ok(()), None) if page.found_by != FoundBy::All => {
                         "No photos found this way are waiting for identification.".into()
                     }
@@ -863,6 +895,10 @@ impl CardIdentificationPage {
             guesses.insert(0, guess);
         };
         // A flagged label: the card the title reads as, then the saved one, before the phone's other guesses.
+        if let Some(saved) = identity.and_then(|id| id.oracle_id.as_ref()) {
+            pin_first(&mut guesses, saved);
+            preferred = Some(saved.clone());
+        }
         if let Some(flag) = &item.flag {
             pin_first(&mut guesses, &flag.label_oracle_id);
             pin_first(&mut guesses, &flag.read_oracle_id);
@@ -1072,6 +1108,7 @@ impl CardIdentificationPage {
     }
 
     fn set_printing_filter(&mut self, value: String, cx: &mut Context<Self>) {
+        self.printing_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let text = value.trim().to_string();
         self.printing_filter = value;
         self.printings = self.all_printings.iter().filter(|printing| printing.matches(&text)).cloned().collect();
@@ -1084,6 +1121,7 @@ impl CardIdentificationPage {
             return;
         }
         self.benchmark = benchmark;
+        self.review_saved = false;
         self.skipped.clear();
         self.queue.clear();
         // The other library's photo must not stay open under the new switch if the scan fails.
@@ -1219,8 +1257,8 @@ impl CardIdentificationPage {
                     .id((if search { "search-result" } else { "candidate" }, index))
                     .gap(px(10.))
                     .p(px(6.))
-                    .rounded(px(4.))
-                    .border_2()
+                    .rounded(px(9.))
+                    .border_1()
                     .cursor_pointer()
                     .map(|el| {
                         if selected {
@@ -1235,8 +1273,8 @@ impl CardIdentificationPage {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(84.))
-                            .h(px(62.))
+                            .w(px(60.))
+                            .h(px(44.))
                             .relative()
                             .overflow_hidden()
                             .rounded(px(6.))
@@ -1252,6 +1290,7 @@ impl CardIdentificationPage {
                     .child(
                         v_flex()
                             .gap(px(2.))
+                            .flex_1()
                             .min_w_0()
                             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).line_clamp(2).child(name))
                             .when(!score.is_empty(), |el| {
@@ -1264,14 +1303,16 @@ impl CardIdentificationPage {
                                 )
                             }),
                     )
+                    .when(selected, |el| el.child(ui::icon(IconName::CircleCheck).text_color(theme::success())))
+                    .when(index < 9, |el| el.child(ui::dim((index + 1).to_string())))
                     .into_any_element()
             })
             .collect()
     }
 
-    /// One row of four in the printings grid (a uniform list, so only the printings in view load their art).
-    fn printing_row(&mut self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let cells = (row * 3..row * 3 + 3).map(|index| {
+    /// One row in the printings grid (a uniform list, so only the printings in view load their art).
+    fn printing_row(&mut self, row: usize, columns: usize, cx: &mut Context<Self>) -> AnyElement {
+        let cells = (row * columns..(row + 1) * columns).map(|index| {
             let Some(printing) = self.printings.get(index).cloned() else {
                 return div().flex_1().min_w_0().into_any_element();
             };
@@ -1313,7 +1354,7 @@ impl CardIdentificationPage {
                         .justify_center()
                         .when(art.is_none(), |el| el.child(ui::dim("No preview").text_size(px(11.))))
                         .children(
-                            art.map(|art| img(art).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)),
+                            art.map(|art| img(art).absolute().inset_0().size_full().object_fit(ObjectFit::Contain)),
                         ),
                 )
                 .child(
@@ -1362,6 +1403,17 @@ impl CardIdentificationPage {
                 }
                 self.execute("confirm", cx);
             }
+            digit
+                if digit.len() == 1
+                    && ("1"..="9").contains(&digit)
+                    && !event.keystroke.modifiers.modified()
+                    && !self.is_busy =>
+            {
+                let choices = if self.search_text.trim().is_empty() { &self.candidates } else { &self.search_results };
+                if let Some(choice) = choices.get(digit.parse::<usize>().unwrap_or(1) - 1).cloned() {
+                    self.select(choice, cx);
+                }
+            }
             "s" if !event.is_held && !event.keystroke.modifiers.modified() => self.execute("suggestCards", cx),
             "right" => self.execute("moveNext", cx),
             "left" => self.execute("movePrevious", cx),
@@ -1380,30 +1432,40 @@ impl Render for CardIdentificationPage {
             self.filter_input.update(cx, |input, cx| input.set_value("", window, cx));
         }
 
-        let compact = window.viewport_size().width < px(1240.) || window.viewport_size().height < px(800.);
-        let header = ui::page_header(
-            "Identify Card",
-            "",
-            None,
-            vec![
-                ui::segmented(
-                    [("Training", false), ("Benchmark", true)]
-                        .into_iter()
-                        .map(|(label, benchmark)| {
-                            (
-                                label,
-                                benchmark == self.benchmark,
-                                cx.listener(
-                                    move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                        page.set_benchmark(benchmark, cx)
-                                    },
-                                ),
-                            )
-                        })
-                        .collect(),
+        let library = ui::segmented(
+            [("Training", false), ("Benchmark", true)]
+                .into_iter()
+                .map(|(label, benchmark)| {
+                    (
+                        label,
+                        benchmark == self.benchmark,
+                        cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            page.set_benchmark(benchmark, cx)
+                        }),
+                    )
+                })
+                .collect(),
+        )
+        .mr(px(8.))
+        .into_any_element();
+        let options = review::toolbar()
+            .child(
+                ui::secondary_button(
+                    "review-saved",
+                    if self.review_saved { "Back to pending" } else { "Review saved" },
+                    Some(IconName::ListChecks),
                 )
-                .mr(px(8.))
-                .into_any_element(),
+                .disabled(self.is_busy || self.running.contains("refresh"))
+                .on_click(cx.listener(|p, _, _, cx| {
+                    p.review_saved = !p.review_saved;
+                    p.queue_options = false;
+                    p.skipped.clear();
+                    p.queue.clear();
+                    p.show(None, cx).detach();
+                    p.execute("refresh", cx);
+                })),
+            )
+            .child(
                 ui::segmented(
                     [
                         ("Newest", QueueOrder::Newest),
@@ -1426,14 +1488,8 @@ impl Render for CardIdentificationPage {
                 )
                 .mr(px(8.))
                 .into_any_element(),
-                Button::new("refresh-queue")
-                    .ghost()
-                    .rounded(px(999.))
-                    .icon(ui::icon(IconName::RefreshCw))
-                    .label("Refresh queue")
-                    .disabled(!self.can("refresh"))
-                    .on_click(Self::command(cx, "refresh"))
-                    .into_any_element(),
+            )
+            .child(
                 ui::secondary_button("check-labels", "Check labels", Some(IconName::ScanText))
                     .tooltip(
                         "Read the printed card name in every labelled photo and bring back the labels it contradicts",
@@ -1441,9 +1497,7 @@ impl Render for CardIdentificationPage {
                     .disabled(!self.can("checkLabels"))
                     .on_click(Self::command(cx, "checkLabels"))
                     .into_any_element(),
-            ],
-        );
-
+            );
         let found_by = h_flex()
             .flex_wrap()
             .flex_none()
@@ -1467,71 +1521,112 @@ impl Render for CardIdentificationPage {
                     .collect(),
             ));
 
-        let info = h_flex()
-            .flex_none()
-            .flex_wrap()
-            .gap_x(px(18.))
-            .gap_y(px(10.))
-            .py(px(10.))
-            .px(px(16.))
-            .rounded(px(14.))
-            .bg(theme::glass())
-            .border_1()
-            .border_color(theme::hairline())
-            .child(ui::file_name_link(
-                self.current_file_name.clone(),
-                self.current.as_ref().map(|item| item.photo.image_path.clone()),
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_family(theme::MONO_FONT)
-                    .text_size(px(12.))
-                    .text_color(theme::text_muted())
-                    .truncate()
-                    .child(self.capture_details.clone()),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::violet())
-                    .child(format!("Pending  {}", n0(self.queue.len()))),
-            );
-
-        let badge = self.current.as_ref().map(|item| recognition_badge(item.identity.as_ref())).into_iter().collect();
-        let in_photo = ui::section(Some("Source photo"), None, badge).flex_1().min_w_0().min_h_0().child(
-            ui::image_well(
-                self.card_crop.clone().map(Into::into),
-                if self.is_busy {
-                    "Loading photo…"
-                } else if self.current.is_some() {
-                    "Preparing photo…"
-                } else {
-                    "No photo to identify"
-                },
-            )
-            .flex_1()
-            .min_h(px(120.)),
+        let header = review::header(
+            "Identify Card",
+            format!("Recognizer · {}    /    Finder · {}", self.artwork_model_version, self.extractor_version),
+            h_flex()
+                .child(library)
+                .child(review::options(self.queue_options).disabled(self.current.is_none()).on_click(cx.listener(
+                    |p, _, _, cx| {
+                        p.queue_options = !p.queue_options;
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    review::refresh(self.running.contains("refresh"))
+                        .disabled(!self.can("refresh") || self.is_busy)
+                        .on_click(Self::command(cx, "refresh")),
+                ),
+            window,
         );
-
-        // The chosen printing's art, or the card's while that printing's image isn't downloaded: one file looked at.
-        let saved_art_path = match &self.selected_printing {
-            Some(printing) if printing.art_path.as_ref().is_some_and(|path| path.is_file()) => {
-                printing.art_path.clone()
-            }
-            _ => self.selected.as_ref().and_then(|selected| selected.art_path.clone()),
+        let index = self.current.as_ref().and_then(|item| self.queue.iter().position(|q| Rc::ptr_eq(q, item)));
+        let position = review::QueuePosition { index, count: self.queue.len(), busy: self.is_busy };
+        let tabs = ui::segmented(
+            [("Full card", false), ("Artwork", true)]
+                .into_iter()
+                .map(|(label, art)| {
+                    (
+                        label,
+                        self.artwork_only == art,
+                        cx.listener(move |p, _, _, cx| {
+                            p.artwork_only = art;
+                            cx.notify();
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let bar = sync_ui::row()
+            .flex_wrap()
+            .flex_none()
+            .child(position.navigation(
+                None,
+                |page, delta, cx| page.execute(if delta < 0 { "movePrevious" } else { "moveNext" }, cx),
+                cx,
+            ))
+            .when(self.review_saved, |el| el.child(review::label("Saved")))
+            .when_some(self.current.as_ref(), |el, item| el.child(recognition_badge(item.identity.as_ref())))
+            .child(tabs);
+        let path = match &self.selected_printing {
+            Some(printing) => printing.art_path.clone().or_else(|| {
+                self.selected
+                    .as_ref()
+                    .filter(|c| c.printing_id.as_ref() == Some(&printing.printing_id))
+                    .and_then(|c| c.art_path.clone())
+            }),
+            None => self.selected.as_ref().and_then(|card| card.art_path.clone()),
         };
-        let saved_art = self.art(saved_art_path.as_ref(), cx);
-        let saved_printing_text = match &self.selected_printing {
-            Some(printing) => printing.label.clone(),
-            None if self.has_printing_choice() => {
-                format!("{} artworks available", n0(self.all_printings.len()))
-            }
-            None => String::new(),
+        let printing_label = self
+            .selected_printing
+            .as_ref()
+            .map(|p| format!("Reference · {}", p.label))
+            .unwrap_or_else(|| "Reference".into());
+        let panel = |label: String, source: Option<ImageSource>, placeholder: &str| {
+            let well = if let (true, Some(art)) = (self.artwork_only, source.as_ref()) {
+                use deckino_core::recognition_crop as crop;
+                let w = (crop::RIGHT - crop::LEFT) as f32;
+                let h = (crop::BOTTOM - crop::TOP) as f32;
+                div().flex().items_center().justify_center().child(
+                    div().relative().w_full().aspect_ratio(w / h).overflow_hidden().rounded(px(9.)).child(
+                        img(art.clone())
+                            .absolute()
+                            .w(relative(crop::CARD_WIDTH as f32 / w))
+                            .h(relative(crop::CARD_HEIGHT as f32 / h))
+                            .left(relative(-(crop::LEFT as f32) / w))
+                            .top(relative(-(crop::TOP as f32) / h))
+                            .object_fit(ObjectFit::Fill),
+                    ),
+                )
+            } else {
+                ui::image_well(source, placeholder)
+            };
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(review::label(label).text_center())
+                .child(well.flex_1().min_h_0())
         };
-        let printing_rows = self.printings.len().div_ceil(3);
+        let compare = review::desk()
+            .p(px(12.))
+            .child(panel(
+                "Camera crop".into(),
+                self.card_crop.clone().map(Into::into),
+                if self.current.is_none() { "No photo to identify" } else { "Preparing card…" },
+            ))
+            .child(panel(
+                printing_label,
+                path.map(ImageSource::from),
+                if self.selected.is_some() { "Reference unavailable" } else { "Choose a card to compare" },
+            ));
+        let columns = if window.viewport_size().width >= px(1400.) {
+            6
+        } else if window.viewport_size().width >= px(1170.) {
+            4
+        } else {
+            3
+        };
+        let printing_rows = self.printings.len().div_ceil(columns);
         let changes_printing = self
             .current
             .as_ref()
@@ -1539,71 +1634,50 @@ impl Render for CardIdentificationPage {
             .and_then(|identity| identity.printing_id.as_deref())
             .zip(self.selected_printing.as_ref())
             .is_some_and(|(old, new)| !old.eq_ignore_ascii_case(&new.printing_id));
-        let saved_as = ui::section(Some("Selected artwork"), None, vec![])
-            .id("card-artwork-detail")
-            .overflow_y_scroll()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .child(
-                ui::image_well(
-                    saved_art,
-                    if self.selected.is_some() { "Artwork unavailable" } else { "Choose a card to see its artwork." },
-                )
-                .flex_1()
-                .min_h(px(120.)),
-            )
-            .when(self.selected.is_some(), |el| {
-                el.child(
-                    v_flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(2.))
-                        .my(px(6.))
-                        .child(
-                            ui::heading(
-                                self.selected
-                                    .as_ref()
-                                    .map_or_else(|| "Pick a card".to_string(), |selected| selected.name.clone()),
-                                24.,
-                            )
-                            .text_center(),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme::MONO_FONT)
-                                .text_size(px(12.))
-                                .text_color(theme::text_muted())
-                                .child(saved_printing_text),
-                        )
-                        .when(changes_printing, |el| {
-                            el.child(
-                                ui::dim("Saving a different printing clears its previous set review.")
-                                    .text_color(theme::warning()),
-                            )
-                        }),
-                )
-            })
-            .when(!self.all_printings.is_empty(), |el| {
-                el.child(Input::new(&self.filter_input).small().prefix(ui::icon(IconName::Search).small())).child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .h(px(if compact || printing_rows <= 1 { 122. } else { 244. }))
-                        .mt(px(8.))
-                        .child(
-                            uniform_list(
-                                "printings",
-                                printing_rows,
-                                cx.processor(|page, range: Range<usize>, _, cx| {
-                                    range.map(|row| page.printing_row(row, cx)).collect::<Vec<_>>()
-                                }),
-                            )
-                            .track_scroll(&self.printing_scroll)
-                            .size_full(),
+        let alternatives = self.has_printing_choice().then(|| {
+            v_flex()
+                .flex_none()
+                .gap(px(6.))
+                .child(
+                    sync_ui::row().child(review::label(format!("{} artworks", n0(self.all_printings.len())))).child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.filter_input)
+                                .small()
+                                .cleanable(true)
+                                .prefix(ui::icon(IconName::Search).small()),
                         ),
+                    ),
                 )
-            });
+                .child(
+                    div().w_full().h(px(118.)).child(
+                        uniform_list(
+                            "printings",
+                            printing_rows,
+                            cx.processor(move |page, range: Range<usize>, _, cx| {
+                                range.map(|row| page.printing_row(row, columns, cx)).collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.printing_scroll)
+                        .size_full(),
+                    ),
+                )
+        });
+        let details = self.capture_details.clone();
+        let stage = review::work().child(bar).child(compare).children(alternatives).child(
+            h_flex()
+                .gap(px(9.))
+                .flex_none()
+                .child(
+                    ui::file_name_link(
+                        self.current_file_name.clone(),
+                        self.current.as_ref().map(|item| item.photo.image_path.clone()),
+                    )
+                    .text_size(px(12.))
+                    .min_w_0()
+                    .overflow_hidden(),
+                )
+                .child(ui::icon_button("capture-details", IconName::Info, details).small()),
+        );
 
         // While the box has text, its results take the candidates' place: no scrolling past them to the search.
         let searching = !self.search_text.trim().is_empty();
@@ -1617,23 +1691,25 @@ impl Render for CardIdentificationPage {
         } else {
             None
         };
-        let choices = ui::section(None, None, vec![])
+        let choices = v_flex()
+            .child(
+                sync_ui::row().flex_none().mb(px(9.)).child(sync_ui::heading("Card matches", 20.)).child(
+                    ui::secondary_button("suggest-cards", "Suggest", Some(IconName::Sparkles))
+                        .small()
+                        .tooltip("Use the current artwork model (S)")
+                        .disabled(!self.can("suggestCards"))
+                        .on_click(Self::command(cx, "suggestCards")),
+                ),
+            )
             .flex_1()
             .min_h_0()
             .child(
                 Input::new(&self.search_input)
-                    .rounded_full()
+                    .rounded(px(9.))
                     .cleanable(true)
                     .prefix(ui::icon(IconName::Search).small())
                     .mb(px(8.)),
             )
-            .when(self.current.is_some(), |el| {
-                el.child(ui::secondary_button("suggest-cards", "Suggest cards", Some(IconName::Sparkles))
-                    .tooltip("Show the current artwork model's guesses for this photo (S). Saving keeps the phone's guesses too.")
-                    .disabled(!self.can("suggestCards"))
-                    .on_click(Self::command(cx, "suggestCards"))
-                    .w_full().mb(px(8.)))
-            })
             .child(
                 v_flex()
                     .id("choices")
@@ -1650,141 +1726,62 @@ impl Render for CardIdentificationPage {
         let actions = v_flex()
             .flex_none()
             .gap(px(8.))
+            .when_some(self.selected.as_ref(), |el, selected| el.child(review::label(selected.name.clone()).truncate()))
+            .when(changes_printing, |el| {
+                el.child(ui::dim("Changing the printing clears its set review.").text_color(theme::warning()))
+            })
             .child(
-                // A card found by its title, or searched for, has no printing guess: say why saving waits.
                 ui::primary_button(
                     "confirm",
-                    if self.selected.is_some() && self.selected_printing.is_none() && !self.all_printings.is_empty() {
+                    if self.selected.is_some() && !self.can_confirm() && !self.is_busy && self.has_printing_choice() {
                         "Choose artwork to save"
                     } else {
-                        "Save card & next"
+                        "Confirm card & next"
                     },
                     Some(IconName::Check),
                 )
-                .large()
                 .w_full()
+                .h(px(42.))
                 .disabled(!self.can("confirm"))
                 .on_click(Self::command(cx, "confirm")),
             )
-            .child(
-                h_flex()
-                    .gap(px(8.))
-                    .child(
-                        ui::secondary_button("not-a-card", "Not a card", Some(IconName::X))
-                            .flex_1()
-                            .disabled(!self.can("notACard"))
-                            .on_click(Self::command(cx, "notACard")),
-                    )
-                    .child(
-                        ui::secondary_button("unreadable", "Unreadable", Some(IconName::EyeOff))
-                            .flex_1()
-                            .tooltip("Too blurry or covered to tell which card it is")
-                            .disabled(!self.can("unreadable"))
-                            .on_click(Self::command(cx, "unreadable")),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap(px(4.))
-                    .child(
-                        Button::new("previous")
-                            .ghost()
-                            .rounded(px(999.))
-                            .flex_1()
-                            .icon(ui::icon(IconName::ArrowLeft))
-                            .label("Previous")
-                            .disabled(!self.can("movePrevious"))
-                            .on_click(Self::command(cx, "movePrevious")),
-                    )
-                    .child(
-                        Button::new("skip")
-                            .ghost()
-                            .rounded(px(999.))
-                            .flex_1()
-                            .icon(ui::icon(IconName::SkipForward))
-                            .label("Skip")
-                            .disabled(!self.can("skip"))
-                            .on_click(Self::command(cx, "skip")),
-                    )
-                    .child(
-                        Button::new("next")
-                            .ghost()
-                            .rounded(px(999.))
-                            .flex_1()
-                            .label("Next")
-                            .child(ui::icon(IconName::ArrowRight))
-                            .disabled(!self.can("moveNext"))
-                            .on_click(Self::command(cx, "moveNext")),
-                    ),
-            )
-            .child(div().text_size(px(13.)).text_color(theme::text_muted()).line_clamp(3).child(self.status.clone()));
-
-        let side = v_flex()
-            .flex_none()
-            .w(px(if compact { 268. } else { 326. }))
-            .min_h_0()
-            .gap(px(12.))
-            .child(choices)
-            .child(actions);
-
-        let hint = h_flex()
-            .flex_none()
-            .flex_wrap()
-            .gap(px(4.))
-            .text_size(px(12.))
-            .text_color(theme::text_dim())
-            .child("Click a card to select it ·")
-            .child(kbd("Enter"))
-            .child("save & next ·")
-            .child(kbd("←"))
-            .child(kbd("→"))
-            .child("browse queue ·")
-            .child(kbd("S"))
-            .child("suggest cards");
-
-        ui::page("card-identification", false)
+            .child(h_flex().gap(px(6.)).children(
+                [("skip", "Skip"), ("unreadable", "Unreadable"), ("notACard", "No card")].map(|(id, label)| {
+                    ui::secondary_button(id, label, None)
+                        .flex_1()
+                        .disabled(!self.can(id))
+                        .on_click(Self::command(cx, id))
+                }),
+            ));
+        let side = review::inspector(window).child(choices).child(actions);
+        const SHORTCUTS: &str = "Enter   Confirm card and continue     ·     S   Suggest cards\n← →   Browse     ·     1–9   Select a match     ·     Ctrl+F   Search";
+        review::page("card-identification")
             .track_focus(&self.focus)
-            // A click anywhere leaves a text field (as in a browser), so the shortcuts work again; a field clicked
-            // takes the focus back after this.
             .capture_any_mouse_down(cx.listener(|page, _: &MouseDownEvent, window, cx| page.focus.focus(window, cx)))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(header)
-            .child(
-                ui::muted(format!(
-                    "Artwork model · {}  |  Corner extractor · {}",
-                    self.artwork_model_version, self.extractor_version
-                ))
-                .flex_none(),
-            )
-            .child(found_by)
-            .child(if self.is_busy && self.current.is_none() {
-                ui::muted("Loading the identification queue…")
+            .when(self.queue_options || self.current.is_none(), |el| el.child(options.child(found_by)))
+            .child(if self.current.is_some() {
+                review::workspace().child(stage).child(side)
             } else {
-                info
+                review::workspace().items_center().justify_center().child(ui::empty_state(
+                    IconName::Layers,
+                    if self.is_busy {
+                        "Loading the queue…"
+                    } else if self.review_saved {
+                        "No saved choices in this view"
+                    } else {
+                        "No cards pending"
+                    },
+                    Some(&self.status),
+                ))
             })
-            .child(h_flex().flex_1().min_h_0().items_stretch().gap(px(16.)).child(in_photo).child(saved_as).child(side))
-            .when(!compact, |el| el.child(hint))
+            .child(review::footer(self.status.clone(), SHORTCUTS))
     }
 }
 
 fn eyebrow(text: &str) -> Div {
     div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme::text_dim()).child(text.to_uppercase())
-}
-
-fn kbd(text: &'static str) -> Div {
-    div()
-        .min_w(px(20.))
-        .px(px(5.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(theme::color_alpha(0xFFFFFF24))
-        .bg(theme::color_alpha(0xFFFFFF0D))
-        .font_family(theme::MONO_FONT)
-        .text_size(px(11.))
-        .line_height(px(18.))
-        .text_center()
-        .text_color(theme::text_muted())
-        .child(text)
 }
 
 fn file_name(path: &Path) -> String {
@@ -1802,6 +1799,8 @@ fn scan_queue(
     report: Option<&identity_label_check::LabelCheckReport>,
     order: QueueOrder,
     found_by: FoundBy,
+    target: Option<&Path>,
+    review_saved: bool,
 ) -> Result<Vec<QueueItem>> {
     let mut flags = report.map_or_else(HashMap::new, |report| {
         report.open_flags(store.imports_root(), |path| store.try_load_identity(path))
@@ -1811,9 +1810,9 @@ fn scan_queue(
         if !found_by.matches(identity.as_ref()) {
             return None;
         }
-        if identity.as_ref().is_some_and(|i| i.status != CardIdentityStatus::UNREVIEWED)
-            && (flags.is_empty() || !flags.contains_key(&skip_key(path)))
-        {
+        let saved = identity.as_ref().is_some_and(|id| id.status != CardIdentityStatus::UNREVIEWED);
+        let flagged = !flags.is_empty() && flags.contains_key(&skip_key(path));
+        if target != Some(path) && saved != review_saved && !flagged {
             return None;
         }
         if !has_annotation && identity.as_ref().and_then(|i| i.predicted_corners.as_ref()).is_none() {

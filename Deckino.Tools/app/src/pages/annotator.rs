@@ -30,12 +30,12 @@ use tokio_util::sync::CancellationToken;
 
 use annotation_canvas::{BUTTON_STEP, DRAG_THRESHOLD, Geometry, HIT_RADIUS, Scene, View, WHEEL_STEP};
 
+use super::{annotation_ui as review, sync_ui};
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
 const DISPLAY_NAME: &str = "Mark corners";
-const DESCRIPTION: &str = "";
 
 // Where the card is (on-surface, in-hand, binder, stack), then the situations the card finder struggles with.
 // Training splits CaptureCondition on commas into these tags; on-surface is the baseline the others compare to.
@@ -53,7 +53,20 @@ pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> Pag
         opened: Some(Rc::new(move |window, cx| {
             opened.update(cx, |page, cx| {
                 page.focus.focus(window, cx);
-                page.refresh(cx);
+                if let Some(request) = review::requested(cx, page.is_busy) {
+                    page.queue_options = false;
+                    page.benchmark = request.benchmark;
+                    page.named_only = false;
+                    page.skipped.clear();
+                    page.pending.clear();
+                    page.set_current_photo(None, cx);
+                    page.requested = Some(request.path);
+                    page.use_model_suggestions = true;
+                    page.warm_up_model(cx);
+                    page.load_queue(request.annotated, cx);
+                } else {
+                    page.refresh(cx);
+                }
             });
         })),
         left: None,
@@ -109,7 +122,9 @@ struct AnnotatorPage {
     pending: Vec<CameraPhoto>,
     current: Option<CameraPhoto>,
     saved_annotation: Option<CardAnnotation>,
-    defer_preview: bool,
+    drag_preview: Option<Task<()>>,
+    queue_options: bool,
+    requested: Option<std::path::PathBuf>,
     suggestion_cancel: Option<CancellationToken>,
     suggestion_generation: u64,
     prefetch_generation: u64,
@@ -120,7 +135,6 @@ struct AnnotatorPage {
     points: Vec<NormalizedPoint>,
     preview: Option<Arc<RenderImage>>,
     current_file_name: String,
-    current_relative_path: String,
     status: String,
     geometry_status: String,
     geometry_is_valid: bool,
@@ -128,6 +142,7 @@ struct AnnotatorPage {
     is_busy: bool,
     is_loading_workspace: bool,
     hide_preview: bool,
+    preview_expanded: bool,
     /// Always on; a model failure turns it off until the page is refreshed.
     use_model_suggestions: bool,
     extractor_version: String,
@@ -164,7 +179,9 @@ impl AnnotatorPage {
             pending: Vec::new(),
             current: None,
             saved_annotation: None,
-            defer_preview: false,
+            drag_preview: None,
+            queue_options: false,
+            requested: None,
             suggestion_cancel: None,
             suggestion_generation: 0,
             prefetch_generation: 0,
@@ -174,7 +191,6 @@ impl AnnotatorPage {
             points: Vec::new(),
             preview: None,
             current_file_name: "No unannotated photos".into(),
-            current_relative_path: String::new(),
             status: "Import folders or refresh the queue to begin.".into(),
             geometry_status: "Add the top left corner.".into(),
             geometry_is_valid: false,
@@ -182,6 +198,7 @@ impl AnnotatorPage {
             is_busy: false,
             is_loading_workspace: false,
             hide_preview: false,
+            preview_expanded: false,
             use_model_suggestions: true,
             extractor_version: "Loading…".into(),
             model_warmup: Task::ready(()),
@@ -249,7 +266,7 @@ impl AnnotatorPage {
 
     // CanExecute.
     fn can_save(&self) -> bool {
-        self.has_photo() && self.geometry_is_valid && !self.is_busy
+        self.has_photo() && self.geometry_is_valid && !self.is_busy && self.drag.is_none()
     }
     fn can_use_photo(&self) -> bool {
         self.has_photo() && !self.is_busy
@@ -313,6 +330,7 @@ impl AnnotatorPage {
         cx.spawn(async move |this, cx| {
             let result = Self::reload_queue(&this, cx).await;
             let _ = this.update(cx, |page, cx| {
+                page.requested = None;
                 page.status = match result {
                     Ok(()) => match &page.current {
                         None => page.empty_queue_status(),
@@ -371,6 +389,13 @@ impl AnnotatorPage {
             page.pending = photos;
             page.number_review_queue();
             page.queue_count = page.pending.len();
+            if let Some(path) = page.requested.take() {
+                let selected = page.pending.iter().find(|p| p.image_path == path).cloned();
+                if selected.is_none() {
+                    review::unavailable(cx);
+                }
+                return selected;
+            }
             let mut next = page.pending.iter().find(|photo| !skipped.contains(&key(&photo.image_path))).cloned();
             if next.is_none() && !page.pending.is_empty() && !skipped.is_empty() {
                 page.skipped.clear();
@@ -531,6 +556,7 @@ impl AnnotatorPage {
 
     fn set_current_photo(&mut self, prepared: Option<Prepared>, cx: &mut Context<Self>) {
         self.cancel_pending_suggestion();
+        self.suggestion_is_warning = false;
         images::release(self.photo_image.take(), cx);
         self.bitmap = None;
         // The spot of the photo at the middle of the view, as a fraction of the photo: the next one opens there.
@@ -573,7 +599,6 @@ impl AnnotatorPage {
             None => {
                 self.current_file_name =
                     if self.is_reviewing { "No saved annotations".into() } else { "No unannotated photos".into() };
-                self.current_relative_path = String::new();
                 self.geometry_status = if self.is_reviewing {
                     "There are no saved annotations to review.".into()
                 } else {
@@ -584,7 +609,6 @@ impl AnnotatorPage {
                 self.bitmap = bitmap;
                 self.photo_image = shown;
                 self.current_file_name = file_name(&photo.image_path);
-                self.current_relative_path = photo.relative_path.clone();
                 match &self.saved_annotation {
                     Some(saved) if !saved.card_present => {
                         let label = if saved.card_cut_off { Label::CutOff } else { Label::NoCard };
@@ -613,7 +637,7 @@ impl AnnotatorPage {
             return;
         };
         let card_present = label == Label::Card;
-        if self.is_busy || (card_present && !self.geometry_is_valid) {
+        if self.is_busy || self.drag.is_some() || (card_present && !self.geometry_is_valid) {
             return;
         }
         self.is_busy = true;
@@ -899,8 +923,8 @@ impl AnnotatorPage {
         } else {
             validation.message
         };
-        if !self.defer_preview
-            && validation.is_valid
+        self.drag_preview = None;
+        if validation.is_valid
             && let Some(bitmap) = self.bitmap.clone()
         {
             match CardGeometryService::create_perspective_preview(&bitmap, &self.points) {
@@ -911,13 +935,16 @@ impl AnnotatorPage {
                     self.set_preview(None, cx);
                 }
             }
-        } else if !self.defer_preview {
+        } else {
             self.set_preview(None, cx);
         }
         cx.notify();
     }
 
     fn set_preview(&mut self, preview: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
+        if preview.is_none() {
+            self.preview_expanded = false;
+        }
         let old = std::mem::replace(&mut self.preview, preview);
         images::release(old, cx);
     }
@@ -1249,6 +1276,7 @@ impl AnnotatorPage {
             if drag.moved || (at.0 - drag.from.0).hypot(at.1 - drag.from.1) > DRAG_THRESHOLD {
                 drag.point = clamp(geometry.to_photo(at.0 + drag.offset.0, at.1 + drag.offset.1));
                 drag.moved = true;
+                self.preview_drag(cx);
                 cx.notify();
             }
         } else if let Some(last) = self.pan.replace(at) {
@@ -1258,18 +1286,61 @@ impl AnnotatorPage {
         }
     }
 
+    // One small warp at a time. A fast drag replaces the next sample, never queues more work.
+    fn preview_drag(&mut self, cx: &mut Context<Self>) {
+        if self.hide_preview || self.drag_preview.is_some() || self.points.len() != 4 {
+            return;
+        }
+        let Some(bitmap) = self.bitmap.clone() else { return };
+        let points = self.shown_points();
+        self.drag_preview = Some(cx.spawn(async move |this, cx| {
+            let sample = points.clone();
+            let preview = rt::spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    // Keep the same aspect ratio when the full-resolution preview replaces the drag sample.
+                    CardGeometryService::create_perspective_crop(
+                        &bitmap,
+                        &sample,
+                        CardGeometryService::PREVIEW_WIDTH * 3 / 10,
+                        CardGeometryService::PREVIEW_HEIGHT * 3 / 10,
+                    )
+                })
+                .await?
+            })
+            .await;
+            let _ = this.update(cx, |page, cx| {
+                page.drag_preview = None;
+                if page.drag.is_none() {
+                    return;
+                }
+                page.set_preview(preview.ok().map(images::from_rgba), cx);
+                if page.shown_points() != points {
+                    page.preview_drag(cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn mouse_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(drag) = self.drag.take()
-            && drag.moved
-        {
-            self.place_corner(drag.index, drag.point, cx);
+        if let Some(drag) = self.drag.take() {
+            if drag.moved {
+                self.place_corner(drag.index, drag.point, cx);
+            }
+            cx.notify();
         }
         self.end_pointer(cx);
     }
 
     /// Ends a drag or a pan.
     fn end_pointer(&mut self, cx: &mut Context<Self>) {
-        if self.drag.take().is_some() | self.pan.take().is_some() {
+        if let Some(drag) = self.drag.take() {
+            if drag.moved {
+                self.update_geometry(cx);
+            }
+            cx.notify();
+        }
+        if self.pan.take().is_some() {
             cx.notify();
         }
     }
@@ -1290,6 +1361,14 @@ impl AnnotatorPage {
         let modifiers = keystroke.modifiers;
         let key = keystroke.key.to_lowercase();
         let typed = keystroke.key_char.as_deref().unwrap_or("");
+        if self.preview_expanded {
+            if key == "escape" {
+                self.preview_expanded = false;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
         if modifiers.control && key == "z" {
             cx.stop_propagation();
             if self.can_undo() {
@@ -1361,7 +1440,6 @@ impl AnnotatorPage {
         let page = cx.entity().downgrade();
         let focus = self.focus.clone();
         let loading = self.is_loading_workspace;
-        let empty = self.photo_image.is_none() && !loading;
 
         div()
             .relative()
@@ -1414,18 +1492,6 @@ impl AnnotatorPage {
                 .inset_0()
                 .size_full(),
             )
-            .when(empty, |el| {
-                el.child(
-                    v_flex()
-                        .absolute()
-                        .inset_0()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(4.))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child("No photo to annotate"))
-                        .child(ui::muted("Import a folder or refresh the queue.")),
-                )
-            })
             .when(loading, |el| {
                 el.child(
                     v_flex()
@@ -1509,74 +1575,90 @@ impl AnnotatorPage {
         [edit.into_any_element(), zoom.into_any_element()]
     }
 
-    fn render_rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let placing = self.points.len() < 4 && self.photo_image.is_some();
-        let geometry_text =
-            if placing { format!("Place next: {}", self.next_corner_name()) } else { self.geometry_status.clone() };
-        let geometry_color = if self.geometry_is_valid {
-            theme::success()
-        } else if placing {
-            theme::violet()
-        } else {
-            theme::text()
-        };
-        // The status line only while corners are missing or wrong: a valid outline shows in the preview.
-        let preview = ui::section(None, None, vec![])
-            .flex_1()
-.min_h(px(if self.preview.is_some() && window.viewport_size().height >= px(820.) {232.}else{148.}))
-            .gap(px(12.))
-            .when(!self.geometry_is_valid, |el| el.child(
-                h_flex()
-                    .justify_between()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::BOLD).text_color(geometry_color).child(geometry_text))
-                    .child(
-                        ui::icon_button(
-                            "annotator-how-to",
-                            IconName::Info,
-                            "Click the four corners in order: top left, top right, bottom right, bottom left. Place each where the two straight card edges would meet, not on the rounded corner, and line the dashed guides up with the card's edges. Leave sleeves out.",
-                        )
-                        .small(),
-                    ),
-            ))
-            .child(
-                ui::image_well(
-                    self.preview.clone().map(ImageSource::Render),
-                    "Place four corners to see the card straightened",
-                )
-                // Light, so the card's black border stands out and an uneven one is easy to spot.
-                .when(self.preview.is_some(), |el|el.bg(theme::color(0xD8D8DE)))
-                .flex_1()
-                .w_full(),
-            );
+    fn expand_preview(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+        self.preview_expanded = true;
+        cx.notify();
+    }
 
-        let suggestion = (self.is_suggesting
-            || self.suggestion_is_warning
-            || (self.has_photo() && self.suggestion_status.starts_with("Suggested corners")))
-        .then(|| {
-            // Keep proposed points distinct from a saved annotation.
-            h_flex()
-                .items_start()
-                .gap(px(8.))
-                .mb(px(12.))
-                .when(self.is_suggesting, |el| {
-                    el.child(div().mt(px(2.)).child(Spinner::new().small().color(theme::violet())))
-                })
+    fn render_rail(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Give the crop the remaining height above the pinned actions. Keep the detail tiles
+        // in their physical corner positions so it's clear which point a click will zoom to.
+        let viewport = window.viewport_size();
+        let rail_width = (f32::from(viewport.width) * 0.375).clamp(350., 780.);
+        let side = (rail_width * 0.18).round().min(130.);
+        let min_height = (f32::from(viewport.height) * 0.45).clamp(290., 400.);
+        let points = self.shown_points();
+        let detail = |i: usize| {
+            let p = points[i];
+            let bitmap = self.bitmap.as_ref().unwrap();
+            let scale = side / (bitmap.width().min(bitmap.height()) as f32 * 0.13);
+            let (w, h) = (bitmap.width() as f32 * scale, bitmap.height() as f32 * scale);
+            div()
+                .id(("corner-detail", i))
+                .relative()
+                .overflow_hidden()
+                .size(px(side))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(if self.selected == Some(i) { theme::success() } else { theme::accent_border() })
+                .cursor_pointer()
+                .hover(|style| style.border_color(theme::success()))
+                .child(
+                    img(self.photo_image.clone().unwrap())
+                        .absolute()
+                        .w(px(w))
+                        .h(px(h))
+                        .left(px(side / 2. - p.x as f32 * w))
+                        .top(px(side / 2. - p.y as f32 * h)),
+                )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .min_w_0()
-                        .flex_1()
-                        .whitespace_normal()
-                        .text_color(if self.suggestion_is_warning { theme::warning() } else { theme::text_muted() })
-                        .child(if self.is_suggesting {
-                            "Suggesting corners…".to_string()
-                        } else {
-                            self.suggestion_status.clone()
-                        }),
+                        .absolute()
+                        .left(px(side / 2. - 4.))
+                        .top(px(side / 2. - 4.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme::success()),
                 )
-        });
+                .on_click(cx.listener(move |page, _, _, cx| {
+                    let Some(p) = page.points.get(i).copied() else {
+                        return;
+                    };
+                    let g = page.geometry();
+                    page.view = g.clamp(View {
+                        zoom: 3.,
+                        x: (0.5 - p.x as f32) * g.fit_w * 3.,
+                        y: (0.5 - p.y as f32) * g.fit_h * 3.,
+                    });
+                    page.selected = Some(i);
+                    cx.notify();
+                }))
+        };
+        let crop = match self.preview.clone() {
+            Some(image) => straightened_card(image),
+            None => ui::image_well(None, &self.geometry_status),
+        };
+        let preview = h_flex()
+            .flex_1()
+            .min_h(px(min_height))
+            .gap(px(14.))
+            .child(crop.id("straightened-card").flex_1().min_w_0().h_full().when(self.preview.is_some(), |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.border_color(theme::violet()))
+                    .on_click(cx.listener(Self::expand_preview))
+            }))
+            .when(points.len() == 4 && self.photo_image.is_some() && self.bitmap.is_some(), |el| {
+                el.child(
+                    v_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(h_flex().gap(px(5.)).child(detail(0)).child(detail(1)))
+                        .child(h_flex().gap(px(5.)).child(detail(3)).child(detail(2)))
+                        .child(ui::dim("Corner detail").text_size(px(11.))),
+                )
+            });
 
         // Stored comma-separated in CaptureCondition; training reports accuracy per tag. A condition typed before the
         // chips existed shows as a chip of its own, so tagging the photo doesn't drop it.
@@ -1584,14 +1666,13 @@ impl AnnotatorPage {
         let chips = shown_tags(&self.capture_condition).into_iter().enumerate().map(|(index, tag)| {
             let checked = chosen.contains(&tag);
             let label = tag.clone();
-            chip(("annotator-tag", index), tag, checked)
+            chip(("annotator-tag", index), tag.replace('-', " "), checked)
                 .on_click(cx.listener(move |page, _, _, cx| page.toggle_tag(&label, cx)))
         });
 
         let controls = v_flex()
             .flex_none()
-            .children(suggestion)
-            .child(div().mb(px(4.)).text_size(px(13.)).text_color(theme::text_muted()).child("Conditions"))
+            .child(sync_ui::row().my(px(8.)).child(sync_ui::heading("Conditions", 17.)).child(ui::dim("Optional")))
             .child(h_flex().flex_wrap().gap(px(4.)).children(chips));
         let footer = v_flex()
             .flex_none()
@@ -1599,6 +1680,7 @@ impl AnnotatorPage {
             .mt(px(12.))
             .child(
                 ui::primary_button("annotator-save", "Save & next", Some(IconName::Check))
+                    .h(px(42.))
                     .w_full()
                     .disabled(!self.can_save())
                     .on_click(cx.listener(|page, _, _, cx| page.save(Label::Card, cx))),
@@ -1625,27 +1707,30 @@ impl AnnotatorPage {
                             .tooltip("A card whose corners can't all be placed: kept, but left out of training")
                             .on_click(cx.listener(|page, _, _, cx| page.save(Label::CutOff, cx))),
                     ),
-            )
-            .child(ui::dim(self.status.clone()).line_clamp(2).text_color(theme::text_muted()));
-
-        v_flex()
-            .id("annotator-rail")
-            .flex_none()
-            .w(px(if window.viewport_size().width < px(1260.) { 308. } else { 382. }))
-            .h_full()
-            .min_h_0()
-            .gap(px(8.))
+            );
+        review::inspector(window)
+            .when(!self.hide_preview, |el| el.w(px(rail_width)))
             .child(
-                h_flex().justify_between().child(ui::heading("Straightened card", 15.)).child(
-                    ui::secondary_button(
-                        "annotator-preview",
-                        if self.hide_preview { "Show preview" } else { "Hide preview" },
-                        None,
-                    )
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        p.hide_preview = !p.hide_preview;
-                        cx.notify();
-                    })),
+                sync_ui::row().flex_none().child(sync_ui::heading("Straightened card", 20.)).child(
+                    h_flex()
+                        .gap(px(4.))
+                        .when(!self.hide_preview && self.preview.is_some(), |el| {
+                            el.child(
+                                ui::icon_button("expand-preview", IconName::Maximize2, "Enlarge straightened card")
+                                    .on_click(cx.listener(Self::expand_preview)),
+                            )
+                        })
+                        .child(
+                            ui::icon_button(
+                                "preview",
+                                if self.hide_preview { IconName::Eye } else { IconName::EyeOff },
+                                "Toggle preview",
+                            )
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.hide_preview = !page.hide_preview;
+                                cx.notify();
+                            })),
+                        ),
                 ),
             )
             .child(
@@ -1662,28 +1747,40 @@ impl AnnotatorPage {
     }
 }
 
+fn straightened_card(image: Arc<RenderImage>) -> Div {
+    ui::image_well_frame().child(
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                // Frame the fitted crop, including during a drag, without covering any edge pixels.
+                let strip = px(4.);
+                let card = ObjectFit::Contain.get_bounds(bounds.inset(strip), image.size(0));
+                window.paint_quad(fill(card.dilate(strip), white()));
+                let _ = window.paint_image(bounds, card, Corners::default(), image, 0, false);
+            },
+        )
+        .size_full(),
+    )
+}
+
 impl Render for AnnotatorPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy;
+        let library = ui::segmented(
+            [("Training", false), ("Benchmark", true)]
+                .into_iter()
+                .map(|(label, benchmark)| {
+                    (
+                        label,
+                        benchmark == self.benchmark,
+                        cx.listener(move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            page.set_benchmark(benchmark, cx)
+                        }),
+                    )
+                })
+                .collect(),
+        );
         let actions = vec![
-            ui::segmented(
-                [("Training", false), ("Benchmark", true)]
-                    .into_iter()
-                    .map(|(label, benchmark)| {
-                        (
-                            label,
-                            benchmark == self.benchmark,
-                            cx.listener(
-                                move |page: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                    page.set_benchmark(benchmark, cx)
-                                },
-                            ),
-                        )
-                    })
-                    .collect(),
-            )
-            .mr(px(8.))
-            .into_any_element(),
             Switch::new("annotator-named-only")
                 .label("Named only")
                 .checked(self.named_only)
@@ -1697,114 +1794,135 @@ impl Render for AnnotatorPage {
                 .mr(px(8.))
                 .on_change(cx.listener(|page, checked: &bool, _, cx| page.set_newest_first(*checked, cx)))
                 .into_any_element(),
-            ui::icon_button("annotator-refresh", IconName::RefreshCw, "Refresh queue")
-                .disabled(busy)
-                .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
-                .into_any_element(),
-            ui::secondary_button("annotator-review", "Review saved", Some(IconName::ListChecks))
-                .disabled(busy)
-                .on_click(cx.listener(|page, _, _, cx| page.review_annotated(cx)))
-                .into_any_element(),
+            ui::secondary_button(
+                "annotator-review",
+                if self.is_reviewing { "Back to pending" } else { "Review saved" },
+                Some(IconName::ListChecks),
+            )
+            .disabled(busy)
+            .on_click(cx.listener(|page, _, _, cx| {
+                page.queue_options = false;
+                if page.is_reviewing { page.refresh(cx) } else { page.review_annotated(cx) }
+            }))
+            .into_any_element(),
             ui::secondary_button("annotator-import", "Import folder", Some(IconName::FolderPlus))
                 .disabled(busy)
                 .on_click(cx.listener(|page, _, _, cx| page.import_folders(cx)))
                 .into_any_element(),
         ];
-        let review_position = self.review_position();
-
-        let info = h_flex()
+        let index = self
+            .current
+            .as_ref()
+            .and_then(|current| self.pending.iter().position(|photo| photo.image_path == current.image_path));
+        let position = review::QueuePosition { index, count: self.pending.len(), busy: self.is_busy };
+        let header = review::header(
+            "Mark Corners",
+            format!(
+                "Card Finder · {}",
+                if self.use_model_suggestions { &self.extractor_version } else { "Suggestions off" }
+            ),
+            h_flex()
+                .child(library)
+                .child(review::options(self.queue_options).disabled(self.current.is_none()).on_click(cx.listener(
+                    |page, _, _, cx| {
+                        page.queue_options = !page.queue_options;
+                        cx.notify();
+                    },
+                )))
+                .child(review::refresh(busy).on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))),
+            window,
+        );
+        let help = "Start at the top left and click clockwise where the straight edges meet. Exclude sleeves. Click a detail to zoom.";
+        let caption = if self.is_reviewing {
+            Some(self.review_position())
+        } else {
+            index.is_none().then(|| self.queue_summary())
+        };
+        // Progress and warnings use the existing single-line footer, never space beside the crop.
+        let mut status = self.status.clone();
+        if self.has_photo() && !busy {
+            let detail = if self.is_suggesting || self.suggestion_is_warning {
+                Some(&self.suggestion_status)
+            } else if self.hide_preview && !self.geometry_is_valid {
+                Some(&self.geometry_status)
+            } else {
+                None
+            };
+            if let Some(detail) = detail {
+                status.push_str(" · ");
+                status.push_str(detail);
+            }
+        }
+        let bar = sync_ui::row()
             .flex_none()
-            .flex_wrap()
-            .gap_x(px(18.))
-            .gap_y(px(10.))
-            .py(px(10.))
-            .px(px(16.))
-            .rounded(px(10.))
-            .bg(theme::glass())
-            .border_1()
-            .border_color(theme::hairline())
-            .child(ui::file_name_link(
-                self.current_file_name.clone(),
-                self.current.as_ref().map(|photo| photo.image_path.clone()),
-            ))
-            .children(
-                self.current_card_name
-                    .clone()
-                    .map(|name| div().font_weight(FontWeight::SEMIBOLD).text_color(theme::lavender()).child(name)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(theme::MONO_FONT)
-                    .text_size(px(12.))
-                    .text_color(theme::text_dim())
-                    .child(
-                        std::path::Path::new(&self.current_relative_path)
-                            .parent()
-                            .map(|path| path.display().to_string())
-                            .unwrap_or_default(),
-                    ),
-            )
-            .when(!review_position.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::lavender())
-                        .child(review_position.clone()),
-                )
+            .h(px(30.))
+            .child(position.navigation(caption, Self::move_through_queue, cx))
+            .when_some(self.current_card_name.clone(), |el, name| el.child(ui::muted(name).truncate().min_w_0()))
+            .when(self.geometry_is_valid, |el| {
+                let tone = if self.suggestion_is_warning { ui::Tone::Warning } else { ui::Tone::Success };
+                el.child(ui::status_pill(tone, "4 corners"))
             })
-            .when(review_position.is_empty(), |el| {
-                el.child(ui::muted(self.queue_summary()).text_color(theme::violet()))
+            .child(ui::icon_button("corner-help", IconName::Info, help).small());
+        let stage = review::work()
+            .child(bar)
+            .child(review::desk().child(self.render_canvas(cx)))
+            .child(h_flex().justify_between().flex_none().children(self.render_toolbars(cx)))
+            .when(self.has_photo(), |el| {
+                el.child(
+                    ui::file_name_link(
+                        self.current_file_name.clone(),
+                        self.current.as_ref().map(|photo| photo.image_path.clone()),
+                    )
+                    .text_size(px(12.))
+                    .text_color(theme::text_muted())
+                    .overflow_hidden(),
+                )
             });
-
-        let stage = v_flex()
-            .gap(px(6.))
-            .relative()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .p(px(8.))
-            .rounded(px(14.))
-            .bg(theme::glass())
-            .border_1()
-            .border_color(theme::hairline())
-            .child(div().flex_1().min_h_0().child(self.render_canvas(cx)))
-            .child(h_flex().justify_between().flex_none().children(self.render_toolbars(cx)));
-
-        ui::page("annotator", false)
+        const SHORTCUTS: &str = "Enter   Save and continue     ·     S   Skip     ·     ← →   Browse\nN   No card     ·     C   Cut off     ·     R   Rotate\nCtrl+Z   Undo     ·     Delete   Clear     ·     E   Snap to edges\n+ / −   Zoom     ·     0   Reset zoom     ·     Right-drag   Pan";
+        review::page("annotator")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .child(ui::page_header(DISPLAY_NAME, DESCRIPTION, None, actions))
-            .child(
-                ui::muted(format!(
-                    "Corner extractor · {}",
-                    if self.use_model_suggestions { self.extractor_version.as_str() } else { "Suggestions off" }
+            .child(header)
+            .when(self.queue_options || !self.has_photo(), |el| el.child(review::toolbar().children(actions)))
+            .child(if self.has_photo() || self.is_loading_workspace {
+                review::workspace().child(stage).child(self.render_rail(window, cx))
+            } else {
+                review::workspace().items_center().justify_center().child(ui::empty_state(
+                    IconName::VectorSquare,
+                    if self.is_reviewing { "No saved annotations in this view" } else { "No corners pending" },
+                    Some(&self.status),
                 ))
-                .flex_none(),
-            )
-            .child(if self.is_loading_workspace { ui::muted("Loading photos and corner annotations…") } else { info })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(16.))
-                    .child(stage)
-                    .child(self.render_rail(_window, cx)),
-            )
-            .child(hint())
+            })
+            .child(review::footer(status, SHORTCUTS))
+            .when_some(self.preview.clone().filter(|_| self.preview_expanded), |el, preview| {
+                el.child(
+                    div()
+                        .id("expanded-straightened-card")
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .overflow_hidden()
+                        .occlude()
+                        .bg(theme::color_alpha(0x090610F5))
+                        .p(px(16.))
+                        .cursor_pointer()
+                        .child(straightened_card(preview).size_full())
+                        .child(
+                            h_flex()
+                                .absolute()
+                                .top(px(16.))
+                                .right(px(16.))
+                                .gap(px(6.))
+                                .child(ui::dim("Esc"))
+                                .child(ui::icon(IconName::X)),
+                        )
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            page.preview_expanded = false;
+                            cx.notify();
+                        })),
+                )
+            })
     }
-}
-
-fn hint() -> impl IntoElement {
-    h_flex().flex_none().flex_wrap().gap(px(14.)).children(["Drag to adjust", "Right-drag to pan", "Scroll to zoom", "Enter  Save & next", "S  Skip", "Ctrl+Z  Undo"].into_iter().map(|text|ui::dim(text).whitespace_nowrap()))
- .child(ui::secondary_button("corner-keys","All shortcuts",Some(IconName::Keyboard)).on_click(|_,_,cx|{
- drop(events::message(cx, "Corner shortcuts","Enter   Save and continue     ·     S   Skip     ·     ← →   Browse\nN   No card     ·     C   Cut off     ·     R   Rotate\nCtrl+Z   Undo     ·     Delete   Clear     ·     E   Snap to edges\n+ / −   Zoom     ·     0   Reset zoom     ·     Right-drag   Pan"));
- }))
 }
 
 /// A condition tag that ticks on and off (Mantine's outline Chip).

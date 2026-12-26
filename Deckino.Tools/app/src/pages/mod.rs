@@ -8,6 +8,7 @@ use gpui_kit::*;
 
 use crate::shell::PageEntry;
 
+mod annotation_ui;
 mod annotator;
 mod card_identification;
 pub(crate) mod dataset_sync;

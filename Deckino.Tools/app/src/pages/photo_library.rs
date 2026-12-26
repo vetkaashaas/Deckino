@@ -24,13 +24,26 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio_util::sync::CancellationToken;
 
+use super::{annotation_ui as desk, sync_ui};
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
 use crate::{events, images, rt, theme};
 
-const DESCRIPTION: &str = "Review photos and their annotations.";
 const PAGE_SIZE: usize = 60;
-const FILTERS: [&str; 6] = ["All", "Corners done", "Needs corners", "Needs card", "Needs set", "Unknown"];
+const FILTERS: [&str; 12] = [
+    "All",
+    "Needs corners",
+    "Needs card",
+    "Needs set",
+    "No card",
+    "Set reviewed",
+    "Corners done",
+    "Cut off",
+    "Unreadable",
+    "Set unclear",
+    "Proxy",
+    "Unknown",
+];
 #[derive(Default)]
 struct Review {
     step: &'static str,
@@ -96,7 +109,7 @@ fn review(
 const THUMBNAIL_CACHE: usize = 240;
 /// Thumbnails decoded at once (a photo decodes at up to 2048 px).
 const THUMBNAIL_LOADS: usize = 4;
-const TILE_WIDTH: f32 = 210.;
+const TILE_WIDTH: f32 = 150.;
 const TILE_GAP: f32 = 12.;
 
 pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> PageEntry {
@@ -107,7 +120,12 @@ pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> Page
         name: "Photo Library".into(),
         icon: IconName::Image,
         view: view.into(),
-        opened: Some(Rc::new(move |_, cx| opened.update(cx, |page, cx| page.refresh(cx)))),
+        opened: Some(Rc::new(move |window, cx| {
+            opened.update(cx, |page, cx| {
+                page.focus.focus(window, cx);
+                page.refresh(cx);
+            })
+        })),
         left: None,
     }
 }
@@ -118,6 +136,10 @@ struct PhotoLibraryPage {
     benchmark: bool,
     all_photos: Vec<CameraPhoto>,
     reviews: HashMap<PathBuf, Review>,
+    focus: FocusHandle,
+    inspected: Option<PathBuf>,
+    counts: HashMap<&'static str, usize>,
+    newest_first: bool,
     show_delete: bool,
     /// Keys (`selection_key`) of the ticked photos, across pages and filters.
     selected: HashSet<String>,
@@ -211,6 +233,10 @@ impl PhotoLibraryPage {
             page_items: Vec::new(),
             active_filter: "All",
             reviews: HashMap::new(),
+            focus: cx.focus_handle(),
+            inspected: None,
+            counts: Default::default(),
+            newest_first: true,
             show_delete: false,
             search,
             search_text: String::new(),
@@ -261,6 +287,7 @@ impl PhotoLibraryPage {
         self.current_page = 1;
         self.all_photos.clear();
         self.reviews.clear();
+        self.counts.clear();
         self.show_delete = false;
         self.rebuild_page(cx);
         self.refresh(cx);
@@ -398,7 +425,15 @@ impl PhotoLibraryPage {
 
     /// RefreshAsyncCore after the scan: the page stays where it was as far as it still exists.
     fn show_photos(&mut self, scan: LibraryScan, cx: &mut Context<Self>) {
-        let photos = scan.photos;
+        let mut photos = scan.photos;
+        deckino_core::camera_annotation_store::order_by_queue(&mut photos, self.newest_first);
+        self.counts.clear();
+        self.counts.insert("All", photos.len());
+        self.counts
+            .insert("Corners done", photos.iter().filter(|p| p.is_annotated && !p.has_invalid_annotation).count());
+        for review in scan.reviews.values() {
+            *self.counts.entry(review.step).or_default() += 1;
+        }
         self.reviews = scan.reviews;
         self.show_delete = false;
         // A photo replaced in place (a sync download, Keep remote) gets a new thumbnail: the C# URL carried its
@@ -799,6 +834,9 @@ impl PhotoLibraryPage {
         let start = (self.current_page - 1) * PAGE_SIZE;
         self.page_items =
             filtered[start..].iter().take(PAGE_SIZE).map(|&index| self.all_photos[index].clone()).collect();
+        if !self.page_items.iter().any(|p| Some(&p.image_path) == self.inspected.as_ref()) {
+            self.inspected = self.page_items.first().map(|p| p.image_path.clone());
+        }
         let next_page: Vec<PathBuf> = filtered
             .iter()
             .skip(self.current_page * PAGE_SIZE)
@@ -927,43 +965,250 @@ impl PhotoLibraryPage {
             .and_then(|r| r.printing.clone())
             .or_else(|| photo.capture_condition.clone().filter(|s| !s.trim().is_empty()))
             .unwrap_or_else(|| format!("{} × {}", photo.image_width, photo.image_height));
-        let caption = v_flex()
-            .gap(px(2.))
-            .child(ui::dim(detail.clone()).truncate().id(("photo-detail", index)).tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
+        let active = self.inspected.as_ref() == Some(&photo.image_path);
+        let path = photo.image_path.clone();
+        let icon = match review.map(|r| r.step) {
+            Some("Needs corners") => IconName::VectorSquare,
+            Some("Needs card") => IconName::Layers,
+            Some("Needs set") => IconName::LibraryBig,
+            Some("Set reviewed") => IconName::CircleCheck,
+            _ => IconName::Info,
+        };
+        let preview = path.clone();
+        let view = photo.clone();
+        v_flex()
+            .id(("photo", index))
+            .flex_1()
+            .min_w_0()
+            .flex_basis(px(TILE_WIDTH))
+            .gap(px(3.))
+            .rounded(px(11.))
+            .border_2()
+            .p(px(4.))
+            .cursor_pointer()
+            .border_color(if active { theme::violet() } else { transparent_black() })
+            .when(active, |el| el.bg(theme::tint_strong()))
+            .hover(|el| el.bg(theme::tint()))
+            .on_click(cx.listener(move |page, event: &ClickEvent, window, cx| {
+                page.inspected = Some(preview.clone());
+                if event.click_count() == 2 {
+                    page.view(view.clone(), window, cx);
+                }
+                cx.notify();
             }))
-            .child(ui::muted(status).text_color(tone))
-            .into_any_element();
-        let toggle_path = photo.image_path.clone();
-        ui::photo_tile(
-            ("photo", index),
-            thumbnail,
-            title,
-            checked,
-            false,
-            Some(caption),
-            cx.listener(move |page, _, _, cx| page.toggle_selected(&toggle_path, cx)),
-        )
-        .relative()
-        .group("photo-tile")
-        .child(
-            div()
-                .absolute()
-                .top(px(8.))
-                .right(px(8.))
-                .rounded_full()
-                .bg(theme::color_alpha(0x0B0610CC))
-                .opacity(0.)
-                .group_hover("photo-tile", |style| style.opacity(1.))
-                .child(ui::icon_button(("view", index), IconName::Maximize2, "View full size").on_click(cx.listener(
-                    move |page, _, window, cx| {
-                        // Viewing ticks nothing.
-                        cx.stop_propagation();
-                        page.view(photo.clone(), window, cx);
-                    },
-                ))),
-        )
-        .into_any_element()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(134.))
+                    .overflow_hidden()
+                    .rounded(px(8.))
+                    .bg(theme::surface())
+                    .when_some(thumbnail, |el, im| {
+                        el.child(img(im).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(6.))
+                            .top(px(6.))
+                            .rounded(px(6.))
+                            .bg(if checked { theme::purple() } else { theme::color_alpha(0x100B19C0) })
+                            .child(
+                                ui::icon_button(
+                                    ("tick", index),
+                                    if checked { IconName::SquareCheck } else { IconName::Square },
+                                    if checked { "Deselect" } else { "Select for bulk actions" },
+                                )
+                                .small()
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |page, _, _, cx| {
+                                    cx.stop_propagation();
+                                    page.toggle_selected(&path, cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .right(px(6.))
+                            .rounded_full()
+                            .bg(theme::background())
+                            .p(px(5.))
+                            .child(ui::icon(icon).small().text_color(tone)),
+                    ),
+            )
+            .child(sync_ui::heading(title, 13.).truncate())
+            .child(ui::dim(status).text_size(px(12.)).text_color(tone).truncate())
+            .child(ui::dim(detail).text_size(px(11.)).truncate())
+            .into_any_element()
+    }
+
+    fn inspect_adjacent(&mut self, offset: isize, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(index) = self.page_items.iter().position(|p| Some(&p.image_path) == self.inspected.as_ref()) else {
+            return;
+        };
+        let target = match index.checked_add_signed(offset) {
+            Some(i) if i < self.page_items.len() => i,
+            Some(_) if self.current_page < self.total_pages => {
+                self.go_to_page(self.current_page + 1, cx);
+                0
+            }
+            None if self.current_page > 1 => {
+                self.go_to_page(self.current_page - 1, cx);
+                self.page_items.len().saturating_sub(1)
+            }
+            _ => return,
+        };
+        if let Some(photo) = self.page_items.get(target) {
+            self.inspected = Some(photo.image_path.clone());
+            if self.viewing.is_some() {
+                self.viewing = Some(photo.clone());
+            }
+            self.scroll.scroll_to_item(target / self.columns(), ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn inspector(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let photo = self.page_items.iter().find(|p| Some(&p.image_path) == self.inspected.as_ref())?.clone();
+        let image = self.thumbnail(&photo.image_path, cx);
+        let review = self.reviews.get(&photo.image_path)?;
+        let step = review.step;
+        let corners = photo.is_annotated && !photo.has_invalid_annotation;
+        let card = corners && !matches!(step, "Cut off" | "No card" | "Unknown");
+        let set = card && matches!(step, "Needs set" | "Set reviewed" | "Set unclear" | "Proxy");
+        let next = if !card {
+            0
+        } else if !set {
+            1
+        } else {
+            2
+        };
+        let rows = [
+            ("annotator", "Mark Corners", true, corners),
+            ("cardIdentification", "Identify Card", card, set),
+            ("setAnnotation", "Identify Set", set, step == "Set reviewed"),
+        ];
+        let title = if !review.name.is_empty() { review.name.clone() } else { step.to_string() };
+        let open = |i: usize| {
+            let path = photo.image_path.clone();
+            let editor = rows[i].0;
+            let benchmark = self.benchmark;
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                events::AppEvents::global(cx).update(cx, |events, cx| {
+                    events.photo_request =
+                        Some(events::PhotoRequest { editor, path: path.clone(), benchmark, annotated: corners });
+                    cx.notify();
+                });
+            }
+        };
+        let preview = photo.clone();
+        let caption = photo.image_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let controls = sync_ui::row()
+            .flex_none()
+            .child(sync_ui::heading(title, 20.).min_w_0().flex_1().line_clamp(2))
+            .child(
+                ui::icon_button("previous-photo", IconName::ChevronLeft, "Previous photo")
+                    .small()
+                    .on_click(cx.listener(|p, _, _, cx| p.inspect_adjacent(-1, cx))),
+            )
+            .child(
+                ui::icon_button("next-photo", IconName::ChevronRight, "Next photo")
+                    .small()
+                    .on_click(cx.listener(|p, _, _, cx| p.inspect_adjacent(1, cx))),
+            )
+            .child(
+                ui::icon_button("enlarge-photo", IconName::Maximize2, "View full size")
+                    .small()
+                    .on_click(cx.listener(move |p, _, w, cx| p.view(preview.clone(), w, cx))),
+            );
+        let view = photo.clone();
+        let mut rail = desk::inspector(window)
+            .id("photo-inspector")
+            .overflow_y_scroll()
+            .child(controls)
+            .child(
+                ui::image_well(
+                    image,
+                    if self.loading.contains(&photo.image_path) { "Loading preview…" } else { "Preview unavailable" },
+                )
+                .id("inspect-preview")
+                .flex_1()
+                .min_h(px(85.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |p, _, w, cx| p.view(view.clone(), w, cx))),
+            )
+            .child(ui::file_name_link(caption, Some(photo.image_path.clone())).text_size(px(12.)).overflow_hidden())
+            .child(
+                ui::dim(format!(
+                    "{} × {}  ·  {}",
+                    photo.image_width,
+                    photo.image_height,
+                    photo.capture_condition.as_deref().unwrap_or(step)
+                ))
+                .truncate(),
+            )
+            .children(review.printing.clone().map(|label| desk::label(label).truncate()));
+        for (i, (_, label, enabled, done)) in rows.iter().copied().enumerate() {
+            if i > 0 && matches!(step, "No card" | "Cut off") {
+                break;
+            }
+            rail = rail.child(
+                sync_ui::row()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(theme::hairline())
+                    .pt(px(4.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                ui::icon(if done { IconName::CircleCheck } else { IconName::Circle })
+                                    .small()
+                                    .text_color(if done { theme::success() } else { theme::text_dim() }),
+                            )
+                            .child(desk::label(label)),
+                    )
+                    .child(
+                        sync_ui::link(
+                            ("review-step", i),
+                            if done {
+                                "Review"
+                            } else if enabled {
+                                "Open"
+                            } else {
+                                "Pending"
+                            },
+                            IconName::ChevronRight,
+                        )
+                        .small()
+                        .disabled(!enabled || self.busy || photo.has_invalid_annotation)
+                        .on_click(open(i)),
+                    ),
+            );
+        }
+        if photo.has_invalid_annotation {
+            rail = rail
+                .child(ui::dim("Invalid corners. Review the annotation before editing.").text_color(theme::warning()));
+        } else {
+            rail = rail.child(
+                ui::primary_button(
+                    "review-photo",
+                    if !card && corners { "Review corners" } else { rows[next].1 },
+                    Some(IconName::ArrowRight),
+                )
+                .h(px(42.))
+                .w_full()
+                .disabled(self.busy)
+                .on_click(open(next)),
+            );
+        }
+        Some(rail)
     }
 
     fn render_viewer(&self, photo: &CameraPhoto, cx: &mut Context<Self>) -> AnyElement {
@@ -995,7 +1240,7 @@ impl PhotoLibraryPage {
                             .when_some(
                                 self.reviews.get(&photo.image_path).filter(|r| !r.name.is_empty()),
                                 |el, review| {
-                                    el.child(ui::heading(review.name.clone(), 16.))
+                                    el.child(sync_ui::heading(review.name.clone(), 16.))
                                         .children(review.printing.clone().map(ui::muted))
                                 },
                             )
@@ -1031,7 +1276,7 @@ impl PhotoLibraryPage {
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
         ui::segmented(
-            [("Training photos", false), ("Benchmark", true)]
+            [("Training", false), ("Benchmark", true)]
                 .into_iter()
                 .map(|(label, benchmark)| {
                     (
@@ -1047,76 +1292,73 @@ impl PhotoLibraryPage {
     }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        ui::segmented(
-            FILTERS
-                .into_iter()
-                .map(|label| {
-                    (label, self.active_filter == label, cx.listener(move |page, _, _, cx| page.set_filter(label, cx)))
-                })
-                .collect(),
-        )
+        h_flex().flex_wrap().flex_none().gap(px(5.)).children(FILTERS.into_iter().enumerate().filter_map(
+            |(i, label)| {
+                let count = self.counts.get(label).copied().unwrap_or_default();
+                if count == 0 && i >= 6 && self.active_filter != label {
+                    return None;
+                }
+                let active = self.active_filter == label;
+                let name = if label == "Set reviewed" { "Complete" } else { label };
+                Some(
+                    h_flex()
+                        .id(("filter", i))
+                        .gap(px(4.))
+                        .px(px(9.))
+                        .py(px(5.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if active { theme::violet() } else { theme::accent_border() })
+                        .when(active, |el| el.bg(theme::tint_strong()).child(ui::icon(IconName::Check).xsmall()))
+                        .hover(|el| el.bg(theme::tint()))
+                        .text_size(px(12.))
+                        .child(format!("{name} · {}", n0(count)))
+                        .on_click(cx.listener(move |p, _, _, cx| p.set_filter(label, cx))),
+                )
+            },
+        ))
     }
 }
 
 impl Render for PhotoLibraryPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let header_actions = vec![
-            self.render_tabs(cx).into_any_element(),
-            ui::icon_button("open-photos-folder", IconName::FolderOpen, "Open photos folder")
-                .on_click(cx.listener(|page, _, _, _| page.open_photos_folder()))
-                .into_any_element(),
-            ui::run_button(
-                "refresh-library",
-                false,
-                IconName::RefreshCw,
-                "Refresh library",
-                self.busy,
-                true,
-                cx.listener(|page, _, _, cx| page.refresh(cx)),
-                |_, _, _| {},
-            ),
-        ];
-
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = desk::header(
+            "Photo Library",
+            format!("Camera uploads · {} photos", n0(self.all_photos.len())),
+            h_flex()
+                .child(self.render_tabs(cx))
+                .child(
+                    ui::secondary_button(
+                        "library-order",
+                        if self.newest_first { "Newest" } else { "Oldest" },
+                        Some(IconName::ArrowUpDown),
+                    )
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        page.newest_first = !page.newest_first;
+                        deckino_core::camera_annotation_store::order_by_queue(&mut page.all_photos, page.newest_first);
+                        page.go_to_page(1, cx);
+                    })),
+                )
+                .child(
+                    ui::icon_button("open-photos-folder", IconName::FolderOpen, "Open photos folder")
+                        .on_click(cx.listener(|page, _, _, _| page.open_photos_folder())),
+                )
+                .child(desk::refresh(self.busy).on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))),
+            window,
+        );
         let info = h_flex()
-            .flex_wrap()
             .flex_none()
-            .gap(px(18.))
-            .px(px(16.))
-            .py(px(10.))
-            .rounded(px(10.))
-            .bg(theme::glass())
-            .border_1()
-            .border_color(theme::hairline())
-            .child(self.render_filters(cx))
-            .when(self.active_filter == "Selected", |el| el.child(ui::muted("Selected photos only")))
+            .gap(px(8.))
+            .flex_wrap()
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(160.))
-                    .child(Input::new(&self.search).small().cleanable(true).prefix(ui::icon(IconName::Search).small())),
+                    .min_w(px(150.))
+                    .child(Input::new(&self.search).cleanable(true).prefix(ui::icon(IconName::Search).small())),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .max_w(px(340.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(theme::text_muted())
-                    .child(self.status.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .whitespace_nowrap()
-                    .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::lavender())
-                    .child(if self.matching_count == 1 {
-                        "1 match".to_owned()
-                    } else {
-                        format!("{} matches", n0(self.matching_count))
-                    }),
-            )
+            .when(self.active_filter == "Selected", |el| el.child(ui::muted("Selected only")))
             .when(self.total_pages > 1 && self.active_filter != "Selected", |el| {
                 el.child(
                     Button::new("select-page")
@@ -1334,12 +1576,42 @@ impl Render for PhotoLibraryPage {
             );
 
         let viewer = self.viewing.clone().map(|photo| self.render_viewer(&photo, cx));
-        ui::page("photo-library", false)
-            .relative()
-            .child(ui::page_header("Photo Library", DESCRIPTION, None, header_actions))
-            .child(info)
-            .child(grid)
-            .child(footer)
+        let inspector = self.inspector(window, cx);
+        let heading = self.status.clone();
+        desk::page("photo-library")
+            .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|p, _: &MouseDownEvent, w, cx| {
+                if p.viewing.is_none() {
+                    p.focus.focus(w, cx)
+                }
+            }))
+            .on_key_down(cx.listener(|page, event: &KeyDownEvent, w, cx| {
+                if page.search.read(cx).focus_handle(cx).is_focused(w) {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "left" => page.inspect_adjacent(-1, cx),
+                    "right" => page.inspect_adjacent(1, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(header)
+            .child(
+                desk::workspace()
+                    .child(desk::work().child(info).child(self.render_filters(cx)).child(grid))
+                    .children(inspector),
+            )
+            .child(
+                sync_ui::footer().mx(px(22.)).py(px(7.)).child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(ui::dim(format!("{} matches  ·  {}", n0(self.matching_count), heading)).truncate())
+                        .child(footer),
+                ),
+            )
             .children(viewer)
     }
 }

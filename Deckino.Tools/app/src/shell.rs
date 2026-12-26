@@ -66,6 +66,10 @@ impl Shell {
                 {
                     shell.open(index, window, cx);
                 }
+                let editor = events.read(cx).photo_request.as_ref().map(|request| request.editor);
+                if let Some(index) = editor.and_then(|key| shell.pages.iter().position(|page| page.key == key)) {
+                    shell.open(index, window, cx);
+                }
                 let toasts = events.update(cx, |events, _| std::mem::take(&mut events.toasts));
                 for (message, tone) in toasts {
                     let note = match tone {

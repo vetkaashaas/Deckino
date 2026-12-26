@@ -31,6 +31,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use tokio_util::sync::CancellationToken;
 
+use super::{annotation_ui as review, sync_ui};
 use crate::pages::card_identification::recognition_badge;
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName};
@@ -55,7 +56,17 @@ pub fn entry(services: Arc<Services>, window: &mut Window, cx: &mut App) -> Page
             opened.update(cx, |page, cx| {
                 page.visible = true;
                 page.focus.focus(window, cx);
-                if page.queue.is_empty() {
+                if let Some(request) = review::requested(cx, page.is_busy) {
+                    page.scoring_cancel.cancel();
+                    page.queue.clear();
+                    page.skipped.clear();
+                    page.show(None, cx);
+                    page.queue_options = false;
+                    page.benchmark = request.benchmark;
+                    page.shown = Shown::ToDo;
+                    page.requested = Some(request.path);
+                    page.refresh(cx);
+                } else if page.queue.is_empty() {
                     page.refresh(cx);
                 } else {
                     page.reload_model(cx);
@@ -168,12 +179,13 @@ impl OcrRead {
 }
 
 struct QueueItem {
+    card_name: String,
     photo: CameraPhoto,
     identity: CardIdentity,
     corners: Vec<NormalizedPoint>,
     /// The card's width in the photo (px): CardGeometryService::card_width.
     card_width: f64,
-    /// The printings sharing the labelled printing's artwork, newest first; at least two.
+    /// Printings sharing the labelled artwork, newest first. Direct library review can also open a unique one.
     candidates: Arc<[CataloguePrinting]>,
 }
 
@@ -196,7 +208,10 @@ struct SetAnnotationPage {
     search: Entity<InputState>,
     _search_subscription: Subscription,
     reset_search: bool,
-    detail: usize,
+    candidate_scroll: ScrollHandle,
+    reveal_pick: bool,
+    requested: Option<PathBuf>,
+    queue_options: bool,
     crop_width: f32,
     services: Arc<Services>,
     focus: FocusHandle,
@@ -243,8 +258,9 @@ impl SetAnnotationPage {
     fn new(services: Arc<Services>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter by set, code or number").clean_on_escape());
-        let subscription = cx.subscribe_in(&search, window, |_, _, event: &InputEvent, _, cx| {
+        let subscription = cx.subscribe_in(&search, window, |page, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::Change) {
+                page.reveal_pick = true;
                 cx.notify();
             }
         });
@@ -252,7 +268,10 @@ impl SetAnnotationPage {
             search,
             _search_subscription: subscription,
             reset_search: false,
-            detail: 0,
+            candidate_scroll: ScrollHandle::new(),
+            reveal_pick: true,
+            requested: None,
+            queue_options: false,
             crop_width: CROP_WIDTH,
             services,
             focus: cx.focus_handle(),
@@ -296,10 +315,12 @@ impl SetAnnotationPage {
         }
         self.is_busy = true;
         self.status = "Loading the identified photos…".into();
+        let requested = self.requested.take();
         cx.notify();
         let services = self.services.clone();
         let (benchmark, shown) = (self.benchmark, self.shown);
-        let scan = rt::spawn(async move { scan(&services, benchmark, shown).await });
+        let target = requested.clone();
+        let scan = rt::spawn(async move { scan(&services, benchmark, shown, target).await });
         cx.spawn(async move |this, cx| {
             let result = scan.await;
             let _ = this.update(cx, |page, cx| {
@@ -310,7 +331,20 @@ impl SetAnnotationPage {
                         page.queue = scan.queue.into_iter().map(Rc::new).collect();
                         page.sort();
                         let first = page.queue.iter().find(|item| !page.skipped.contains(&item.photo.image_path));
-                        page.show(first.or(page.queue.first()).cloned(), cx);
+                        let next = if let Some(path) = requested {
+                            let found = page.queue.iter().find(|q| q.photo.image_path == path);
+                            if found.is_none() {
+                                events::toast(
+                                    cx,
+                                    "No set choice is available for this photo. Check the saved corners and artwork.",
+                                    ui::Tone::Neutral,
+                                );
+                            }
+                            found
+                        } else {
+                            first.or(page.queue.first())
+                        };
+                        page.show(next.cloned(), cx);
                         let mut notes = vec![match page.shown {
                             Shown::Saved if page.queue.len() == 1 => "1 saved photo to check again".to_owned(),
                             Shown::Saved => format!("{} saved photos to check again", n0(page.queue.len())),
@@ -530,6 +564,7 @@ impl SetAnnotationPage {
         self.scores_from_ocr = false;
         self.picked_by_hand = false;
         self.reset_search = true;
+        self.reveal_pick = true;
         self.current = item.clone();
         let Some(item) = item else {
             self.selected = None;
@@ -730,6 +765,7 @@ impl SetAnnotationPage {
                 .find(|candidate| candidate.printing_id.eq_ignore_ascii_case(&pick))
                 .map(|candidate| candidate.printing_id.clone());
         }
+        self.reveal_pick = !self.picked_by_hand;
         self.suggestion_note = note;
     }
 
@@ -927,6 +963,7 @@ impl SetAnnotationPage {
                 };
                 let id = printing.printing_id.clone();
                 self.pick(id, cx);
+                self.reveal_pick = true;
             }
             _ => return,
         }
@@ -937,13 +974,7 @@ impl SetAnnotationPage {
         self.confidences.iter().find(|(id, _)| id.eq_ignore_ascii_case(&printing.printing_id)).map(|(_, score)| *score)
     }
 
-    fn candidate_tile(
-        &self,
-        index: usize,
-        printing: &CataloguePrinting,
-        compact: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn candidate_tile(&self, index: usize, printing: &CataloguePrinting, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.selected.as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&printing.printing_id));
         let confidence = self.score_for(printing);
         let saved = self.current.as_ref().and_then(|item| item.identity.printing_id.as_deref());
@@ -951,93 +982,77 @@ impl SetAnnotationPage {
         // The pick saved earlier (Re-check saved, All): to compare with what the model suggests now.
         let reviewed = saved && self.current.as_ref().is_some_and(|item| item.identity.printing_reviewed_utc.is_some());
         let id = printing.printing_id.clone();
-        v_flex()
+        let score = match confidence {
+            Some(value) if (CONFIDENT - 0.005..CONFIDENT).contains(&value) => "<90%".to_owned(),
+            Some(value) => format!("{:.0}%", value * 100.),
+            None => String::new(),
+        };
+        let label = format!("{} #{}", printing.set_code.to_uppercase(), printing.collector_number);
+        h_flex()
             .id(("set-candidate", index))
-            .w(px(if compact { 142. } else { 168. }))
-            .gap(px(4.))
-            .p(px(4.))
-            .rounded(px(10.))
-            .border_2()
+            .w_full()
+            .flex_none()
+            .gap(px(10.))
+            .p(px(8.))
+            .rounded(px(9.))
+            .border_1()
             .cursor_pointer()
             .map(|el| {
                 if selected {
                     el.border_color(theme::violet()).bg(theme::tint_strong())
                 } else {
-                    el.border_color(transparent_black()).hover(|el| el.bg(theme::color_alpha(0xFFFFFF0F)))
+                    el.border_color(transparent_black()).hover(|style| style.bg(theme::glass()))
                 }
             })
             .on_click(cx.listener(move |page, _, _, cx| page.pick(id.clone(), cx)))
             .child(
-                ui::image_well(printing.art_path.clone().map(ImageSource::from), &printing.set_code.to_uppercase())
-                    .h(px(if compact { 180. } else { 224. }))
-                    .when(reviewed, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(8.))
-                                .left(px(8.))
-                                .child(ui::status_pill(ui::Tone::Success, "Saved")),
-                        )
-                    }),
-            )
-            // Scryfall's set symbol, big: printings of one artwork often differ only there.
-            .child(
-                h_flex()
-                    .h(px(if compact { 48. } else { 72. }))
+                div()
+                    .size(px(42.))
+                    .rounded(px(7.))
+                    .flex_none()
+                    .bg(theme::surface())
+                    .flex()
                     .justify_center()
                     .items_center()
-                    .rounded(px(10.))
-                    .bg(theme::color_alpha(0x00000059))
                     .map(|el| match &printing.symbol_path {
                         Some(path) => el.child(
                             svg()
                                 .external_path(path.to_string_lossy().into_owned())
-                                .size(px(if compact { 36. } else { 56. }))
+                                .size(px(31.))
                                 .text_color(theme::text()),
                         ),
-                        None => el.child(ui::dim("Symbol missing")),
+                        None => el.child(ui::dim(printing.set_code.to_uppercase()).text_size(px(11.))),
                     }),
             )
             .child(
-                div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .child(printing.set_name.clone().unwrap_or_else(|| printing.set_code.to_uppercase())),
-            )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .gap(px(6.))
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
                     .child(
-                        div().font_family(theme::MONO_FONT).text_size(px(11.)).text_color(theme::text_muted()).child(
-                            format!(
-                                "{}{} · #{}",
-                                if index < 9 { format!("{} · ", index + 1) } else { String::new() },
-                                printing.set_code.to_uppercase(),
-                                printing.collector_number
-                            ),
-                        ),
+                        h_flex()
+                            .gap(px(6.))
+                            .child(sync_ui::heading(label, 14.))
+                            .when(reviewed, |el| el.child(ui::dim("Saved").text_color(theme::success()))),
                     )
-                    .child(div().text_size(px(11.)).text_color(theme::text_dim()).child(match confidence {
-                        Some(confidence) if (CONFIDENT - 0.005..CONFIDENT).contains(&confidence) => {
-                            format!("<{:.0}%", CONFIDENT * 100.)
-                        }
-                        Some(confidence) => format!("{:.0}%", confidence * 100.),
-                        None if saved => "saved".into(),
-                        None => String::new(),
-                    })),
+                    .child(ui::dim(printing.set_name.clone().unwrap_or_default()).text_size(px(12.)).line_clamp(2)),
             )
+            .when(selected, |el| el.child(ui::icon(IconName::CircleCheck).text_color(theme::success())))
+            .when(!score.is_empty(), |el| el.child(review::label(score).text_color(theme::lavender())))
+            .when(index < 9, |el| el.child(ui::dim((index + 1).to_string())))
             .into_any_element()
     }
 }
 
 /// The identified photos with drawn corners, each with the printings that share its artwork. Photos whose artwork has
 /// one printing get it saved straight away (under the workspace lease, like every label save).
-async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result<Scan> {
+async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown, target: Option<PathBuf>) -> Result<Scan> {
     let lookup = services.card_catalogue_lookup.clone();
     let store = services.photo_store(benchmark).clone();
-    let (photos, groups) = tokio::task::spawn_blocking(move || -> Result<_> {
+    // Include the specific saved choice requested from the library without pulling every reviewed
+    // printing back into the pending queue.
+    let requested = target.clone();
+    let (photos, groups, names) = tokio::task::spawn_blocking(move || -> Result<_> {
         if !lookup.has_all_printings()? {
             bail!("Every paper printing isn't on this PC yet: run Scryfall Sync first.");
         }
@@ -1054,18 +1069,21 @@ async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result
                 Shown::All => true,
                 Shown::Saved => done,
             };
-            (labelled && wanted).then_some(identity)
+            (labelled && (wanted || requested.as_deref() == Some(path))).then_some(identity)
         })?;
         // A valid annotation without corners means "No card" or "Cut off". Only missing or invalid
         // annotations should still count as needing corners.
         photos.retain(|item| !item.photo.is_annotated || item.corners.is_some());
         let groups = lookup.shared_art_printings(photos.iter().filter_map(|item| item.label.printing_id.as_deref()))?;
-        Ok((photos, groups))
+        let labels: Vec<_> =
+            photos.iter().map(|p| (p.label.oracle_id.clone().unwrap_or_default().to_ascii_lowercase(), None)).collect();
+        let names = lookup.photo_labels(&labels)?;
+        Ok((photos, groups, names))
     })
     .await??;
 
     let (mut queue, mut single, mut not_ready, mut unknown_printing) = (Vec::new(), Vec::new(), 0, 0);
-    for item in photos {
+    for (item, (card_name, _)) in photos.into_iter().zip(names) {
         let (photo, identity) = (item.photo, item.label);
         let Some(printing_id) = identity.printing_id.as_ref() else {
             not_ready += 1;
@@ -1078,13 +1096,20 @@ async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result
             continue;
         }
         match (candidates.len(), item.corners) {
-            (1, _) if identity.printing_reviewed_utc.is_none() => {
+            (1, _)
+                if target.is_none()
+                    && identity.printing_reviewed_utc.is_none()
+                    && identity.printing_proxy_utc.is_none()
+                    && identity.printing_unreadable_utc.is_none() =>
+            {
                 single.push((photo, identity, candidates[0].printing_id.clone()))
             }
-            (1, _) => {}
+            // A direct review opens even a unique printing, without labelling unrelated photos.
+            (1, _) if target.as_ref() != Some(&photo.image_path) => {}
             (_, Some(corners)) => {
                 let card_width = CardGeometryService::card_width(photo.image_width, photo.image_height, &corners);
                 queue.push(QueueItem {
+                    card_name,
                     photo,
                     identity,
                     corners: corners.to_vec(),
@@ -1114,6 +1139,8 @@ async fn scan(services: &Arc<Services>, benchmark: bool, shown: Shown) -> Result
                 current.oracle_id == identity.oracle_id
                     && current.printing_id == identity.printing_id
                     && current.printing_reviewed_utc.is_none()
+                    && current.printing_proxy_utc.is_none()
+                    && current.printing_unreadable_utc.is_none()
             }) else {
                 continue;
             };
@@ -1137,8 +1164,14 @@ impl Render for SetAnnotationPage {
         if std::mem::take(&mut self.reset_search) {
             self.search.update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let compact = window.viewport_size().height < px(800.) || window.viewport_size().width < px(1250.);
-        let width = if compact { 210. } else { CROP_WIDTH };
+        let viewport = window.viewport_size();
+        let sidebar = if viewport.width < px(1100.) { 66. } else { 218. };
+        let rail = if viewport.width < px(1250.) { 316. } else { 378. };
+        let available_width = (viewport.width.as_f32() - sidebar - rail - 108.) / 2.;
+        let usable_height = viewport.height.as_f32() - if self.queue_options { 92. } else { 0. };
+        let details_width = available_width.min(usable_height * 0.55).min(650.);
+        let reserved = 286. + details_height(details_width);
+        let width = available_width.min((usable_height - reserved) * CROP_WIDTH / CROP_HEIGHT).clamp(100., 480.);
         if self.crop_width != width {
             let scale = width / self.crop_width;
             self.zoom_offset = point(self.zoom_offset.x * scale, self.zoom_offset.y * scale);
@@ -1196,68 +1229,29 @@ impl Render for SetAnnotationPage {
         )
         .mr(px(8.))
         .into_any_element();
-        let refresh = ui::icon_button("set-refresh", IconName::RefreshCw, "Refresh queue")
-            .disabled(self.is_busy)
-            .on_click(cx.listener(|page, _, _, cx| page.refresh(cx)))
-            .into_any_element();
         // Back out with To do or All.
         let recheck = ui::secondary_button("set-recheck", "Review saved", Some(IconName::ListChecks))
             .disabled(self.is_busy || shown == Shown::Saved)
             .on_click(cx.listener(move |page, _, _, cx| page.set_library(benchmark, Shown::Saved, cx)))
             .into_any_element();
-        let header = ui::page_header(
-            DISPLAY_NAME,
-            if compact { "" } else { "Single-printing artwork is saved automatically." },
-            None,
-            vec![library, done, order, refresh, recheck],
-        );
-
-        let current = self.current.clone();
-        let info = h_flex()
-            .flex_none()
-            .flex_wrap()
-            .gap_x(px(14.))
-            .gap_y(px(4.))
-            .py(px(8.))
-            .px(px(12.))
-            .rounded(px(10.))
-            .bg(theme::glass())
-            .border_1()
-            .border_color(theme::hairline())
-            .child(ui::file_name_link(
-                current.as_ref().map_or_else(
-                    || if self.is_busy { "Loading photos…".into() } else { "No photos to annotate".into() },
-                    |item| {
-                        item.photo
-                            .image_path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default()
+        let header = review::header(
+            "Identify Set",
+            format!("Set Identifier · {}", self.model.as_deref().unwrap_or("No local model")),
+            h_flex()
+                .child(library)
+                .child(review::options(self.queue_options).disabled(self.current.is_none()).on_click(cx.listener(
+                    |p, _, _, cx| {
+                        p.queue_options = !p.queue_options;
+                        cx.notify();
                     },
-                ),
-                current.as_ref().map(|item| item.photo.image_path.clone()),
-            ))
-            // How the card was found: OCR and the artwork model name the card, never its printing.
-            .when_some(current.as_ref(), |el, item| {
-                let identity = &item.identity;
-                let title = identity
-                    .title_text
-                    .as_deref()
-                    .filter(|_| identity.recognition_method.as_deref().is_some_and(|method| method.starts_with("ocr")))
-                    .map(|text| format!("title \"{text}\""));
-                let corrected =
-                    (identity.status == CardIdentityStatus::CORRECTED).then(|| "card corrected by hand".to_string());
-                let notes = [title, corrected].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-                el.child(recognition_badge(Some(identity))).when(!notes.is_empty(), |el| el.child(ui::dim(notes)))
-            })
-            .child(ui::muted(self.status.clone()).flex_1().min_w(px(255.)).whitespace_normal())
-            .when(!compact, |el| {
-                el.when_some(current.as_ref(), |el, item| {
-                    el.child(ui::dim(format!("Card {:.0} px wide", item.card_width)))
-                })
-            })
-            .child(ui::dim(self.suggestion_note.clone()).max_w(px(320.)).whitespace_normal());
-
+                )))
+                .child(review::refresh(self.is_busy).on_click(cx.listener(|p, _, _, cx| p.refresh(cx)))),
+            window,
+        );
+        let options = review::toolbar().child(done).child(order).child(recheck);
+        let current = self.current.clone();
+        let index = current.as_ref().and_then(|item| self.queue.iter().position(|q| Rc::ptr_eq(q, item)));
+        let position = review::QueuePosition { index, count: self.queue.len(), busy: self.is_busy };
         let bounds = self.crop_bounds.clone();
         let (zoom, offset) = (self.zoom, self.zoom_offset);
         let crop = ui::image_well(
@@ -1294,16 +1288,14 @@ impl Render for SetAnnotationPage {
         .on_mouse_up_out(MouseButton::Right, cx.listener(|page, _: &MouseUpEvent, _, _| page.pan_from = None))
         .when(self.zoom > 1., |el| el.cursor(CursorStyle::OpenHand));
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let tiles: Vec<AnyElement> = current
-            .as_ref()
-            .map(|item| {
-                matching_printings(item, &query)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, printing)| self.candidate_tile(index, printing, compact, cx))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let matches = current.as_ref().map(|item| matching_printings(item, &query)).unwrap_or_default();
+        if std::mem::take(&mut self.reveal_pick) {
+            let position = matches
+                .iter()
+                .position(|p| self.selected.as_ref().is_some_and(|id| p.printing_id.eq_ignore_ascii_case(id)));
+            self.candidate_scroll.scroll_to_item(position.unwrap_or_default());
+        }
+        let tiles: Vec<_> = matches.into_iter().enumerate().map(|(i, p)| self.candidate_tile(i, p, cx)).collect();
         let selected = current.as_ref().and_then(|item| {
             item.candidates
                 .iter()
@@ -1312,173 +1304,182 @@ impl Render for SetAnnotationPage {
         let name = selected
             .map(|p| format!("{} #{}", p.set_code.to_uppercase(), p.collector_number))
             .unwrap_or_else(|| "printing".to_owned());
-        let actions = h_flex()
-            .flex_wrap()
+        let suggest = {
+            let page = cx.entity().downgrade();
+            let current_choice = self.suggest_by;
+            ui::secondary_button("set-suggest-by", current_choice.label(), Some(IconName::Sparkles))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    [SuggestBy::Capture, SuggestBy::Model, SuggestBy::Ocr].into_iter().fold(menu, |menu, choice| {
+                        let page = page.clone();
+                        menu.item(PopupMenuItem::new(choice.label()).checked(choice == current_choice).on_click(
+                            move |_, _, cx| {
+                                let _ = page.update(cx, |page, cx| page.set_suggest_by(choice, cx));
+                            },
+                        ))
+                    })
+                })
+        };
+        let actions = v_flex()
             .flex_none()
             .gap(px(8.))
             .child(
                 ui::primary_button("set-save", format!("Save {name}"), Some(IconName::Check))
+                    .h(px(42.))
+                    .w_full()
                     .tooltip("Enter")
                     .disabled(self.is_busy || !selected.is_some_and(|p| matches_printing(p, &query)))
-                    .on_click(cx.listener(|page, _, _, cx| page.save(cx))),
+                    .on_click(cx.listener(|p, _, _, cx| p.save(cx))),
             )
-            .child(
-                ui::secondary_button("set-cant-tell", "Can't tell", Some(IconName::EyeOff))
-                    .tooltip("X: blur or glare hides the set. The photo leaves the queue and isn't trained on.")
-                    .disabled(self.is_busy || current.is_none())
-                    .on_click(cx.listener(|page, _, _, cx| page.cant_tell(cx))),
-            )
-            .child(
-                ui::secondary_button("set-proxy", "Proxy", Some(IconName::Printer))
-                    .tooltip("P: not a real printing. The photo leaves the queue and isn't trained on.")
-                    .disabled(self.is_busy || current.is_none())
-                    .on_click(cx.listener(|page, _, _, cx| page.proxy(cx))),
-            )
-            .child(
-                ui::secondary_button("set-previous", "Previous", Some(IconName::ChevronLeft))
-                    .disabled(current.is_none())
-                    .on_click(cx.listener(|page, _, _, cx| page.move_by(-1, cx))),
-            )
-            .child(
-                ui::secondary_button("set-skip", "Skip", Some(IconName::ChevronRight))
-                    .disabled(current.is_none())
-                    .on_click(cx.listener(|page, _, _, cx| page.move_by(1, cx))),
-            )
-            .child({
-                let page = cx.entity().downgrade();
-                let current_choice = self.suggest_by;
-                ui::secondary_button("set-suggest-by", current_choice.label(), Some(IconName::Sparkles))
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        [SuggestBy::Capture, SuggestBy::Model, SuggestBy::Ocr].into_iter().fold(menu, |menu, choice| {
-                            let page = page.clone();
-                            menu.item(PopupMenuItem::new(choice.label()).checked(choice == current_choice).on_click(
-                                move |_, _, cx| {
-                                    let _ = page.update(cx, |page, cx| page.set_suggest_by(choice, cx));
-                                },
-                            ))
-                        })
-                    })
-            });
-        // The buttons stay put; only the printings scroll.
-        let tabs = ui::segmented(
-            ["Full card", "Symbol", "Collector number"]
-                .into_iter()
-                .enumerate()
-                .map(|(i, label)| {
-                    (
-                        label,
-                        self.detail == i,
-                        cx.listener(move |p, _, _, cx| {
-                            p.detail = i;
-                            cx.notify();
-                        }),
-                    )
-                })
-                .collect(),
-        );
-        let comparison = h_flex()
-            .gap(px(12.))
-            .flex_none()
-            .child(detail_crop("Photo", self.crop.clone().map(ImageSource::Render), self.detail, !self.crop_failed))
-            .child(detail_crop(
-                &name,
-                selected.and_then(|p| p.art_path.clone()).map(ImageSource::from),
-                self.detail,
-                false,
-            ));
-        let matches = tiles.len();
-        let hint = if matches == 0 {
-            "No printings match. Clear the filter or try another set code.".into()
-        } else if selected.is_some_and(|p| !matches_printing(p, &query)) {
-            "Selected printing is hidden. Choose a visible printing to save.".into()
-        } else {
-            format!(
-                "{matches} {}  ·  1–9 select  ·  Enter save  ·  X can’t tell  ·  P proxy  ·  Left / Right to move",
-                if matches == 1 { "match" } else { "matches" }
-            )
-        };
-        let candidates = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .min_h_0()
-            .gap(px(8.))
-            .child(actions)
             .child(
                 h_flex()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(tabs)
-                    .child(div().flex_1().min_w(px(154.)).child(Input::new(&self.search).cleanable(true))),
-            )
-            .when_some(selected, |el, printing| {
-                let caption = match self.score_for(printing) {
-                    Some(score) if self.scores_from_ocr => format!("OCR match {:.1}%", score * 100.),
-                    Some(score) if score < CONFIDENT && score * 100. >= CONFIDENT * 100. - 0.005 => {
-                        "Model confidence <90%".to_owned()
-                    }
-                    Some(score) => format!("Model confidence {:.2}%", score * 100.),
-                    None => "No score".to_owned(),
-                };
-                el.child(
-                    h_flex()
-                        .flex_none()
-                        .gap(px(8.))
-                        .child(
-                            ui::muted(format!(
-                                "Selected · {} · {name}",
-                                printing.set_name.as_deref().unwrap_or("Unknown set")
-                            ))
+                    .gap(px(6.))
+                    .child(
+                        ui::secondary_button("set-skip", "Skip", None)
                             .flex_1()
-                            .min_w_0()
-                            .text_color(theme::text()),
-                        )
-                        .child(ui::dim(caption).flex_none()),
-                )
-            })
-            .when(self.detail != 0, |el| el.child(comparison))
-            .child(ui::dim(hint))
-            .child(
-                div()
-                    .id(("set-candidates", self.generation as usize))
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(h_flex().flex_wrap().items_start().gap(px(8.)).children(tiles)),
+                            .disabled(self.is_busy || current.is_none())
+                            .on_click(cx.listener(|p, _, _, cx| p.move_by(1, cx))),
+                    )
+                    .child(
+                        ui::secondary_button("set-cant-tell", "Can’t tell", None)
+                            .flex_1()
+                            .tooltip("X · Exclude an unreadable printing from set training")
+                            .disabled(self.is_busy || current.is_none())
+                            .on_click(cx.listener(|p, _, _, cx| p.cant_tell(cx))),
+                    )
+                    .child(
+                        ui::secondary_button("set-proxy", "Proxy", None)
+                            .flex_1()
+                            .tooltip("P · Exclude a proxy from set training")
+                            .disabled(self.is_busy || current.is_none())
+                            .on_click(cx.listener(|p, _, _, cx| p.proxy(cx))),
+                    ),
             );
-
-        ui::page("set-annotation", false)
+        let hint = if tiles.is_empty() {
+            Some("No matching printings. Try another set code.")
+        } else if selected.is_some_and(|p| !matches_printing(p, &query)) {
+            Some("Select a visible printing to save.")
+        } else {
+            None
+        };
+        let mut body = review::workspace();
+        if let Some(item) = current.as_ref() {
+            let title = if item.card_name.is_empty() { "Printings" } else { &item.card_name };
+            let file = item.photo.image_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let bar = sync_ui::row().flex_none().child(position.navigation(None, Self::move_by, cx));
+            let reference = selected.and_then(|p| p.art_path.clone()).map(ImageSource::from);
+            let section = |label: String, card: AnyElement, source: Option<ImageSource>, loading| {
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(review::label(label))
+                    .child(v_flex().flex_1().min_h_0().items_center().justify_center().child(card))
+                    .child(printing_details(source, loading, details_width))
+            };
+            let desk = review::desk()
+                .p(px(8.))
+                .child(section(
+                    "Camera crop".into(),
+                    crop.into_any_element(),
+                    self.crop.clone().map(ImageSource::Render),
+                    !self.crop_failed,
+                ))
+                .child(section(
+                    format!("Reference · {name}"),
+                    ui::image_well(reference.clone(), "Reference unavailable")
+                        .w(px(width))
+                        .h(px(height))
+                        .flex_none()
+                        .into_any_element(),
+                    reference,
+                    false,
+                ));
+            let photo_info = format!(
+                "{} px wide · Scroll to zoom · Right-drag to pan{}{}",
+                item.card_width.round(),
+                if item.identity.status == CardIdentityStatus::CORRECTED { " · Card corrected by hand" } else { "" },
+                item.identity.title_text.as_ref().map(|text| format!(" · Title read as {text}")).unwrap_or_default()
+            );
+            let stage = review::work().child(bar).child(desk).child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(7.))
+                    .child(
+                        ui::file_name_link(file, Some(item.photo.image_path.clone()))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_size(px(12.)),
+                    )
+                    .child(ui::icon_button("photo-info", IconName::Info, photo_info)),
+            );
+            let rail = review::inspector(window)
+                .child(
+                    sync_ui::row()
+                        .flex_none()
+                        .child(sync_ui::heading(title.to_owned(), 20.).flex_1().min_w_0().line_clamp(2))
+                        .child(ui::dim(format!(
+                            "{} printing{}",
+                            item.candidates.len(),
+                            if item.candidates.len() == 1 { "" } else { "s" }
+                        ))),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .flex_none()
+                        .flex_wrap()
+                        .child(suggest)
+                        .child(recognition_badge(Some(&item.identity))),
+                )
+                .when_some(selected.and_then(|p| self.score_for(p)), |el, score| {
+                    el.child(ui::dim(if self.scores_from_ocr {
+                        format!("OCR match {:.1}%", score * 100.)
+                    } else if (CONFIDENT - 0.00005..CONFIDENT).contains(&score) {
+                        "Model confidence <90%".to_string()
+                    } else {
+                        format!("Model confidence {:.2}%", score * 100.)
+                    }))
+                })
+                .child(ui::dim(self.suggestion_note.clone()).text_size(px(12.)).line_clamp(2))
+                .child(Input::new(&self.search).cleanable(true).prefix(ui::icon(IconName::Search)))
+                .children(hint.map(|text| ui::dim(text).text_color(theme::warning())))
+                .child(
+                    v_flex()
+                        .id(("set-candidates", self.generation as usize))
+                        .track_scroll(&self.candidate_scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .gap(px(5.))
+                        .children(tiles),
+                )
+                .child(actions);
+            body = body.child(stage).child(rail);
+        } else {
+            body = body.justify_center().items_center().child(ui::empty_state(
+                IconName::LibraryBig,
+                if self.is_busy {
+                    "Loading the queue…"
+                } else if shown == Shown::Saved {
+                    "No saved choices in this view"
+                } else {
+                    "No choices pending"
+                },
+                Some(&self.status),
+            ));
+        }
+        const SHORTCUTS: &str = "1–9   Choose printing     ·     Enter   Save & next     ·     ← →   Browse\nX   Can’t tell     ·     P   Proxy     ·     Scroll to zoom     ·     Right-drag to pan";
+        review::page("set-annotation")
             .track_focus(&self.focus)
             .capture_any_mouse_down(cx.listener(|p, _: &MouseDownEvent, window, cx| p.focus.focus(window, cx)))
             .on_key_down(cx.listener(Self::on_key_down))
             .child(header)
-            .when(current.is_some(), |el| el.child(info))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .gap(px(16.))
-                    .when(current.is_some(), |el| {
-                        el.child(v_flex().gap(px(6.)).child(crop).child(ui::dim("Scroll to zoom · Right-drag to pan")))
-                    })
-                    .when(current.is_none(), |el| {
-                        let el = el.justify_center();
-                        el.child(ui::empty_state(
-                            IconName::LibraryBig,
-                            if self.is_busy {
-                                "Loading the queue…"
-                            } else if shown == Shown::Saved {
-                                "No saved choices in this view"
-                            } else {
-                                "No choices pending"
-                            },
-                            Some(&self.status),
-                        ))
-                    })
-                    .when(current.is_some(), |el| el.child(candidates)),
-            )
+            .when(self.queue_options || current.is_none(), |el| el.child(options))
+            .child(body)
+            .child(review::footer(self.status.clone(), SHORTCUTS))
     }
 }
 
@@ -1497,33 +1498,64 @@ fn matches_printing(p: &CataloguePrinting, query: &str) -> bool {
     query.split_whitespace().all(|word| label.contains(word.trim_start_matches('#')))
 }
 
-/// Both views use the same normalized region. Full-card zoom stays independent.
-fn detail_crop(label: &str, source: Option<ImageSource>, detail: usize, loading: bool) -> Div {
-    let (x, y) = if detail == 1 { (0.87, 0.575) } else { (0.20, 0.938) };
-    let w = 600.;
-    let h = w * CROP_HEIGHT / CROP_WIDTH;
-    let left = if detail == 1 { x * w - 80. } else { 0. };
-    let top = y * h - 40.;
-    v_flex().flex_1().min_w_0().items_center().gap(px(4.)).child(ui::dim(label.to_owned())).child(
-        div()
+// Pixel coordinates on the 630 × 880 rectified card. Both columns use the same regions
+// independently of the main photo's zoom and pan.
+const DETAIL_GAP: f32 = 8.;
+const DETAIL_CAPTION: f32 = 20.;
+const COLLECTOR_HEIGHT: f32 = 84.;
+
+fn details_height(width: f32) -> f32 {
+    let tile = (width - 2. * DETAIL_GAP) / 3.;
+    tile * 0.625
+        + width * COLLECTOR_HEIGHT / CardGeometryService::PREVIEW_WIDTH as f32
+        + 2. * DETAIL_CAPTION
+        + DETAIL_GAP
+}
+
+fn printing_details(source: Option<ImageSource>, loading: bool, width: f32) -> Div {
+    let card_width = CardGeometryService::PREVIEW_WIDTH as f32;
+    let card_height = CardGeometryService::PREVIEW_HEIGHT as f32;
+    let tile = (width - 2. * DETAIL_GAP) / 3.;
+    let region = |label, x: f32, y: f32, w: f32, h: f32, display_width: f32| {
+        let scale = display_width / w;
+        let well = div()
             .relative()
-            .w_full()
-            .max_w(if detail == 1 { px(158.) } else { px(280.) })
-            .h(px(80.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(display_width))
+            .h(px(h * scale))
             .rounded(px(6.))
             .overflow_hidden()
-            .bg(theme::surface())
-            .map(|well| match source {
-                Some(image) => well.child(
-                    img(image)
-                        .absolute()
-                        .w(px(w))
-                        .h(px(h))
-                        .left(px(-left))
-                        .top(px(-top))
-                        .object_fit(ObjectFit::Contain),
-                ),
-                None => well.child(ui::dim(if loading { "Preparing card…" } else { "Image unavailable" })),
-            }),
-    )
+            .bg(theme::surface());
+        let well = match source.as_ref() {
+            Some(image) => well.child(
+                img(image.clone())
+                    .absolute()
+                    .left(px(-x * scale))
+                    .top(px(-y * scale))
+                    .w(px(card_width * scale))
+                    .h(px(card_height * scale))
+                    .object_fit(ObjectFit::Fill),
+            ),
+            None => well.child(ui::dim(if loading { "Loading…" } else { "Unavailable" }).text_size(px(11.))),
+        };
+        v_flex()
+            .flex_none()
+            .items_center()
+            .child(review::label(label).h(px(DETAIL_CAPTION)).text_size(px(11.)))
+            .child(well)
+    };
+    v_flex()
+        .flex_none()
+        .w(px(width))
+        .gap(px(DETAIL_GAP))
+        .child(
+            h_flex()
+                .gap(px(DETAIL_GAP))
+                .child(region("Set symbol", 486., 470., 144., 90., tile))
+                .child(region("Upper promo", 438., 74., 176., 110., tile))
+                .child(region("Lower promo", 422., 367., 192., 120., tile)),
+        )
+        .child(region("Collector no.", 0., card_height - COLLECTOR_HEIGHT, card_width, COLLECTOR_HEIGHT, width))
 }

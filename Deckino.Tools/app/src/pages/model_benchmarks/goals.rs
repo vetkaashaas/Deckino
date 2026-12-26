@@ -11,30 +11,30 @@ fn notes<const N: usize>(items: [(Metric, String); N]) -> Div {
         .children(items.into_iter().map(|(metric, text)| metric.beside(ui::muted(text))))
 }
 
-struct Goal {
-    label: Metric,
-    detail: String,
-    value: Option<f64>,
-    target: f64,
-    lower: bool,
-    count: bool,
+pub(super) struct Goal {
+    pub(super) label: Metric,
+    pub(super) detail: String,
+    pub(super) value: Option<f64>,
+    pub(super) sample: Option<(usize, usize)>,
+    pub(super) needed: Option<usize>,
+    pub(super) target: f64,
+    pub(super) lower: bool,
+    pub(super) count: bool,
 }
-pub(super) fn columns(compare: bool) -> Div {
+fn columns() -> Div {
     h_flex()
         .flex_none()
         .gap(px(10.))
         .child(ui::dim("Measure").flex_1())
-        .when(compare, |el| el.child(ui::dim("A · Reference").w(px(105.))))
-        .child(ui::muted(if compare { "B · Selected" } else { "Result" }).w(px(108.)))
-        .when(compare, |el| el.child(ui::dim("Change").w(px(106.))))
+        .child(ui::muted("Result").w(px(108.)))
         .child(ui::dim("Goal").w(px(82.)))
         .child(hints::GAP.beside(ui::dim("Gap to goal")).w(px(172.)))
 }
 fn table(title: &str, sub: &str) -> Div {
-    ui::section(Some(title), Some(sub), vec![]).child(columns(false))
+    ui::section(Some(title), Some(sub), vec![]).child(columns())
 }
 impl Goal {
-    fn render(&self, reference: Option<&Goal>) -> Div {
+    fn render(&self) -> Div {
         let display = |value: Option<f64>| match value {
             None => "—".to_owned(),
             Some(v) if self.count => n0(v as usize),
@@ -65,12 +65,7 @@ impl Goal {
             .border_b_1()
             .border_color(theme::hairline())
             .child(v_flex().flex_1().min_w_0().child(self.label.heading()).child(ui::dim(self.detail.clone())))
-            .when_some(reference, |el, a| el.child(ui::muted(display(a.value)).w(px(105.))))
             .child(ui::heading(display(self.value), 16.).w(px(108.)))
-            .when_some(reference, |el, a| {
-                let change = self.value.zip(a.value).map(|(b, a)| b - a);
-                el.child(change_cell(change, direction, self.count).w(px(106.)))
-            })
             .child(ui::muted(target).w(px(82.)))
             .child(v_flex().w(px(172.)).gap(px(5.)).child(ui::muted(gap).text_color(tone)).when_some(
                 delta.filter(|_| !self.count && !self.lower),
@@ -90,25 +85,13 @@ impl Goal {
             ))
     }
 }
-pub(super) fn change_cell(change: Option<f64>, direction: f64, count: bool) -> Div {
-    let Some(d) = change else { return ui::dim("—") };
-    if d.abs() < 1e-10 {
-        return ui::dim("No change");
-    }
-    let text = if count {
-        format!("{d:+.0}")
-    } else if d.abs() < 0.01 {
-        format!("{}<0.01 pts", if d < 0. { "−" } else { "+" })
-    } else {
-        format!("{d:+.2} pts")
-    };
-    ui::muted(text).text_color(if d * direction > 0. { theme::success() } else { theme::danger() })
-}
 fn rate(label: Metric, detail: &str, fraction: Option<f64>, goal: f64, lower: bool) -> Goal {
     Goal {
         label,
         detail: detail.to_owned(),
         value: fraction.filter(|f| (0.0..=1.0).contains(f)).map(|f| f * 100.),
+        sample: None,
+        needed: None,
         target: goal,
         lower,
         count: false,
@@ -129,55 +112,24 @@ fn ratio(label: Metric, detail: &str, num: usize, den: usize, goal: f64, lower: 
             if lower { "fewer" } else { "more" }
         ));
     }
-    rate(label, &desc, (den > 0).then(|| num as f64 / den as f64), goal, lower)
+    let mut metric = rate(label, &desc, (den > 0).then(|| num as f64 / den as f64), goal, lower);
+    metric.sample = Some((num, den));
+    metric.needed = Some(shortfall);
+    metric
 }
 fn errors(label: Metric, count: usize, total: usize, limit: usize) -> Goal {
     Goal {
         label,
         detail: format!("Across {} observations", n0(total)),
         value: (total > 0).then_some(count as f64),
+        sample: Some((count, total)),
+        needed: Some(count.saturating_sub(limit)),
         target: limit as f64,
         lower: true,
         count: true,
     }
 }
-fn stamp(value: Option<&str>) -> String {
-    value
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&chrono::Utc).format("%d %b %Y · %H:%M UTC").to_string())
-        .unwrap_or_else(|| "Date unavailable".into())
-}
-pub(super) fn camera(score: &BenchmarkScore, reference: Option<&BenchmarkScore>, kind: usize) -> Div {
-    let Some((values, notes)) = camera_values(score, kind) else {
-        return ui::muted("This score has incomplete camera results. Refresh the benchmark before comparing.")
-            .text_color(theme::warning());
-    };
-    let a = reference.and_then(|a| camera_values(a, kind));
-    let panel = ui::section(
-        Some("Camera benchmark  ·  Proposed goals"),
-        Some(&format!(
-            "{}  ·  {} cards, {} empty frames  ·  {} unlabelled",
-            stamp(score.scored_utc.as_deref()),
-            n0(score.counts.cards),
-            n0(score.rows.len() - score.counts.cards),
-            n0(score.counts.unlabelled)
-        )),
-        vec![],
-    );
-    let mut panel =
-        panel.children(values.iter().enumerate().map(|(i, v)| v.render(a.as_ref().map(|(goals, _)| &goals[i]))));
-    if let Some((_, prior)) = a {
-        panel = panel
-            .child(ui::dim("B · Selected").mt(px(10.)))
-            .child(notes)
-            .child(ui::dim("A · Reference").mt(px(10.)))
-            .child(prior.id("reference-notes"));
-    } else {
-        panel = panel.child(notes);
-    }
-    panel
-}
-fn camera_values(score: &BenchmarkScore, kind: usize) -> Option<(Vec<Goal>, Div)> {
+pub(super) fn camera(score: &BenchmarkScore, kind: usize) -> Option<Vec<Goal>> {
     let rows = &score.rows;
     if rows.len() != score.counts.photos || rows.iter().filter(|r| r.card_present).count() != score.counts.cards {
         return None;
@@ -189,23 +141,10 @@ fn camera_values(score: &BenchmarkScore, kind: usize) -> Option<(Vec<Goal>, Div)
     let false_finds = rows.iter().filter(|r| !r.card_present && r.extractor.found).count();
     Some(match kind {
         EXTRACTOR => {
-            let error = notes([
-                (hints::MEDIAN, format!("Median corner error  ·  {}", corner_error(score.summary.corner_error_median))),
-                (
-                    hints::CAPPED,
-                    format!(
-                        "Capped mean  ·  {} (misses count as 10%)",
-                        corner_error(score.summary.corner_error_capped_mean)
-                    ),
-                ),
-            ]);
-            (
-                vec![
-                    ratio(hints::FOUND, "Real cards located", found, n, 98., false),
-                    ratio(hints::FALSE_FINDS, "Empty frames treated as cards", false_finds, negatives, 1., true),
-                ],
-                error,
-            )
+            vec![
+                ratio(hints::FOUND, "Real cards located", found, n, 98., false),
+                ratio(hints::FALSE_FINDS, "Empty frames treated as cards", false_finds, negatives, 1., true),
+            ]
         }
         ARTWORK => {
             let art = cards.filter_map(|r| r.artwork.as_ref());
@@ -246,41 +185,17 @@ fn camera_values(score: &BenchmarkScore, kind: usize) -> Option<(Vec<Goal>, Div)
                     rate(hints::ART_COVERAGE, "Photos receiving a match", coverage, 95., false),
                 ]);
             }
-            let gap = margin(summary.artwork_margin_mean);
-            (
-                values,
-                hints::ART_MARGIN
-                    .beside(ui::dim(format!("Mean advantage over the best wrong match  ·  {gap}")))
-                    .mt(px(6.)),
-            )
+            values
         }
         _ => {
             let outcome = |s: &str| cards.clone().filter(|r| r.end_to_end.outcome == s).count();
             let rejected = rows.iter().filter(|r| !r.card_present && r.is_right()).count();
-            let missed = cards.clone().filter(|r| !r.extractor.found && r.end_to_end.outcome == "none").count();
-            let unnamed = cards.clone().filter(|r| r.extractor.found && r.end_to_end.outcome == "none").count();
-            let overall = notes([
-                (
-                    hints::OVERALL,
-                    format!(
-                        "Overall {} of {} correct including empty frames",
-                        n0(rows.iter().filter(|r| r.is_right()).count()),
-                        n0(rows.len())
-                    ),
-                ),
-                (hints::MISSED, format!("{} missed", n0(missed))),
-                (hints::UNNAMED, format!("{} found without a name", n0(unnamed))),
-                (hints::OCR, format!("{} OCR rescues", n0(score.summary.ocr_rescues))),
-            ]);
-            (
-                vec![
-                    ratio(hints::CARD_NAME, "All card photos", outcome("right"), n, 98., false),
-                    errors(hints::WRONG_NAMES, outcome("wrong"), n, 0),
-                    ratio(hints::NO_NAME, "Missed or unanswered", outcome("none"), n, 2., true),
-                    ratio(hints::REJECTIONS, "Empty frames left alone", rejected, negatives, 99., false),
-                ],
-                v_flex().child(overall).child(ui::dim("Set choice is evaluated separately.")),
-            )
+            vec![
+                ratio(hints::CARD_NAME, "All card photos", outcome("right"), n, 98., false),
+                errors(hints::WRONG_NAMES, outcome("wrong"), n, 0),
+                ratio(hints::NO_NAME, "Missed or unanswered", outcome("none"), n, 2., true),
+                ratio(hints::REJECTIONS, "Empty frames left alone", rejected, negatives, 99., false),
+            ]
         }
     })
 }
@@ -295,23 +210,20 @@ pub(super) struct SetRates {
     small: Option<(usize, usize)>,
 }
 impl SetRates {
-    fn render(self, title: &str, sub: &str, reference: Option<Self>, replay: bool) -> Div {
+    fn render(self, title: &str, sub: &str) -> Div {
         let values = self.goals();
-        let previous = reference.map(Self::goals);
-        ui::section(Some(title), Some(sub), vec![])
-            .when(replay, |el| el.child(columns(false)))
-            .children(values.iter().enumerate().map(|(i, g)| g.render(previous.as_ref().map(|p| &p[i]))))
-            .child(
-                h_flex()
-                    .mt(px(10.))
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .child(
-                        hints::DECLINED
-                            .beside(ui::dim(format!("{} declined", n0(self.total.saturating_sub(self.answered))))),
-                    )
-                    .child(ui::dim("Aim for zero confident errors  ·  A clean sample does not prove 99% reliability")),
-            )
+
+        ui::section(Some(title), Some(sub), vec![]).child(columns()).children(values.iter().map(Goal::render)).child(
+            h_flex()
+                .mt(px(10.))
+                .gap(px(8.))
+                .flex_wrap()
+                .child(
+                    hints::DECLINED
+                        .beside(ui::dim(format!("{} declined", n0(self.total.saturating_sub(self.answered))))),
+                )
+                .child(ui::dim("Aim for zero confident errors  ·  A clean sample does not prove 99% reliability")),
+        )
     }
     fn goals(self) -> [Goal; 6] {
         let first = |label, description, counts| match counts {
@@ -366,32 +278,10 @@ pub(super) fn set_rates(score: &SetBenchmarkScore) -> Option<SetRates> {
     };
     Some(rates)
 }
-pub(super) fn sets(score: &SetBenchmarkScore, reference: Option<&SetBenchmarkScore>) -> Div {
-    let Some(rates) = set_rates(score) else {
-        return ui::muted("Incomplete set results. Rescore this sample to see goals.").text_color(theme::warning());
-    };
-    let s = &score.summary;
-    rates
-        .render(
-            "Toolbox development  ·  Set goals",
-            &format!(
-                "{}  ·  {} multi-set photos  ·  90% cutoff  ·  Gaps in percentage points",
-                stamp(score.scored_utc.as_deref()),
-                n0(s.multi_set_photos)
-            ),
-            reference.and_then(set_rates),
-            false,
-        )
-        .child(
-            hints::EXACT
-                .beside(ui::muted(format!(
-                    "Exact first printing  ·  {} of {} correct, including {} photos with only one possible set",
-                    n0(score.rows.iter().filter(|r| r.correct).count()),
-                    n0(score.counts.photos),
-                    n0(score.counts.photos.saturating_sub(s.multi_set_photos))
-                )))
-                .mt(px(8.)),
-        )
+pub(super) fn sets(score: &SetBenchmarkScore) -> Option<Vec<Goal>> {
+    let mut metrics = set_rates(score)?.goals().into_iter().collect::<Vec<_>>();
+    metrics.pop(); // The final tray choice is recorded only in a replay.
+    Some(metrics)
 }
 
 pub(super) enum Report {
@@ -476,8 +366,6 @@ pub(super) fn render(report: &Report) -> Div {
             let mut panel = (*rates).render(
                 if *locked { "Expo replay  ·  Locked final" } else { "Expo replay  ·  Development" },
                 &format!("{source}  ·  {version}  ·  {} multi-set photos  ·  Historical replay only", rates.total),
-                None,
-                true,
             );
             if let Some((total, first, tray)) = exact {
                 let exact = format!(
@@ -511,7 +399,7 @@ pub(super) fn render(report: &Report) -> Div {
             (hints::OUTLINE, "valid_predicted_quadrilateral_rate", 99., false),
             (hints::WARP, "accepted_warp_success", 97., false),
         ] {
-            panel = panel.child(rate(label, "Test split", metrics[key].as_f64(), target, lower).render(None))
+            panel = panel.child(rate(label, "Test split", metrics[key].as_f64(), target, lower).render())
         }
         let gate = |v: &Value| match v.as_bool() {
             Some(true) => "met",
@@ -544,8 +432,7 @@ pub(super) fn render(report: &Report) -> Div {
             (hints::ART_COVERAGE, "coverage"),
         ] {
             if let Some(goal) = v["targets"][key].as_f64() {
-                panel =
-                    panel.child(rate(label, "Test queries", v["test"][key].as_f64(), goal * 100., false).render(None))
+                panel = panel.child(rate(label, "Test queries", v["test"][key].as_f64(), goal * 100., false).render())
             }
         }
         if let Some((name, fraction)) = v["groups"]
@@ -556,7 +443,7 @@ pub(super) fn render(report: &Report) -> Div {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             && let Some(goal) = v["targets"]["subgroup_top1"].as_f64()
         {
-            panel = panel.child(rate(hints::WEAKEST, name, Some(fraction), goal * 100., false).render(None))
+            panel = panel.child(rate(hints::WEAKEST, name, Some(fraction), goal * 100., false).render())
         }
         panel
     }

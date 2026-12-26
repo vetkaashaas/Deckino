@@ -243,7 +243,7 @@ pub(super) const SESSIONS: Metric = metric(
 );
 pub(super) const PAIRED: Metric = metric(
     "Comparing the same photos",
-    "A fix means B got a photo right that A missed. A regression means the reverse. More fixes than \
+    "A fix means the selected run got a photo right that the previous run missed. A regression means the reverse. More fixes than \
         regressions is encouraging. An inconclusive result means this sample doesn’t clearly favour either version.",
 );
 pub(super) const GAP: Metric = metric(

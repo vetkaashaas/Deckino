@@ -1,0 +1,381 @@
+use super::*;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
+use history::date;
+
+pub(super) fn score(value: f64, count: bool, precise: bool) -> String {
+    if count {
+        n0(value as usize)
+    } else if precise {
+        format!("{value:.3}%")
+    } else if value > 99.9 && value < 100. {
+        format!("{value:.4}%")
+    } else {
+        format!("{value:.2}%")
+    }
+}
+
+impl ModelBenchmarksPage {
+    pub(super) fn delta(&self, i: usize, k: usize) -> Div {
+        let run = &self.runs[i];
+        let Some((value, old)) = run.value(k).zip(self.previous(i).and_then(|p| p.value(k))) else {
+            return ui::dim("N/A");
+        };
+        let d = value - old;
+        if d.abs() < 1e-9 {
+            return ui::dim("–");
+        }
+        let lower = run.goals.get(k).map_or(self.tab == EXTRACTOR, |g| g.lower);
+        let count = run.goals.get(k).is_some_and(|g| g.count);
+        let amount = if count {
+            n0(d.abs() as usize)
+        } else if self.tab == EXTRACTOR && k >= 2 {
+            if d.abs() < 0.0005 { "<0.001 pp".into() } else { format!("{:.3} pp", d.abs()) }
+        } else if d.abs() < 0.005 {
+            "<0.01 pp".to_owned()
+        } else {
+            format!("{:.2} pp", d.abs())
+        };
+        ui::muted(format!("{} {amount}", if d < 0. { "↓" } else { "↑" })).text_color(if lower == (d < 0.) {
+            theme::success()
+        } else {
+            theme::danger()
+        })
+    }
+    pub(super) fn graph(&self, index: usize, compact: bool, cx: &mut Context<Self>) -> Div {
+        let run = &self.runs[index];
+        let k = self.metric;
+        let metrics = self.metrics();
+        let selected = if self.selected.is_some() { "Selected" } else { "Latest scored" };
+        let stamp = format!("{selected}  ·  {} UTC", date(run.version(self.pipeline_group), false));
+        let mode = ui::segmented(
+            ["Trend", "Breakdown"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    (
+                        label,
+                        self.breakdown == (i == 1),
+                        cx.listener(move |page, _, _, cx| {
+                            page.breakdown = i == 1;
+                            cx.notify()
+                        }),
+                    )
+                })
+                .collect(),
+        );
+        let panel = ui::section(None, None, vec![])
+            .gap(px(7.))
+            .py(px(if compact { 9. } else { 14. }))
+            .bg(theme::color(0x1E112D));
+        let height = if compact { 116. } else { 165. };
+        if self.breakdown {
+            let (title, detail, bars) = self.distribution(run);
+            return panel
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(v_flex().child(ui::heading(title, 18.)).child(ui::dim(detail)))
+                        .child(mode),
+                )
+                .child(histogram(&bars, height))
+                .child(ui::dim(stamp));
+        }
+        let weak = cx.entity().downgrade();
+        let picker = ui::secondary_button("metric", metrics[k], Some(IconName::ChartLine))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                metrics.iter().enumerate().fold(menu, |menu, (i, label)| {
+                    let weak = weak.clone();
+                    menu.item(PopupMenuItem::new(*label).checked(i == k).on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |page, cx| {
+                            page.metric = i;
+                            cx.notify()
+                        });
+                    }))
+                })
+            });
+        let goal = run.goals.get(k);
+        let count = goal.is_some_and(|g| g.count);
+        let sample = goal.and_then(|g| g.sample).or_else(|| {
+            run.set.as_ref().filter(|_| k == 5).map(|s| (s.rows.iter().filter(|r| r.correct).count(), s.rows.len()))
+        });
+        let caption = sample.map(|(n, total)| {
+            let unit = match (self.tab, k) {
+                (EXTRACTOR, 1) | (PIPELINE, 3) => "empty frames",
+                (ARTWORK, 2) | (SET, 2 | 3) => "answers",
+                (SET, 5) => "printing examples",
+                _ => "cards",
+            };
+            format!("{} / {} {unit}", n0(n), n0(total))
+        });
+        let headline = run
+            .value(k)
+            .map(|v| score(v, count, self.tab == EXTRACTOR && k >= 2))
+            .unwrap_or_else(|| "Not recorded".into());
+        let value = h_flex()
+            .gap(px(12.))
+            .child(ui::heading(headline, if compact { 30. } else { 39. }))
+            .child(self.delta(index, k).font_weight(FontWeight::SEMIBOLD))
+            .children(caption.map(ui::dim));
+        panel
+            .child(h_flex().justify_between().child(picker).child(mode))
+            .child(value)
+            .child(self.trend(index, height, count, goal.map(|g| g.target), cx))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .pt(px(5.))
+                    .border_t_1()
+                    .border_color(theme::hairline())
+                    .child(ui::dim(stamp))
+                    .child(match goal {
+                        Some(g) => ui::dim(format!("– –  Goal {}", g.target_label())).text_color(theme::success()),
+                        None => ui::dim(if self.tab == EXTRACTOR { "Lower is better" } else { "Higher is better" }),
+                    }),
+            )
+    }
+    fn trend(&self, selected: usize, height: f32, count: bool, target: Option<f64>, cx: &mut Context<Self>) -> Div {
+        let values = self.runs.iter().map(|r| r.value(self.metric)).collect::<Vec<_>>();
+        if values.iter().all(Option::is_none) {
+            return ui::dim("No results recorded for this metric.").py(px(24.));
+        }
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for v in values.iter().flatten().copied().chain(target) {
+            lo = lo.min(v);
+            hi = hi.max(v)
+        }
+        let step = [0.05, 0.1, 0.25, 0.5, 1., 2., 2.5, 5., 10., 15., 20., 25., 50., 100.]
+            .into_iter()
+            .find(|s| *s >= (hi - lo) / 4. && (!count || *s >= 1.))
+            .unwrap_or(((hi - lo) / 4.).ceil().max(1.));
+        lo = ((lo / step - 0.05).floor() * step).max(0.);
+        hi = ((hi / step + 0.05).ceil() * step).max(lo + 2. * step);
+        if !count {
+            hi = hi.min(100.);
+            lo = lo.min(hi - 2. * step).max(0.)
+        }
+        let y = |v: f64| ((hi - v) / (hi - lo)) as f32;
+        let n = values.len();
+        let x = |i: usize| if n == 1 { 0.5 } else { i as f32 / (n - 1) as f32 };
+        let mut points = Vec::with_capacity(n);
+        for (i, value) in values.iter().enumerate() {
+            if i > 0 && !self.runs[i].comparable {
+                points.push(None);
+            }
+            points.push(value.map(|v| (x(i), y(v))));
+        }
+        let ticks = ((hi - lo) / step).round() as usize;
+        let goal_y = target.map(y);
+        let plot = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let at = |x: f32, y: f32| {
+                    point(bounds.origin.x + bounds.size.width * x, bounds.origin.y + bounds.size.height * y)
+                };
+                for i in 0..=ticks {
+                    let yy = i as f32 / ticks as f32;
+                    line(window, &[at(0., yy), at(1., yy)], 1., theme::hairline(), false);
+                }
+                if let Some(yy) = goal_y {
+                    line(window, &[at(0., yy), at(1., yy)], 1.4, theme::success().opacity(0.82), true)
+                }
+                // Leave gaps at missing runs and between different benchmark samples.
+                for chunk in points.split(Option::is_none) {
+                    if chunk.len() < 2 {
+                        continue;
+                    }
+                    let mut path: Vec<_> = chunk.iter().flatten().map(|&(x, y)| at(x, y)).collect();
+                    let bottom = at(0., 1.).y;
+                    path.push(point(path.last().unwrap().x, bottom));
+                    path.push(point(path[0].x, bottom));
+                    let mut area = PathBuilder::fill();
+                    area.add_polygon(&path, true);
+                    if let Ok(p) = area.build() {
+                        window.paint_path(
+                            p,
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(theme::violet().opacity(0.31), 0.),
+                                linear_color_stop(theme::purple().opacity(0.025), 1.),
+                            ),
+                        )
+                    }
+                    line(window, &path[..path.len() - 2], 2.5, theme::violet(), false);
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let mut grid =
+            div().relative().h(px(height)).flex_none().ml(px(58.)).mr(px(28.)).mt(px(12.)).mb(px(24.)).child(plot);
+        for i in 0..=ticks {
+            let v = lo + step * i as f64;
+            let label = format!("{:.2}", v);
+            let label = label.trim_end_matches('0').trim_end_matches('.');
+            grid = grid.child(
+                ui::dim(format!("{label}{}", if count { "" } else { "%" }))
+                    .absolute()
+                    .text_size(px(11.))
+                    .text_right()
+                    .top(relative(y(v)))
+                    .mt(px(-8.))
+                    .left(px(-60.))
+                    .w(px(50.)),
+            );
+        }
+        let marks = n.min(7);
+        for j in 0..marks {
+            let i = if marks == 1 { 0 } else { (j * (n - 1) + (marks - 1) / 2) / (marks - 1) };
+            grid = grid.child(
+                ui::dim(date(self.runs[i].version(self.pipeline_group), true))
+                    .absolute()
+                    .text_size(px(11.))
+                    .truncate()
+                    .top(px(height + 6.))
+                    .left(relative(x(i)))
+                    .ml(px(-31.))
+                    .w(px(62.))
+                    .text_center(),
+            );
+        }
+        for (i, value) in values.iter().enumerate() {
+            let Some(v) = *value else { continue };
+            let tip = format!(
+                "{} UTC · {}",
+                date(self.runs[i].version(self.pipeline_group), false),
+                score(v, count, self.tab == EXTRACTOR && self.metric >= 2)
+            );
+            let focus = i == selected;
+            grid = grid.child(
+                div()
+                    .id(("point", i))
+                    .absolute()
+                    .left(relative(x(i)))
+                    .top(relative(y(v)))
+                    .ml(px(-11.))
+                    .mt(px(-11.))
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .when(focus, |el| el.bg(theme::violet().opacity(0.24)))
+                    .hover(|s| s.bg(theme::violet().opacity(0.32)))
+                    .cursor_pointer()
+                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    .on_click(cx.listener(move |p, _, _, cx| p.select_run(i, true, cx)))
+                    .child(
+                        div()
+                            .size(px(if focus { 12. } else { 9. }))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(theme::violet())
+                            .bg(if focus { theme::text() } else { theme::surface() }),
+                    ),
+            );
+        }
+        grid
+    }
+    fn distribution(&self, r: &Run) -> (&'static str, &'static str, Vec<(&'static str, usize, usize)>) {
+        if let Some(s) = &r.set {
+            let mut groups = vec![("2 printings", 0, 0), ("3–4 printings", 0, 0), ("5+ printings", 0, 0)];
+            for row in s.rows.iter().filter(|r| r.task.as_deref() == Some("multi_set")) {
+                let i = match row.candidates {
+                    Some(2) => 0,
+                    Some(3 | 4) => 1,
+                    Some(5..) => 2,
+                    _ => continue,
+                };
+                groups[i].2 += 1;
+                groups[i].1 += usize::from(row.confidence.is_some_and(|v| v >= 0.9));
+            }
+            return ("Automatic answers", "Share of multi-set photos by number of possible printings", groups);
+        }
+        let Some(s) = &r.camera else { return ("Unavailable", "No score", vec![]) };
+        let cards = s.rows.iter().filter(|r| r.card_present);
+        match self.tab {
+            EXTRACTOR => {
+                let mut bins = [0; 7];
+                for row in cards {
+                    let index = if !row.extractor.found {
+                        6
+                    } else if let Some(v) = row.extractor.corner_error {
+                        [0.0025, 0.005, 0.0075, 0.01, 0.02].partition_point(|&t| v >= t)
+                    } else {
+                        continue;
+                    };
+                    bins[index] += 1
+                }
+                (
+                    "Corner error",
+                    "Cards by distance from the marked corners, as a percent of the diagonal",
+                    counts(["<0.25", "0.25–0.5", "0.5–0.75", "0.75–1", "1–2", "≥2", "Missed"], bins),
+                )
+            }
+            ARTWORK => {
+                let mut bins = [0; 8];
+                for v in cards.filter_map(|r| r.artwork.as_ref()?.margin) {
+                    bins[[0., 0.1, 0.2, 0.3, 0.4, 0.5, 0.6].partition_point(|&t| v >= t)] += 1;
+                }
+                (
+                    "Recognition margin",
+                    "Cards by lead over the strongest wrong match",
+                    counts(["<0", "0–0.1", "0.1–0.2", "0.2–0.3", "0.3–0.4", "0.4–0.5", "0.5–0.6", "≥0.6"], bins),
+                )
+            }
+            _ => {
+                let mut bins = [0; 5];
+                for row in cards {
+                    let i = match (row.end_to_end.outcome.as_str(), row.end_to_end.method.as_deref()) {
+                        ("wrong", _) => 3,
+                        ("none", _) => 2,
+                        ("right", Some("embeddings")) => 0,
+                        ("right", Some("ocr-top5" | "ocr-all")) => 1,
+                        _ => 4,
+                    };
+                    bins[i] += 1
+                }
+                let mut bars = counts(["Artwork match", "OCR match", "No name", "Wrong name", "Other"], bins);
+                if bins[4] == 0 {
+                    bars.pop();
+                }
+                ("How cards were named", "Card photos by outcome", bars)
+            }
+        }
+    }
+}
+fn counts<const N: usize>(labels: [&'static str; N], values: [usize; N]) -> Vec<(&'static str, usize, usize)> {
+    labels.into_iter().zip(values).map(|(label, n)| (label, n, 0)).collect()
+}
+fn histogram(bars: &[(&str, usize, usize)], height: f32) -> Div {
+    let max = bars.iter().map(|b| b.1).max().unwrap_or(0);
+    if max == 0 && bars.iter().all(|b| b.2 == 0) {
+        return ui::dim("No breakdown recorded for this run.").py(px(24.));
+    }
+    h_flex().items_end().h(px(height + 36.)).children(bars.iter().map(|&(label, n, total)| {
+        let h = height * n as f32 / if total > 0 { total } else { max.max(1) } as f32;
+        v_flex()
+            .flex_1()
+            .items_center()
+            .gap(px(4.))
+            .child(ui::muted(if total > 0 { format!("{n} / {total}") } else { n0(n) }))
+            .child(div().rounded_t(px(5.)).w(relative(0.65)).max_w(px(88.)).h(px(h.max(1.))).bg(linear_gradient(
+                180.,
+                linear_color_stop(theme::violet(), 0.),
+                linear_color_stop(theme::purple(), 1.),
+            )))
+            .child(ui::dim(label.to_owned()).text_size(px(12.)))
+    }))
+}
+fn line(window: &mut Window, points: &[Point<Pixels>], width: f32, color: Hsla, dash: bool) {
+    let mut p = PathBuilder::stroke(px(width));
+    if dash {
+        p = p.dash_array(&[px(6.), px(5.)])
+    }
+    p.add_polygon(points, false);
+    if let Ok(path) = p.build() {
+        window.paint_path(path, color);
+    }
+}

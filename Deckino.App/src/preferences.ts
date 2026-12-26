@@ -22,6 +22,8 @@ export interface Preferences {
   trainingPhotos: boolean;
   /** Whether the signed-in user has answered the question about it (/help-improve); nothing uploads before. */
   trainingPhotosAsked: boolean;
+  /** Local queue generation, never sent. A new consent cannot inherit an old user's pending photos. */
+  trainingPhotoScope: string;
   /** "Look around first" on the welcome screen; cleared by signing in, so it shows again after signing out. */
   welcomeSeen: boolean;
   /** How many cards across the Cards grid shows (its grid button). */
@@ -108,6 +110,7 @@ const DEFAULTS: Preferences = {
   setIdentification: false,
   trainingPhotos: true,
   trainingPhotosAsked: false,
+  trainingPhotoScope: 'initial',
   welcomeSeen: false,
   cardColumns: 2,
   debugHud: false,
@@ -143,7 +146,12 @@ export function getPreferences(): Preferences {
 }
 
 export function setPreferences(change: Partial<Preferences>): void {
+  const previous = current;
   current = { ...current, ...change };
+  if (previous.trainingPhotos !== current.trainingPhotos || previous.trainingPhotosAsked !== current.trainingPhotosAsked ||
+      previous.blockTrainingUploads !== current.blockTrainingUploads) {
+    current.trainingPhotoScope = Date.now().toString(36) + Math.random().toString(36).slice(2);
+  }
   try {
     SecureStore.setItem(KEY, JSON.stringify(current));
   } catch (error) {
@@ -164,12 +172,11 @@ function followSession() {
 followSession();
 subscribeSession(followSession);
 
+export function subscribePreferences(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
 export function usePreferences(): Preferences {
-  return useSyncExternalStore(
-    (listener) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    () => current,
-  );
+  return useSyncExternalStore(subscribePreferences, getPreferences);
 }

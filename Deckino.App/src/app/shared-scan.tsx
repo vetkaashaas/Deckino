@@ -88,8 +88,8 @@ export default function SharedScanScreen() {
           extractorVersion: result.extractorVersion,
           upsideDown: false,
           source: 'shared',
-        }).then(
-          () => 'Uploaded for training',
+        }, () => uploads.current && !cancelled).then(
+          (stored) => stored ? 'Uploaded for training' : 'Training upload skipped',
           // The scan itself worked; only the upload failed, so say so under the photo.
           (failure: unknown) =>
             `Upload failed: ${failure instanceof Error ? failure.message : String(failure)}`,

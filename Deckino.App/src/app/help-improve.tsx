@@ -36,7 +36,7 @@ export default function HelpImproveScreen() {
         <View style={styles.points}>
           <Point icon="photo_camera" text="We'd receive the photo of the card you scanned and what the scanner thought it was." />
           <Point icon="lock" text="Nothing else from your phone, and the photos are only used to train the scanner." />
-          <Point icon="settings" text="Change your mind any time in Profile, under Privacy." />
+          <Point icon="settings" text="Photos wait on this phone until they can upload. Sign out or turn sharing off in Profile, under Privacy, to clear waiting photos." />
         </View>
         <Button label="Yes, share my scans" onPress={() => answer(true)} />
         <Button label="No thanks" variant="secondary" onPress={() => answer(false)} />

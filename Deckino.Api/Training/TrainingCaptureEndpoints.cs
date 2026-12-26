@@ -173,16 +173,20 @@ public static class TrainingCaptureEndpoints
         if (image.Length is < 3 or > MaxImageBytes || image[0] != 0xFF || image[1] != 0xD8 || image[2] != 0xFF)
             return Results.BadRequest(new { title = "The image must be a JPEG under 2 MB." });
 
-        var now = DateTime.UtcNow;
-        var kind = capture.Kind!.Value.Code(); // the sidecar and the file name carry the code, as the Toolbox reads it
-        var name = $"{now:yyyyMMdd-HHmmss-fff}-{kind}-{Guid.NewGuid().ToString("N")[..8]}";
-        var folder = $"{FilesPrefix}{now:yyyy-MM-dd}/";
+        // Queued photos keep their capture time across retries, even across midnight or an app restart.
+        // The time, kind and JPEG identify a capture without putting account information in the bucket.
+        var queued = capture.CapturedUtc.HasValue;
+        var captured = capture.CapturedUtc?.UtcDateTime ?? DateTime.UtcNow;
+        var kind = capture.Kind!.Value.Code();
+        var suffix = queued ? Convert.ToHexStringLower(SHA256.HashData(image))[..24] : Guid.NewGuid().ToString("N")[..8];
+        var name = $"{captured:yyyyMMdd-HHmmss-fff}-{kind}-{suffix}";
+        var folder = $"{FilesPrefix}{captured:yyyy-MM-dd}/";
         var sidecar = JsonSerializer.SerializeToUtf8Bytes(new
         {
             SchemaVersion = 1,
             ImageFile = name + ".jpg",
             Source = capture.Source ?? "phone",
-            CapturedUtc = now,
+            CapturedUtc = captured,
             Kind = kind,
             capture.ModelVersion,
             capture.ExtractorVersion,
@@ -198,19 +202,29 @@ public static class TrainingCaptureEndpoints
         }, SidecarJson);
 
         // The photo goes first: a sidecar without its photo would be an orphan, a photo without one is just unlabelled.
-        await PutAsync(bucket, folder + name + ".jpg", image, "image/jpeg", ct);
-        await PutAsync(bucket, folder + name + "._identity.json", sidecar, "application/json", ct);
+        await PutAsync(bucket, folder + name + ".jpg", image, "image/jpeg", ct, queued);
+        await PutAsync(bucket, folder + name + "._identity.json", sidecar, "application/json", ct, queued);
         logs.CreateLogger("TrainingCaptures").LogInformation("Stored training capture {Name} ({Bytes} bytes)", name, image.Length);
         return Results.Ok(new StoredCapture(name));
     }
 
     // The Toolbox sync compares files by this SHA-256 metadata.
-    private static async Task PutAsync(TrainingBucket bucket, string key, byte[] content, string contentType, CancellationToken ct)
+    private static async Task PutAsync(TrainingBucket bucket, string key, byte[] content, string contentType,
+        CancellationToken ct, bool createOnly = false)
     {
         using var stream = new MemoryStream(content, writable: false);
         var request = new PutObjectRequest { BucketName = bucket.Name, Key = key, InputStream = stream, ContentType = contentType };
         request.Metadata["deckino-sha256"] = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
-        await bucket.Client.PutObjectAsync(request, ct);
+        if (createOnly) request.IfNoneMatch = "*";
+        try
+        {
+            await bucket.Client.PutObjectAsync(request, ct);
+        }
+        catch (AmazonS3Exception e) when (createOnly && e.StatusCode == System.Net.HttpStatusCode.PreconditionFailed)
+        {
+            // Already saved. Still try the other object in case the previous request stopped halfway.
+            // In particular, never replace an identity that Toolbox has already reviewed.
+        }
     }
 
     private static bool IsServerClearMatch(TrainingCapture capture, TrainingUploadSettings settings)
@@ -241,6 +255,9 @@ public static class TrainingCaptureEndpoints
         if (capture.PredictedOracleId is not null && !Guid.TryParse(capture.PredictedOracleId, out _))
             return "The predicted oracle ID is not a GUID.";
         if (capture.TitleText is { Length: > 100 }) return "TitleText is too long.";
+        if (capture.CapturedUtc is { } captured &&
+            (captured.Year < 2020 || captured > DateTimeOffset.UtcNow.AddDays(1)))
+            return "Invalid capture time.";
         return null;
     }
 }
@@ -256,7 +273,8 @@ public sealed record TrainingCapture(
     string? Source = null,
     RecognitionMethod? RecognitionMethod = null, // how the phone found the card
     string? TitleText = null, // what the card's title read, when it was read
-    bool? ClientFiltered = null); // true when the app already applied live clear-match filtering
+    bool? ClientFiltered = null, // true when the app already applied live clear-match filtering
+    DateTimeOffset? CapturedUtc = null); // set by queue-capable clients
 
 public sealed record CapturePoint(double X, double Y);
 

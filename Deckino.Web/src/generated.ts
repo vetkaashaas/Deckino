@@ -4231,6 +4231,8 @@ export interface components {
             recognitionMethod?: null | components["schemas"]["RecognitionMethod"];
             titleText?: null | string;
             clientFiltered?: null | boolean;
+            /** Format: date-time */
+            capturedUtc?: null | string;
         };
         TrainingUploadSettings: {
             enabled: boolean;

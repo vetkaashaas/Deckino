@@ -13,6 +13,7 @@ import { HeaderUndo, ToastHost, useHeaderUndo } from '@/components/toast';
 import { Backdrop, LATER_TITLE, Button } from '@/components/ui';
 import { installRemoteLog } from '@/diagnostics/remote-log';
 import { useModelUpdates } from '@/scan/model-store';
+import { useTrainingQueue } from '@/training/use-training-queue';
 import { colors, fonts, type } from '@/theme';
 
 installRemoteLog();
@@ -52,6 +53,7 @@ export default function RootLayout() {
 function App() {
   const updateRequired = useUpdateRequired();
   useModelUpdates();
+  useTrainingQueue();
   return (
     <>
       {/* Hidden from screen readers while covered. */}

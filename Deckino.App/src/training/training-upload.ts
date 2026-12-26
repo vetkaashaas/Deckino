@@ -1,5 +1,3 @@
-import { Images } from 'react-native-nitro-image';
-
 import { DEFAULT_TRAINING_UPLOAD_SETTINGS, type TrainingUploadSettings } from '@/api/app-config';
 import { send } from '@/api/client';
 import { getTokens, useSignedIn } from '@/api/session';
@@ -9,14 +7,16 @@ import type { RgbImage } from '@/recognition/artwork/recognition-crop';
 import type { RecognitionMethod } from '@/recognition/identify';
 import { debugTools, getPreferences, usePreferences, type Preferences } from '@/preferences';
 
-import { maxMotion, photoPrint, type PhotoPrint, samePhoto } from './same-photo';
+import { maxMotion, type PhotoPrint, samePhoto } from './same-photo';
 import { createSetSampler } from './set-sampling';
+import { fingerprint, JPEG_QUALITY, metadata, prepareImage } from './training-photo';
+import { trainingQueue } from './training-queue';
 
 // Signed-in users who said yes to /help-improve (or turned "Help improve recognition"
 // on in Profile) upload scans to the API's training-capture endpoint for Toolbox review.
 // In developer builds the scanner sheet can block them all.
 
-function optedIn({ trainingPhotos, trainingPhotosAsked, blockTrainingUploads }: Preferences): boolean {
+export function optedIn({ trainingPhotos, trainingPhotosAsked, blockTrainingUploads }: Preferences): boolean {
   return trainingPhotosAsked && trainingPhotos && !(debugTools && blockTrainingUploads);
 }
 
@@ -25,21 +25,14 @@ export function useTrainingUploads(): boolean {
   return useSignedIn() && optedIn(preferences);
 }
 
-/** A different card uploads at once, but never faster than this (lock/unidentified flicker). */
-const MIN_INTERVAL_MS = 500;
-/** A corner moving more than this (fraction of the frame) between recognized frames means the card is moving. */
 const STILL_MOTION = 0.015;
-/** Consecutive still frames of the same subject before a frame is worth sending (blur, mid-swap frames). */
-const STILL_FRAMES: Record<TrainingCapture['kind'], number> = { locked: 2, unidentified: 4 };
-const JPEG_QUALITY = 90;
-/** React Native's Android HTTP client never times out on its own; a stalled upload would block the next ones. */
 const UPLOAD_TIMEOUT_MS = 20000;
-const CORNER_ORDER = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'];
 /** Photos sent this session that a new one is compared with (a card put back in the rig a few cards later). */
 const RECENT_PHOTOS = 10;
 
 export interface TrainingCapture {
   image: RgbImage;
+  capturedAt?: number;
   corners: NormalizedPoint[];
   kind: 'locked' | 'unidentified';
   /** What is in view: the locked oracle, or 'unidentified'. A new subject skips the wait. */
@@ -58,114 +51,194 @@ export interface TrainingCapture {
   source?: 'shared';
 }
 
-/** Begin each visit with its tray lookup. Offer every recognized frame, including nulls, to track stillness. */
+/** Score focus inside the card using sparse green-channel second differences.
+ * Only for the matching steady votes, after returning control to the scanner. */
+function focus({ image, corners }: TrainingCapture): number {
+  const { width, height, data } = image;
+  const xs = corners.map(p => p.x);
+  const ys = corners.map(p => p.y);
+  const left = Math.min(...xs), top = Math.min(...ys);
+  const dx = (Math.max(...xs) - left) / 16, dy = (Math.max(...ys) - top) / 16;
+  let score = 0;
+  for (let y = 2; y < 14; y++) {
+    for (let x = 2; x < 14; x++) {
+      const px = Math.floor((left + dx * x) * width);
+      const py = Math.floor((top + dy * y) * height);
+      if (px < 1 || px >= width - 1 || py < 1 || py >= height - 1) continue;
+      const i = width * height + py * width + px;
+      const detail = 4 * data[i] - data[i - 1] - data[i + 1] - data[i - width] - data[i + width];
+      score += Math.min(120, Math.abs(detail));
+    }
+  }
+  return score;
+}
+
+type Vote = { capture: TrainingCapture; extractor: NormalizedPoint[] };
+
+function bestVote(batch: Vote[], settings: TrainingUploadSettings): Vote {
+  // Don't discard an uncertain lock (OCR or a corner disagreement) in favour of
+  // a sharper easy frame that might subsequently be sampled out.
+  const lock = batch[batch.length - 1];
+  if (batch.length === 1) return lock;
+  const clear = isClearMatch(lock.capture, lock.extractor, settings);
+  let best = lock;
+  let sharpness = focus(lock.capture);
+  for (let i = 0; i < batch.length - 1; i++) {
+    const vote = batch[i];
+    if (!clear && isClearMatch(vote.capture, vote.extractor, settings)) continue;
+    const value = focus(vote.capture);
+    if (value > sharpness) {
+      best = vote;
+      sharpness = value;
+    }
+  }
+  return best;
+}
+
 export function createTrainingUploader(
   onStatus: (status: string) => void,
   getSettings: () => TrainingUploadSettings = () => DEFAULT_TRAINING_UPLOAD_SETTINGS,
 ) {
-  let previousCorners: NormalizedPoint[] | null = null;
-  let streakSubject: string | null = null;
-  let streak = 0;
+  let active = true;
+  let disposed = false;
+  const owner = getPreferences().trainingPhotoScope;
+  const consent = () => {
+    const prefs = getPreferences();
+    return owner === prefs.trainingPhotoScope && getTokens() !== null && optedIn(prefs) && getSettings().enabled;
+  };
+  const report = () => {
+    const s = trainingQueue.stats();
+    onStatus(`training: ${s.queued} queued, ${s.uploaded} uploaded, ${s.retries} retries, ${s.failed} failed\n` +
+      `${s.duplicates} duplicates, ${s.skipped} skipped, ${s.unstable} unsteady, ${s.full} full, ${s.busy} busy`);
+  };
+  const unsubscribe = trainingQueue.subscribe(report);
+  report();
+
+  let votes: Vote[] = [];
+  let previous: NormalizedPoint[] | null = null;
+  let unidentified = 0;
+  let firstLock = false;
   let lastSubject: string | null = null;
-  let lastSentAt = 0;
+  let lastAt = 0;
   let recent: PhotoPrint[] = [];
-  let inFlight = false;
-  let sent = 0;
-  let failed = 0;
-  // Clear photos left out, so later frames of one don't draw again until one passes. Kept apart from the
-  // sent photos and the send timer: a skipped photo never holds back an unsure frame.
   let skipped: PhotoPrint[] = [];
   let skippedSubject: string | null = null;
   let skippedAt = 0;
-  let skips = 0;
-  let disposed = false;
-  let active = true;
-  const report = (error?: string) =>
-    onStatus(`training uploads: ${sent} sent, ${failed} failed, ${skips} clear skipped${error ? ` · ${error}` : ''}`);
-  const canUpload = () => active && !disposed && getTokens() !== null && optedIn(getPreferences()) && getSettings().enabled;
-  const sets = createSetSampler((capture) => consider(capture, 'priority'));
+  let work = Promise.resolve();
+  const preparing = new Set<string>();
+  const sets = createSetSampler(capture => consider([{ capture, extractor: capture.corners }], true));
 
-  function offer(corners: NormalizedPoint[], capture: TrainingCapture | null) {
-    if (!active || disposed) return;
-    const still = previousCorners !== null && maxMotion(previousCorners, corners) < STILL_MOTION;
-    previousCorners = corners;
-    const subject = capture?.subject ?? null;
-    streak = still && subject !== null && subject === streakSubject ? streak + 1 : 0;
-    streakSubject = subject;
-    if (capture === null || streak < STILL_FRAMES[capture.kind]) return;
-    const clear = isClearMatch(capture, corners, getSettings());
-    const mode = !clear ? 'regular' : sets.priority(capture) ? 'priority' : 'audit';
-    if (consider(capture, mode)) sets.sent(capture);
+  // At most four short bursts of owned pixels awaiting compression. Network latency never
+  // occupies a slot here. Do not block the camera or retain unbounded raw images on slow disks.
+  function consider(batch: Vote[], priority = false): boolean {
+    const subject = batch[0].capture.subject;
+    if (!consent() || preparing.has(subject)) return false;
+    const at = Date.now();
+    if (subject === lastSubject && at - lastAt < getSettings().sameSubjectIntervalMs) return false;
+    if (preparing.size >= 4) {
+      trainingQueue.note('busy');
+      return false;
+    }
+    const visit = sets.visit();
+    preparing.add(subject);
+    work = work.then(async () => {
+      // Don't even initialize the worker on the recognition call stack.
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      if (!consent()) return;
+      const best = bestVote(batch, getSettings());
+      const { capture } = best;
+      const print = await fingerprint(capture);
+      if (!consent()) return;
+      if (print && recent.some(p => samePhoto(p, print))) {
+        lastSubject = subject;
+        lastAt = at;
+        trainingQueue.note('duplicates');
+        return;
+      }
+      const settings = getSettings();
+      const clear = isClearMatch(capture, best.extractor, settings);
+      if (clear && !print) return;
+      if (clear && print && !priority && !sets.priority(capture, visit)) {
+        const drawn = skipped.some(p => samePhoto(p, print)) ||
+          (subject === skippedSubject && at - skippedAt < settings.sameSubjectIntervalMs);
+        if (drawn || Math.random() >= settings.clearAuditRate) {
+          if (!drawn) {
+            skipped = [print, ...skipped].slice(0, RECENT_PHOTOS);
+            skippedSubject = subject;
+            skippedAt = at;
+            trainingQueue.note('skipped');
+          }
+          if (!disposed && active) sets.skipped(capture, visit);
+          return;
+        }
+      }
+      if (await trainingQueue.save(capture)) {
+        if (print) recent = [print, ...recent].slice(0, RECENT_PHOTOS);
+        lastSubject = subject;
+        lastAt = at;
+        sets.sent(capture, visit);
+      }
+    }).catch(() => trainingQueue.note('failed')).finally(() => preparing.delete(subject));
+    return true;
   }
 
-  // A late printing decision bypasses only the easy-artwork lottery. The photo already
-  // passed the stillness check and must pass the live upload limits again.
-  function consider(capture: TrainingCapture, mode: 'regular' | 'priority' | 'audit'): boolean {
-    if (!canUpload()) return false;
-    const settings = getSettings();
-    const now = Date.now();
-    if (inFlight || now - lastSentAt < MIN_INTERVAL_MS) return false;
-    if (capture.subject === lastSubject && now - lastSentAt < settings.sameSubjectIntervalMs) return false;
-    const print = photoPrint(capture.image, capture.corners);
-    const alreadySent = print !== null && recent.some((earlier) => samePhoto(earlier, print));
-    // Even priority clear matches must be large enough to compare with other frames.
-    if (mode !== 'regular' && !print) return false;
-    if (!alreadySent && mode === 'audit' && print) {
-      // One draw per photo, and per subject no more often than one would have been sent.
-      const drawn =
-        skipped.some((earlier) => samePhoto(earlier, print)) ||
-        (capture.subject === skippedSubject && now - skippedAt < settings.sameSubjectIntervalMs);
-      if (drawn || settings.clearAuditRate <= 0 || Math.random() >= settings.clearAuditRate) {
-        if (!drawn) {
-          skipped = [print, ...skipped].slice(0, RECENT_PHOTOS);
-          skippedSubject = capture.subject;
-          skippedAt = now;
-          skips += 1;
-          report();
-        }
-        sets.skipped(capture);
-        return false;
+  function offer(extractor: NormalizedPoint[], capture: TrainingCapture | null, locked: boolean, rejected = false) {
+    if (!active || disposed) return;
+    const steady = previous !== null && maxMotion(previous, extractor) < STILL_MOTION;
+    previous = extractor;
+    // A flickering title fallback doesn't reset the unidentified streak.
+    if (!locked && capture && (capture.kind === 'unidentified' || rejected)) {
+      unidentified = steady ? unidentified + 1 : 1;
+      if (unidentified >= 5) {
+        consider([{ extractor, capture: { ...capture, kind: 'unidentified', predictedOracleId: null, subject: 'unidentified' } }]);
       }
+    } else {
+      unidentified = 0;
     }
-    lastSubject = capture.subject;
-    lastSentAt = now;
-    // Whatever the subject: a lock flickering to "unidentified" on a card left in view is still the same photo.
-    if (alreadySent) return false;
-    if (print !== null) recent = [print, ...recent].slice(0, RECENT_PHOTOS);
-    inFlight = true;
-    upload(capture, canUpload)
-      .then(
-        (uploaded) => {
-          if (!uploaded || disposed) return;
-          sent += 1;
-          report();
-        },
-        (error: unknown) => {
-          if (disposed) return;
-          failed += 1;
-          report(error instanceof Error ? error.message : String(error));
-        },
-      )
-      .finally(() => {
-        inFlight = false;
-      });
-    return true;
+    if (!capture || capture.kind !== 'locked') {
+      votes = [];
+      return;
+    }
+    const prior = votes[votes.length - 1]?.capture;
+    if (!steady || !prior || prior.subject !== capture.subject || prior.upsideDown !== capture.upsideDown ||
+        prior.candidates[0]?.illustrationId !== capture.candidates[0]?.illustrationId ||
+        (capture.capturedAt ?? 0) - (votes[0].capture.capturedAt ?? 0) > 1500) votes = [];
+    votes.push({ capture, extractor });
+    if (votes.length > 3) votes.shift();
+    // Two still transitions, as before, but the first two votes may precede the tray lock.
+    if (locked && votes.length === 3) consider(votes.slice());
+    else if (locked && firstLock) trainingQueue.note('unstable');
+    if (locked) firstLock = false;
+  }
+
+  function clearVotes() {
+    votes = [];
+    previous = null;
+    firstLock = false;
+    unidentified = 0;
+  }
+
+  function resetFrames() {
+    clearVotes();
+    sets.dispose();
   }
 
   return {
     offer,
-    begin: sets.begin,
+    begin(...args: Parameters<typeof sets.begin>) {
+      firstLock = true;
+      sets.begin(...args);
+    },
+    clearVotes,
     trayChanged: sets.trayChanged,
     setActive(value: boolean) {
       active = value;
-      if (active) return;
-      // Drop the pending frame on background, but keep cooldowns and duplicate history.
-      previousCorners = null;
-      sets.dispose();
+      if (!active) resetFrames();
     },
     dispose() {
       disposed = true;
-      sets.dispose();
+      unsubscribe();
+      resetFrames();
     },
   };
 }
@@ -197,38 +270,11 @@ function isClearMatch(
 export async function upload(capture: TrainingCapture, canUpload?: () => boolean): Promise<boolean> {
   const jpeg = await encodeJpeg(capture.image, capture.upsideDown);
   if (canUpload && !canUpload()) return false;
-  // Corners are named after the card's own corners, so turning the photo moves them
-  // but keeps their names.
-  const corners = CORNER_ORDER.map((name) => {
-    const corner = capture.corners.find((point) => point.name === name);
-    if (corner === undefined) throw new Error(`missing ${name} corner`);
-    // The extractor can put a corner just outside the frame when the card runs off its edge; the
-    // API only takes points inside it. These are guesses the annotator corrects, so clamping is fine.
-    const x = clamp01(corner.x);
-    const y = clamp01(corner.y);
-    return capture.upsideDown ? { x: 1 - x, y: 1 - y } : { x, y };
-  });
-  await send('POST', '/api/training-captures', {
+  const response = await send('POST', '/api/training-captures', {
     timeoutMs: UPLOAD_TIMEOUT_MS,
-    body: {
-      imageJpegBase64: toBase64(jpeg),
-      kind: capture.kind,
-      modelVersion: capture.modelVersion,
-      extractorVersion: capture.extractorVersion,
-      corners,
-      candidates: capture.candidates.map((candidate) => ({
-        oracleId: candidate.oracleId,
-        score: candidate.score,
-        prototype: candidate.prototype,
-      })),
-      predictedOracleId: capture.predictedOracleId,
-      recognitionMethod: capture.recognitionMethod,
-      titleText: capture.titleText,
-      source: capture.source,
-      clientFiltered: capture.source === undefined,
-    },
+    body: { ...metadata(capture), imageJpegBase64: toBase64(jpeg) },
   });
-  return true;
+  return response.name !== 'skipped';
 }
 
 /**
@@ -243,28 +289,8 @@ export async function uploadNoCard(image: RgbImage, finderMistake: boolean): Pro
   });
 }
 
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
-}
-
-/** Planar RGB (the recognition frame) to an interleaved RGBA image, then JPEG. */
 async function encodeJpeg(image: RgbImage, upsideDown: boolean): Promise<Uint8Array> {
-  const pixels = image.width * image.height;
-  // One 32-bit write per pixel; on the little-endian phone this lays the bytes out as R, G, B, A.
-  const rgba = new Uint32Array(pixels);
-  const { data } = image;
-  const green = pixels;
-  const blue = 2 * pixels;
-  for (let index = 0; index < pixels; index += 1) {
-    rgba[upsideDown ? pixels - 1 - index : index] =
-      (0xff000000 | (data[blue + index] << 16) | (data[green + index] << 8) | data[index]) >>> 0;
-  }
-  const decoded = await Images.loadFromRawPixelDataAsync({
-    buffer: rgba.buffer,
-    width: image.width,
-    height: image.height,
-    pixelFormat: 'RGBA',
-  });
+  const decoded = await prepareImage(image, upsideDown);
   const encoded = await decoded.toEncodedImageDataAsync('jpg', JPEG_QUALITY);
   return new Uint8Array(encoded.buffer);
 }

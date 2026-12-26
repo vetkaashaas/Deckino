@@ -52,7 +52,9 @@ export function createSetSampler(send: (capture: TrainingCapture) => boolean) {
     const visit: Visit = { card, priority: false, sent: false };
     current = visit;
     void lookup.catch(() => null).then((result) => {
-      if (visit.sent || (visit !== current && visit !== pending?.visit)) return;
+      // The next card can lock while this one's fingerprint is still being calculated.
+      // Resolve the original visit even when it is no longer the current one.
+      if (visit.sent) return;
       if (!result || result.candidates.length < 2) {
         visit.selection = null;
         if (pending?.visit === visit) forget();
@@ -63,25 +65,25 @@ export function createSetSampler(send: (capture: TrainingCapture) => boolean) {
     });
   }
 
-  function matching(capture: TrainingCapture): Visit | null {
+  function matching(capture: TrainingCapture, visit = current): Visit | null {
     if (
-      !current || current.sent || capture.kind !== 'locked' ||
-      current.card.oracleId !== capture.subject ||
-      current.card.illustrationId !== capture.candidates[0]?.illustrationId
+      !visit || visit.sent || capture.kind !== 'locked' ||
+      visit.card.oracleId !== capture.subject ||
+      visit.card.illustrationId !== capture.candidates[0]?.illustrationId
     ) return null;
-    return current;
+    return visit;
   }
 
-  function skipped(capture: TrainingCapture) {
-    const visit = matching(capture);
+  function skipped(capture: TrainingCapture, atLock = current) {
+    const visit = matching(capture, atLock);
     if (!visit || visit.selection === null || pending?.visit === visit) return;
     forget();
     pending = { visit, capture, expires: Date.now() + CORRECTION_WINDOW_MS };
     timer = setTimeout(forget, CORRECTION_WINDOW_MS);
   }
 
-  function sent(capture: TrainingCapture) {
-    const visit = matching(capture);
+  function sent(capture: TrainingCapture, atLock = current) {
+    const visit = matching(capture, atLock);
     if (visit) visit.sent = true;
     if (pending?.visit === visit) forget();
   }
@@ -108,7 +110,9 @@ export function createSetSampler(send: (capture: TrainingCapture) => boolean) {
     trayChanged,
     skipped,
     sent,
-    priority: (capture: TrainingCapture) => matching(capture)?.priority === true,
+    // Fingerprinting is asynchronous. Never attribute a result to a later visit.
+    visit: () => current,
+    priority: (capture: TrainingCapture, visit = current) => matching(capture, visit)?.priority === true,
     dispose,
   };
 }

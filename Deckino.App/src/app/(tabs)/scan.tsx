@@ -515,7 +515,10 @@ export default function ScanScreen() {
   const uploader = useRef<ReturnType<typeof createTrainingUploader> | null>(null);
   useEffect(() => {
     if (!uploadEnabled || !trainingSettings.enabled) return;
-    const active = createTrainingUploader(setUploadStatus, () => trainingSettingsRef.current);
+    const active = createTrainingUploader(
+      (status) => { if (showHudRef.current) setUploadStatus(status); },
+      () => trainingSettingsRef.current,
+    );
     uploader.current = active;
     return () => {
       uploader.current = null;
@@ -632,6 +635,7 @@ export default function ScanScreen() {
             : 'none',
       );
       const empty = reason === 'presence_below_threshold';
+      if (empty) uploader.current?.clearVotes();
       visit.frame(empty, Date.now());
       setVisitNote(visit.note);
       const changed = empty !== pace.empty;
@@ -950,26 +954,22 @@ export default function ScanScreen() {
         if (showHudRef.current) console.debug(
           `artwork ${decision.candidate.name} ${decision.score.toFixed(2)}${decision.rejected ? ' no match' : ''}${identified.titleText === null ? '' : ` · title "${identified.titleText}" ${identified.titleMs} ms → ${guess === null ? 'no match' : `${guess.cardName} (${identified.method})`}`} · ${refinedIn === null ? 'no refine' : `${refinedIn} refine`} / ${recognized.timings.prepareMs} prepare / ${recognized.timings.inferMs} infer ms · ${done - job.capturedAt} ms after capture · ${lockState.status}`,
         );
-        // Locked cards and unidentified card-shaped frames feed the Toolbox review queues.
-        // A locked frame counts only when this frame itself names the locked card: the
-        // lock outlives a card swap by a few frames, and those must not be labelled with it.
+        // Reuse matching votes leading up to the lock. A stale lock during a swap
+        // can never supply the label for a frame that recognized something else.
         if (!job.artworkRetry && uploader.current !== null) {
-          const locked =
-            lockState.status === 'locked' && guess !== null && guess.oracleId === lockState.guess.oracleId
-              ? lockState.guess.oracleId
-              : null;
+          const subject = guess?.oracleId ?? null;
+          const locked = lockState.status === 'locked' && subject === lockState.guess.oracleId;
           uploader.current.offer(
             job.corners,
-            // Every frame the artwork model was unsure of is worth sending, title match or not, as before the reader:
-            // a flickering title match must not reset the uploader's still-frame streak.
-            locked !== null || decision.rejected
+            subject !== null || decision.rejected
               ? {
                   image,
                   corners,
-                  kind: locked !== null ? 'locked' : 'unidentified',
-                  subject: locked ?? 'unidentified',
+                  kind: subject !== null ? 'locked' : 'unidentified',
+                  subject: subject ?? 'unidentified',
+                  capturedAt: job.capturedAt,
                   candidates: decision.candidates,
-                  predictedOracleId: locked,
+                  predictedOracleId: subject,
                   recognitionMethod: identified.method,
                   titleText: identified.titleText,
                   upsideDown: job.upsideDown,
@@ -977,6 +977,8 @@ export default function ScanScreen() {
                   extractorVersion: extractorRef.current?.manifest.model_version ?? '',
                 }
               : null,
+            locked,
+            decision.rejected,
           );
         }
       }

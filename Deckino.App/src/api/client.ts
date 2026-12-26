@@ -96,7 +96,7 @@ export async function send<M extends Method, P extends ApiPath<M>>(
 async function call(method: string, path: string, options: Options & { body?: unknown; text?: boolean }): Promise<unknown> {
   const tokens = getTokens();
   let answer = await attempt(method, path, options, tokens);
-  if (answer.status === 401 && tokens && path !== '/api/auth/refresh' && (await refresh(tokens))) {
+  if (answer.status === 401 && tokens && !options.signal?.aborted && path !== '/api/auth/refresh' && (await refresh(tokens))) {
     answer = await attempt(method, path, options, getTokens());
   }
   if (answer.status < 400) return options.text ? answer.text : answer.body;
@@ -123,6 +123,8 @@ async function attempt(
   tokens: Tokens | null,
 ): Promise<{ status: number; body: unknown; text: string }> {
   // The timeout covers the body too: a stalled download must not leave a screen loading forever.
+  // A training upload may have been revoked while waiting for a token refresh.
+  if (signal?.aborted) throw new ApiError(0, 'Request cancelled.');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   const cancel = () => controller.abort();

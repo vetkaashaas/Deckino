@@ -36,6 +36,7 @@ export function maxMotion(a: NormalizedPoint[], b: NormalizedPoint[]): number {
 
 /** Null when the card's box is too small to compare (then it is always a new photo). */
 export function photoPrint(image: RgbImage, corners: NormalizedPoint[]): PhotoPrint | null {
+  'worklet';
   const { data, width, height } = image;
   const clamp = (value: number) => Math.min(1, Math.max(0, value));
   const xs = corners.map((corner) => clamp(corner.x));

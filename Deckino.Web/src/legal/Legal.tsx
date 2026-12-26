@@ -6,15 +6,14 @@ import { Link } from 'react-router'
 // code actually does (Mailgun, Railway, the opt-in training photos, one login cookie): change them with it.
 const CONTACT = 'hello@deckino.com'
 const JURISDICTION = 'the Republic of South Africa'
-const UPDATED = '2 December 2026'
 
-function Page({ title, children }: { title: string; children: ReactNode }) {
+function Page({ title, children, updated = '2 December 2026' }: { title: string; children: ReactNode; updated?: string }) {
   return (
     <Container size="lg" py="xl">
       <Stack gap="md" maw={720}>
         <Title order={1}>{title}</Title>
         <Text size="sm" c="dimmed">
-          Last updated {UPDATED}
+          Last updated {updated}
         </Text>
         {children}
       </Stack>
@@ -32,7 +31,7 @@ const Mail = () => <Anchor href={`mailto:${CONTACT}`}>{CONTACT}</Anchor>
 
 export function PrivacyPage() {
   return (
-    <Page title="Privacy Policy">
+    <Page title="Privacy Policy" updated="26 December 2026">
       <P>
         This policy explains what personal information Deckino (“we”, “us”) collects when you use the website at deckino.com and the Deckino mobile app (together, the “Service”), how we
         use it, and the choices you have. We keep it short because we collect little: we don’t run ads, we don’t use
@@ -52,8 +51,9 @@ export function PrivacyPage() {
         <List.Item>
           <b>Scanner photos, only if you opt in.</b> Card recognition runs on your phone, and scan photos stay there
           by default. If you choose “Help the scanner get better”, we receive the photo of each card you scan and what
-          the scanner thought it was. Nothing else from your phone is sent. You can turn this off at any time in the
-          app under Profile, Privacy.
+          the scanner thought it was. Nothing else from your phone is sent. Photos waiting to upload are stored
+          temporarily on your phone and can upload when you reopen the app. Signing out or turning sharing off
+          under Profile, Privacy clears waiting photos.
         </List.Item>
         <List.Item>
           <b>Technical information.</b> Like most web services, our servers record IP addresses, request times and

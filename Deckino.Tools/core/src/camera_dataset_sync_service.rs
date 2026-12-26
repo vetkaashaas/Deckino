@@ -32,6 +32,33 @@ use crate::object_store::{RailwayS3ObjectStore, RemoteDatasetObject, is_not_foun
 use crate::paths::TrainingPaths;
 use crate::training_result_exporter::sha256_file;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Transfer {
+    Upload,
+    Download,
+    Delete,
+    Conflict,
+    Verify,
+}
+
+pub struct DatasetPlan {
+    pub local: usize,
+    pub remote: usize,
+    pub entries: Vec<(String, Transfer)>,
+}
+
+// Both preview and sync use the last synchronized version to identify the side that changed.
+fn difference(local: &str, remote: &str, baseline: Option<&str>) -> Option<Transfer> {
+    if local.eq_ignore_ascii_case(remote) {
+        return None;
+    }
+    Some(match baseline {
+        Some(base) if base.eq_ignore_ascii_case(local) => Transfer::Download,
+        Some(base) if base.eq_ignore_ascii_case(remote) => Transfer::Upload,
+        _ => Transfer::Conflict,
+    })
+}
+
 const NOT_CONFIGURED: &str = "Dataset sync is not configured.";
 /// The training photos' bucket prefix (camera/imports).
 pub const TRAINING_PREFIX: &str = "camera/v1/";
@@ -402,6 +429,86 @@ impl CameraDatasetSyncService {
         result
     }
 
+    async fn remote_inventory(
+        &self,
+        remote: &RailwayS3ObjectStore,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<RemoteDatasetObject>> {
+        let known_remote = self.catalog.remote_hashes()?;
+        let known_sha256 = |key: &str, etag: Option<&str>, size: i64| {
+            known_remote
+                .get(key)
+                .filter(|known| Some(known.0.as_str()) == etag && known.1 == size)
+                .map(|known| known.2.clone())
+        };
+        let report: &(dyn Fn(usize, usize) + Sync) =
+            &|completed, total| self.report_phase_progress("Reading remote file details", completed, total);
+        let remote_objects = remote.list(self.prefix, Some(&known_sha256), Some(report), cancel).await?;
+        self.catalog.set_remote_hashes(&known_remote, &remote_objects)?;
+        Ok(remote_objects)
+    }
+
+    /// Reads inventories, hash and tombstone metadata only. Never run the upload queue or mark files synchronized here.
+    pub async fn preview(&self, cancel: &CancellationToken) -> Result<DatasetPlan> {
+        let (token, _linked) = self.linked_with_lifetime(cancel);
+        let _gate = self.acquire_remote_gate(&token).await?;
+        let remote = RailwayS3ObjectStore::new(&self.load_credentials().ok_or_else(|| anyhow!(NOT_CONFIGURED))?)?;
+        let objects = self.remote_inventory(&remote, &token).await?;
+        let deleted = self.load_tombstones(&remote, &objects, &token).await?;
+        crate::bulk_data_sync::run_blocking(|| {
+            let baseline = self.catalog.synchronized_hashes()?;
+            let hashes = self.catalog.local_hashes()?;
+            let mut changes = BTreeMap::new();
+            let files = self.enumerate_local_files();
+            let mut local = HashSet::new();
+            for path in &files {
+                check(&token)?;
+                local.insert(self.object_key(&self.relative_path(path)?));
+            }
+            let mut remote_count = 0;
+            for item in objects.iter().filter(|item| item.key.starts_with(&self.files_prefix)) {
+                check(&token)?;
+                remote_count += 1;
+                let key = &item.key;
+                let path = self.local_path_from_key(key)?;
+                local.remove(key);
+                let action = if deleted.contains_key(key) {
+                    Transfer::Delete
+                } else if !path.is_file() {
+                    Transfer::Download
+                } else if let Some(remote) = &item.sha256 {
+                    let (_, fingerprint) = self.local_hash(&path, &hashes, &token)?;
+                    let Some(action) = difference(&fingerprint.2, remote, baseline.get(key).map(String::as_str)) else {
+                        continue;
+                    };
+                    action
+                } else {
+                    Transfer::Verify
+                };
+                changes.insert(key.clone(), action);
+            }
+            for key in local {
+                let action = if deleted.contains_key(&key) { Transfer::Delete } else { Transfer::Upload };
+                changes.insert(key, action);
+            }
+            // A queued edit takes precedence over a previously observed remote deletion.
+            for op in self.catalog.pending(true)? {
+                let action = match op.operation {
+                    DatasetSyncOperation::Upload if self.local_path_from_key(&op.object_key)?.is_file() => {
+                        Transfer::Upload
+                    }
+                    _ => Transfer::Delete,
+                };
+                changes.insert(op.object_key, action);
+            }
+            let mut entries = Vec::with_capacity(changes.len());
+            for (key, action) in changes {
+                entries.push((self.relative_path(&self.local_path_from_key(&key)?)?, action));
+            }
+            Ok(DatasetPlan { local: files.len(), remote: remote_count, entries })
+        })
+    }
+
     pub async fn sync_now(&self, cancel: &CancellationToken) -> Result<DatasetSyncResult> {
         let credentials = self
             .load_credentials()
@@ -435,17 +542,7 @@ impl CameraDatasetSyncService {
         let (mut downloaded, mut deleted, mut conflicts) = (0, 0, 0);
 
         self.set_running(true, Some("Reading the remote dataset inventory…".into()));
-        let known_remote = self.catalog.remote_hashes()?;
-        let known_sha256: &(dyn Fn(&str, Option<&str>, i64) -> Option<String> + Sync) = &|key, etag, size| {
-            known_remote
-                .get(key)
-                .filter(|known| Some(known.0.as_str()) == etag && known.1 == size)
-                .map(|known| known.2.clone())
-        };
-        let report: &(dyn Fn(usize, usize) + Sync) =
-            &|completed, total| self.report_phase_progress("Reading remote file details", completed, total);
-        let remote_objects = remote.list(self.prefix, Some(known_sha256), Some(report), cancel).await?;
-        self.catalog.set_remote_hashes(&known_remote, &remote_objects)?;
+        let remote_objects = self.remote_inventory(&remote, cancel).await?;
         let local_hashes_at_start = Arc::new(self.catalog.local_hashes()?);
         let mut local_hashes = LocalHashes::new();
         let mut remote_files: BTreeMap<String, RemoteDatasetObject> = remote_objects
@@ -684,17 +781,14 @@ impl CameraDatasetSyncService {
 
         let (_, fingerprint) = self.local_hash(local_path, local_hashes, cancel)?;
         let local_sha = fingerprint.2;
-        if local_sha.eq_ignore_ascii_case(&remote_material.sha256) {
-            return Ok(Reconciled::Unchanged);
-        }
-
-        match baseline {
-            Some(baseline) if baseline.eq_ignore_ascii_case(&local_sha) => {
+        match difference(&local_sha, &remote_material.sha256, baseline) {
+            None => Ok(Reconciled::Unchanged),
+            Some(Transfer::Download) => {
                 validate_downloaded_file(local_path, &remote_material.path)?;
                 move_file(&remote_material.path, local_path, true)?;
                 Ok(Reconciled::Downloaded)
             }
-            Some(baseline) if baseline.eq_ignore_ascii_case(&remote_material.sha256) => {
+            Some(Transfer::Upload) => {
                 self.catalog.queue(
                     key,
                     &self.relative_path(local_path)?,
@@ -710,60 +804,42 @@ impl CameraDatasetSyncService {
         }
     }
 
-    pub async fn keep_local(&self, object_key: &str, cancel: &CancellationToken) -> Result<()> {
-        let conflict = self
-            .catalog
-            .conflicts()?
-            .into_iter()
-            .find(|item| item.object_key == object_key)
-            .ok_or_else(|| anyhow!("The selected sync conflict no longer exists."))?;
-        let credentials = self.load_credentials().ok_or_else(|| anyhow!(NOT_CONFIGURED))?;
-        let local_path = self.local_path_from_key(object_key)?;
-        if !local_path.is_file() {
-            bail!("The local conflict file no longer exists.");
-        }
+    /// Resolve only the versions the user reviewed. Re-read S3 before replacing either copy.
+    pub async fn resolve_conflict(
+        &self,
+        conflict: &DatasetSyncConflict,
+        keep_local: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let gate = self.acquire_remote_gate(cancel).await?;
-        let result = async {
-            let remote = RailwayS3ObjectStore::new(&credentials)?;
-            let hashed = local_path.clone();
-            let token = cancel.clone();
-            let sha = tokio::task::spawn_blocking(move || sha256_file(&hashed, &token)).await??;
-            remote.upload(object_key, &local_path, &sha, cancel).await?;
-            remote.delete(&self.tombstone_key(object_key), cancel).await?;
-            self.catalog.set_synchronized(object_key, &sha)?;
-            self.record_remote_presence(object_key, true);
-            self.catalog.remove_conflict(object_key)?;
-            try_delete(&conflict.remote_copy_path);
-            self.set_status("Conflict resolved by keeping the local copy.");
-            Ok(())
+        let key = &conflict.object_key;
+        if !self.catalog.conflicts()?.contains(conflict) {
+            bail!("The conflict changed. Review the latest copies.");
         }
-        .await;
+        let remote = RailwayS3ObjectStore::new(&self.load_credentials().ok_or_else(|| anyhow!(NOT_CONFIGURED))?)?;
+        let path = self.local_path_from_key(key)?;
+        let mut current = RemoteMaterial { path: temporary_path()?, sha256: String::new() };
+        remote.download(key, &current.path, cancel).await?;
+        current.sha256 = crate::bulk_data_sync::run_blocking(|| sha256_file(&current.path, cancel))?;
+        let local = crate::bulk_data_sync::run_blocking(|| sha256_file(&path, cancel))?;
+        if current.sha256 != conflict.remote_sha256 || local != conflict.local_sha256 {
+            bail!("A copy changed since this conflict was found. Sync again to refresh the comparison.");
+        }
+        if keep_local {
+            remote.upload(key, &path, &local, cancel).await?;
+            remote.delete(&self.tombstone_key(key), cancel).await?;
+            self.record_remote_presence(key, true);
+        } else {
+            validate_downloaded_file(&path, &current.path)?;
+            move_file(&current.path, &path, true)?;
+        }
+        self.catalog.set_synchronized(key, if keep_local { &local } else { &current.sha256 })?;
+        self.catalog.remove_conflict(key)?;
+        try_delete(&conflict.remote_copy_path);
+        self.set_status("Conflict resolved.");
         drop(gate);
         self.raise_state_changed();
-        result
-    }
-
-    pub async fn keep_remote(&self, object_key: &str, cancel: &CancellationToken) -> Result<()> {
-        let conflict = self
-            .catalog
-            .conflicts()?
-            .into_iter()
-            .find(|item| item.object_key == object_key)
-            .ok_or_else(|| anyhow!("The selected sync conflict no longer exists."))?;
-        let gate = self.acquire_remote_gate(cancel).await?;
-        let result = (|| -> Result<()> {
-            check(cancel)?;
-            let local_path = self.local_path_from_key(object_key)?;
-            validate_downloaded_file(&local_path, &conflict.remote_copy_path)?;
-            move_file(&conflict.remote_copy_path, &local_path, true)?;
-            self.catalog.set_synchronized(object_key, &conflict.remote_sha256)?;
-            self.catalog.remove_conflict(object_key)?;
-            self.set_status("Conflict resolved by keeping the remote copy.");
-            Ok(())
-        })();
-        drop(gate);
-        self.raise_state_changed();
-        result
+        Ok(())
     }
 
     /// DisposeAsync: stops the background uploads and waits for whatever holds the bucket to finish.
@@ -1079,7 +1155,7 @@ impl CameraDatasetSyncService {
         }
     }
 
-    fn local_path_from_key(&self, key: &str) -> Result<PathBuf> {
+    pub fn local_path_from_key(&self, key: &str) -> Result<PathBuf> {
         let Some(relative) = key.strip_prefix(self.files_prefix.as_str()) else {
             return Err(invalid_data("The remote object key is outside the Deckino dataset prefix."));
         };

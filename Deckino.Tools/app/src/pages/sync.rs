@@ -25,8 +25,10 @@ use crate::rt;
 use crate::shell::PageEntry;
 use crate::ui::{self, IconName, LogView, Tone};
 
-const DISPLAY_NAME: &str = "Scryfall Sync";
-const DESCRIPTION: &str = "Update the paper catalogue and download card and printing images.";
+mod dashboard;
+use dashboard::Panel;
+use deckino_core::bulk_data_sync::{BulkFreshness, PrintingPreview};
+
 const MAXIMUM_LOG_LINES: usize = 400;
 // Failures logged by name per run; a lost connection fails thousands, which the run summary counts instead.
 const LOGGED_FAILURES: i64 = 100;
@@ -110,18 +112,6 @@ impl SyncStage {
         self.detail = detail.into();
         self.duration = if self.elapsed > Duration::ZERO { format_duration(self.elapsed) } else { String::new() };
     }
-
-    fn view(&self) -> ui::Stage {
-        ui::Stage {
-            id: None,
-            name: self.name.into(),
-            status: self.status.into(),
-            detail: self.detail.clone().into(),
-            duration: (!self.duration.is_empty()).then(|| self.duration.clone().into()),
-            progress_percent: (self.progress_percent >= 0.).then_some(self.progress_percent as f32),
-            shows_progress: self.status == RUNNING && self.progress_percent >= 0.,
-        }
-    }
 }
 
 pub struct SyncPage {
@@ -135,27 +125,28 @@ pub struct SyncPage {
     freshness_tone: Tone,
     status: String,
     last_run_text: String,
-    last_run_details: String,
     error_message: String,
     error_detail: Option<String>,
     printings: String,
     oracle_cards: String,
     sets: String,
-    images_cached: String,
-    images_caption: String,
-    images_percent: f64,
-    images_failed: String,
-    disk_used: String,
-    // Shows Retry failed in the header while failed faces wait for another attempt.
-    has_failures: bool,
-    show_inventory: bool,
-    missing: String,
+    caches: [CardImageCacheStatus; 2],
+    failures: Vec<String>,
+    history: Vec<(String, String)>,
+    panel: Option<Panel>,
+    fan: Option<Arc<RenderImage>>,
+    files: Vec<BulkFreshness>,
+    preview: Option<PrintingPreview>,
+    scanning: bool,
+    paused_retry: Option<bool>,
     failures_logged: i64,
 }
 
 /// What the database said on a refresh of the counts.
 struct Counts {
     catalogue: (i64, i64, i64),
+    failures: Vec<String>,
+    fan: Option<Arc<RenderImage>>,
     cache: CardImageCacheStatus,
     /// Printing images that failed: Retry failed asks for them too.
     printing_cache: CardImageCacheStatus,
@@ -185,25 +176,30 @@ impl SyncPage {
             freshness_tone: Tone::Neutral,
             status: "Ready.".into(),
             last_run_text: "No sync has run on this computer yet.".into(),
-            last_run_details: String::new(),
             error_message: String::new(),
             error_detail: None,
             printings: "—".into(),
             oracle_cards: "—".into(),
             sets: "—".into(),
-            images_cached: "—".into(),
-            images_caption: String::new(),
-            images_percent: 0.,
-            images_failed: "—".into(),
-            disk_used: "—".into(),
-            has_failures: false,
-            show_inventory: false,
-            missing: "—".into(),
+            caches: Default::default(),
+            failures: Vec::new(),
+            history: Vec::new(),
+            panel: None,
+            fan: None,
+            files: Vec::new(),
+            preview: None,
+            scanning: false,
+            paused_retry: None,
             failures_logged: 0,
         }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.panel = None;
+        if self.busy || self.scanning {
+            return;
+        }
+        self.checked_freshness = false;
         self.log.update(cx, LogView::expand);
         cx.spawn(async move |this, cx| {
             let refreshed = async {
@@ -216,7 +212,7 @@ impl SyncPage {
                 return Ok(());
             }
             let check_now = this.update(cx, |page, _| {
-                let check_now = !page.checked_freshness && !page.busy;
+                let check_now = !page.checked_freshness && !page.busy && !page.scanning;
                 page.checked_freshness |= check_now;
                 check_now
             })?;
@@ -225,7 +221,13 @@ impl SyncPage {
             }
             if let Err(error) = Self::check_freshness(&this, cx).await {
                 // Offline or an unreadable reply: the local sync date still shows; Sync now checks again.
-                this.update(cx, |page, _| {
+                this.update(cx, |page, cx| {
+                    if !page.busy {
+                        page.files.clear();
+                        page.freshness_text = "Could not check Scryfall. Sync now will try again.".into();
+                        page.freshness_tone = Tone::Warning;
+                        cx.notify();
+                    }
                     page.services
                         .log
                         .information("scryfall-sync", &format!("Automatic freshness check failed: {error:#}"))
@@ -264,12 +266,15 @@ impl SyncPage {
     }
 
     fn run(&mut self, operation: &'static str, include_catalogue: bool, retry_failed: bool, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.scanning {
             return;
         }
         let cancel = CancellationToken::new();
         self.active_run = Some(cancel.clone());
         self.busy = true;
+        self.panel = None;
+        self.paused_retry = None;
+
         self.log.update(cx, LogView::expand);
         self.error_message.clear();
         for stage in &mut self.stages {
@@ -291,6 +296,7 @@ impl SyncPage {
                     }
                     Err(error) if is_cancelled(&error) && cancel.is_cancelled() => {
                         page.cancel_running_stages();
+                        page.paused_retry = Some(retry_failed);
                         page.status = "Cancelled. Everything finished so far is kept; the next sync picks up where \
                                        this one stopped."
                             .into();
@@ -369,6 +375,7 @@ impl SyncPage {
             page.stages[CHECK].start("Asking Scryfall for its latest bulk files…");
             cx.notify();
         })?;
+        let preview = this.update(cx, |page, _| page.preview.take())?;
         let (sync, token) = (services.clone(), cancel.clone());
         let result = with_progress(
             this,
@@ -379,7 +386,7 @@ impl SyncPage {
                 };
                 let result = sync.bulk_data_sync.sync_all(&report, &token).await?;
                 // Every paper printing (default_cards), after the oracles it names.
-                let printings = sync.bulk_data_sync.sync_printings(&report, &token).await?;
+                let printings = sync.bulk_data_sync.sync_previewed_printings(preview, &report, &token).await?;
                 let symbols = sync.bulk_data_sync.sync_set_icons(&report, &token).await?;
                 anyhow::Ok((result, printings, symbols))
             },
@@ -433,6 +440,7 @@ impl SyncPage {
             page.freshness_text = format!("Catalogue current · synced {}", describe_age(Some(0.)));
             page.freshness_tone = Tone::Success;
             page.checked_freshness = true;
+            page.files.clear();
             page.append_log(
                 if everything_current {
                     "Catalogue already up to date.".to_string()
@@ -635,6 +643,9 @@ impl SyncPage {
                 };
             }
             BulkSyncPhase::Importing => {
+                if self.stages[CHECK].status == RUNNING {
+                    self.stages[CHECK].finish(PASSED, "File version checked");
+                }
                 if self.stages[DOWNLOAD].status == RUNNING {
                     self.stages[DOWNLOAD].finish(PASSED, "Download complete");
                 }
@@ -671,17 +682,12 @@ impl SyncPage {
             n0(status.failed)
         );
         stage.progress_percent = if queued == 0 { 0. } else { finished as f64 * 100.0 / queued as f64 };
-        // The tiles count the card images; printing images show on their stage only.
-        if index == IMAGES {
-            self.images_cached = n0(start.downloaded + status.downloaded);
-            self.images_percent = if start.total == 0 {
-                0.
-            } else {
-                (start.downloaded + status.downloaded) as f64 * 100.0 / start.total as f64
-            };
-            self.images_caption = format!("of {} faces · {:.1}%", n0(start.total), self.images_percent);
-            self.images_failed = n0(start.failed + status.failed);
-        }
+        self.caches[usize::from(index == PRINTING_IMAGES)] = CardImageCacheStatus {
+            downloaded: start.downloaded + status.downloaded,
+            failed: start.failed + status.failed,
+            pending: status.remaining,
+            ..start
+        };
         for failure in status.failures {
             if self.failures_logged >= LOGGED_FAILURES {
                 break;
@@ -714,7 +720,7 @@ impl SyncPage {
 
     async fn check_freshness(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
         let services = this.read_with(cx, |page, _| page.services.clone())?;
-        let (never, up_to_date, age) = rt::spawn(async move {
+        let (never, up_to_date, age, files) = rt::spawn(async move {
             let files = services.bulk_data_sync.check_freshness(&CancellationToken::new()).await?;
             let connection = services.database.open()?;
             // The newest sync is the youngest; SQLite reads the stored timestamps (NULL when it can't).
@@ -728,10 +734,20 @@ impl SyncPage {
             // A PC synced before every printing joined the sync isn't "never synced": it has newer data to get.
             let never = files.iter().all(|file| file.local_updated_at.is_none());
             let up_to_date = files.iter().all(|file| file.up_to_date());
-            anyhow::Ok((never, up_to_date, newest))
+            anyhow::ensure!(files.len() == 3, "Scryfall returned an incomplete file list.");
+            anyhow::Ok((never, up_to_date, newest, files))
         })
         .await?;
         this.update(cx, |page, cx| {
+            if page.busy {
+                return;
+            }
+            if let Some(preview) = &page.preview
+                && !files.iter().any(|file| file.r#type == "default_cards" && preview.matches(file))
+            {
+                page.preview = None;
+            }
+            page.files = files;
             if never {
                 page.freshness_text = "Never synced".into();
                 page.freshness_tone = Tone::Warning;
@@ -747,6 +763,7 @@ impl SyncPage {
     }
 
     async fn refresh_counts(this: &WeakEntity<Self>, cx: &mut AsyncApp) -> Result<()> {
+        let need_fan = this.read_with(cx, |page, _| page.fan.is_none())?;
         let (services, want_synced) = this.read_with(cx, |page, _| {
             (page.services.clone(), !page.checked_freshness && page.freshness_text == "Not checked")
         })?;
@@ -764,27 +781,42 @@ impl SyncPage {
             } else {
                 None
             };
-            anyhow::Ok(Counts { catalogue, cache, printing_cache, synced })
+            let failures = if cache.failed + printing_cache.failed > 0 {
+                connection
+                    .prepare(
+                        "SELECT c.name, c.set_code, c.collector_number, i.error, i.kind FROM
+                    (SELECT scryfall_id, error, 'Card' AS kind FROM card_images WHERE status='failed'
+                    UNION ALL SELECT scryfall_id,error,'Printing' FROM printing_images WHERE status='failed') i
+                    JOIN cards c ON c.scryfall_id=i.scryfall_id ORDER BY c.name LIMIT 100",
+                    )?
+                    .query_map([], |row| {
+                        Ok(format!(
+                            "{}  ·  {}  ·  {} #{}  ·  {}",
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?.to_uppercase(),
+                            row.get::<_, String>(2)?,
+                            row.get::<_, Option<String>>(3)?.unwrap_or_default()
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            let fan = if need_fan { dashboard::card_fan(&services).ok() } else { None };
+            anyhow::Ok(Counts { catalogue, cache, printing_cache, synced, failures, fan })
         })
         .await?;
         this.update(cx, |page, cx| {
-            let Counts { catalogue, cache, printing_cache, synced } = counts;
-            let printing_failed = printing_cache.failed;
+            let Counts { catalogue, cache, printing_cache, synced, failures, fan } = counts;
+            if page.fan.is_none() {
+                page.fan = fan;
+            }
+            page.failures = failures;
+            page.caches = [cache, printing_cache];
             page.printings = n0(catalogue.0);
             page.oracle_cards = n0(catalogue.1);
             page.sets = n0(catalogue.2);
-            page.images_cached = n0(cache.downloaded);
-            page.missing =
-                n0((cache.total - cache.downloaded).max(0) + (printing_cache.total - printing_cache.downloaded).max(0));
-            page.images_percent = cache.percent();
-            page.images_caption = if cache.total == 0 {
-                "run a sync to list them".into()
-            } else {
-                format!("of {} faces · {:.1}%", n0(cache.total), cache.percent())
-            };
-            page.images_failed = n0(cache.failed + printing_failed);
-            page.disk_used = format_bytes(cache.downloaded_bytes + printing_cache.downloaded_bytes);
-            page.has_failures = cache.failed + printing_failed > 0;
             if let Some((synced, age)) = synced
                 && !page.checked_freshness
                 && page.freshness_text == "Not checked"
@@ -831,9 +863,9 @@ impl SyncPage {
                 FROM (SELECT COALESCE(julianday(started_at), julianday('now')) AS started,
                         COALESCE(julianday(finished_at), julianday(started_at), julianday('now')) AS finished,
                         outcome, summary
-                    FROM sync_runs ORDER BY finished_at DESC LIMIT 1)",
+                    FROM sync_runs ORDER BY finished_at DESC LIMIT 30)",
             )?;
-            let mut rows = statement.query_map([], |row| {
+            let rows = statement.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, f64>(1)?,
@@ -841,21 +873,29 @@ impl SyncPage {
                     row.get::<_, String>(3)?,
                 ))
             })?;
-            anyhow::Ok(rows.next().transpose()?)
+            anyhow::Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
         .await?;
-        let Some((when, took, outcome, summary)) = last else {
-            return Ok(());
-        };
-        let mut parts = when.split('|');
-        let day = parts.next().unwrap_or_default().trim_start_matches('0');
-        let month = parts.next().and_then(|month| month.parse::<usize>().ok()).unwrap_or(1);
-        let time = parts.next().unwrap_or_default();
-        let month = MONTHS.get(month.wrapping_sub(1)).copied().unwrap_or_default();
-        let took = format_duration(Duration::from_secs_f64(took.max(0.)));
+        let entries = last
+            .into_iter()
+            .map(|(when, took, outcome, summary)| {
+                let mut parts = when.split('|');
+                let day = parts.next().unwrap_or_default().trim_start_matches('0');
+                let month = parts.next().and_then(|month| month.parse::<usize>().ok()).unwrap_or(1);
+                let time = parts.next().unwrap_or_default();
+                let month = MONTHS.get(month.wrapping_sub(1)).copied().unwrap_or_default();
+                let took = format_duration(Duration::from_secs_f64(took.max(0.)));
+                (
+                    format!("{day} {month}, {time}  ·  {took}  ·  {outcome}"),
+                    summary.replace("oracle cards", "unique cards"),
+                )
+            })
+            .collect::<Vec<_>>();
         this.update(cx, |page, cx| {
-            page.last_run_text = format!("{day} {month}, {time}  ·  {took}  ·  {outcome}");
-            page.last_run_details = summary.replace("oracle cards", "unique cards");
+            if let Some((when, _)) = entries.first() {
+                page.last_run_text = when.clone();
+            }
+            page.history = entries;
             cx.notify();
         })
     }
@@ -877,119 +917,6 @@ impl SyncPage {
         self.log.update(cx, |log, cx| {
             log.push(line, cx);
         });
-    }
-}
-
-impl Render for SyncPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.busy;
-        let mut actions = vec![
-            ui::icon_button("open-image-folder", IconName::FolderOpen, "Open image folder")
-                .on_click(
-                    cx.listener(|page, _, _, _| events::open_folder(&page.services.card_images.images_directory())),
-                )
-                .into_any_element(),
-        ];
-        if self.has_failures {
-            actions.push(
-                ui::secondary_button(
-                    "retry-failed",
-                    format!("Retry {} failed", self.images_failed),
-                    Some(IconName::RotateCw),
-                )
-                .tooltip("Download the card images that failed again; their reasons are in the activity log")
-                .disabled(busy)
-                .on_click(cx.listener(|page, _, _, cx| page.retry_failed(cx)))
-                .into_any_element(),
-            );
-        }
-        actions.push(ui::run_button(
-            "sync-now",
-            busy,
-            IconName::RefreshCw,
-            "Sync now",
-            busy,
-            !busy,
-            cx.listener(|page, _, _, cx| page.sync(cx)),
-            cx.listener(|page, _, _, cx| page.cancel(cx)),
-        ));
-
-        let stages = self.stages.each_ref().map(SyncStage::view);
-        let progress = gpui_kit::component::v_flex()
-            .gap(px(12.))
-            .child(ui::section(Some("Sync progress"), None, vec![]).child(ui::stage_list("sync-stages", &stages)))
-            .when(!busy, |el| {
-                el.child(
-                    ui::section(Some("Previous sync"), Some(&self.last_run_text), vec![]).gap(px(6.)).children(
-                        self.last_run_details
-                            .split(". ")
-                            .filter(|detail| !detail.is_empty())
-                            .map(|detail| ui::muted(detail.trim_end_matches('.').to_owned())),
-                    ),
-                )
-            });
-        ui::page("sync-page", false)
-            .child(ui::page_header(
-                DISPLAY_NAME,
-                DESCRIPTION,
-                Some(ui::status_pill(self.freshness_tone, self.freshness_text.clone())),
-                actions,
-            ))
-            // Errors stay until dismissed, with the full detail one click away.
-            .children((!self.error_message.is_empty()).then(|| {
-                ui::error_alert(
-                    self.error_message.clone(),
-                    cx.listener(|page, _, _, cx| page.copy_error(cx)),
-                    cx.listener(|page, _, _, cx| page.dismiss_error(cx)),
-                )
-            }))
-            .child(
-                ui::section(
-                    Some("Image download records"),
-                    if busy || self.status != "Ready." {
-                        Some(&self.status)
-                    } else {
-                        Some("Counts reflect recorded downloads. Sync now checks for missing files on this PC.")
-                    },
-                    vec![
-                        ui::secondary_button(
-                            "show-inventory",
-                            if self.show_inventory { "Hide totals" } else { "Catalogue totals" },
-                            None,
-                        )
-                        .on_click(cx.listener(|p, _, _, cx| {
-                            p.show_inventory = !p.show_inventory;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                    ],
-                )
-                .child(ui::stats(vec![
-                    ui::stat_tile("Card images", self.images_cached.clone(), Some(&self.images_caption)),
-                    ui::stat_tile(
-                        "Awaiting download",
-                        if busy { "Updating…".to_owned() } else { self.missing.clone() },
-                        Some("Cards and printings"),
-                    ),
-                    ui::stat_tile("Failed downloads", self.images_failed.clone(), Some("Cards and printings")),
-                    ui::stat_tile("Recorded size", self.disk_used.clone(), Some("Cards and printings")),
-                ]))
-                .when(self.stages[IMAGES].status == RUNNING, |el| {
-                    el.child(
-                        div().mt(px(12.)).child(Progress::new("images-progress").value(self.images_percent as f32)),
-                    )
-                })
-                .when(self.show_inventory, |el| {
-                    el.child(
-                        ui::muted(format!(
-                            "{} printings  ·  {} unique cards  ·  {} sets",
-                            self.printings, self.oracle_cards, self.sets
-                        ))
-                        .mt(px(12.)),
-                    )
-                }),
-            )
-            .child(ui::split(progress, self.log.clone(), window))
     }
 }
 

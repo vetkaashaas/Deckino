@@ -25,6 +25,8 @@ struct AppAssets;
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         Ok(Some(Cow::Borrowed(match path {
+            "deckino/catalogue.png" => include_bytes!("../assets/catalogue.png"),
+            "deckino/bucket.png" => include_bytes!("../assets/bucket.png"),
             "deckino/logo-original.svg" => include_bytes!("../assets/logo-original.svg"),
             "deckino/icon-white.svg" => include_bytes!("../assets/icon-white.svg"),
             _ => return gpui_kit::assets::AllAssets.load(path),

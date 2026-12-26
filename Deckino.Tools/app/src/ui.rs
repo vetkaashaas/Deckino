@@ -301,50 +301,6 @@ pub struct Stage {
     pub shows_progress: bool,
 }
 
-/// The stages of a job: a dot, the name, the detail and, while it runs, a bar.
-pub fn stage_list(id: &str, stages: &[Stage]) -> Div {
-    v_flex().children(stages.iter().enumerate().map(|(index, stage)| {
-        let tone = status_tone(&stage.status);
-        v_flex()
-            .py(px(9.))
-            .when(index > 0, |el| el.border_t_1().border_color(theme::color_alpha(0xFFFFFF0F)))
-            .child(
-                h_flex()
-                    .gap(px(12.))
-                    .justify_between()
-                    .child(
-                        h_flex()
-                            .gap(px(12.))
-                            .min_w_0()
-                            .child(dot(SharedString::from(format!("{id}-dot-{index}")), tone, tone == Tone::Accent))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(stage.name.clone()),
-                            ),
-                    )
-                    .children(stage.duration.clone().map(|duration| {
-                        div()
-                            .font_family(theme::MONO_FONT)
-                            .text_size(px(12.))
-                            .text_color(theme::text_muted())
-                            .child(duration)
-                    })),
-            )
-            .child(div().pl(px(22.)).child(muted(stage.detail.clone())))
-            .when(stage.shows_progress, |el| {
-                el.child(
-                    div().pl(px(22.)).mt(px(6.)).child(
-                        Progress::new(SharedString::from(format!("{id}-progress-{index}")))
-                            .value(stage.progress_percent.unwrap_or(0.)),
-                    ),
-                )
-            })
-    }))
-}
-
 /// The steps of a job as a numbered timeline: one line of detail for the step running and those with a warning or
 /// failure only (what a step that went well did is in the log).
 pub fn step_list(id: &str, stages: &[Stage]) -> Div {

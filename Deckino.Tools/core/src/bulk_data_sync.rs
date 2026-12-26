@@ -41,6 +41,27 @@ impl BulkSyncStatus {
     }
 }
 
+/// A preview owns the staged download. A subsequent sync can import the same version directly.
+pub struct PrintingPreview {
+    path: PathBuf,
+    version: String,
+    pub by_set: Vec<(String, usize)>,
+    pub cards: usize,
+    pub printings: usize,
+}
+
+impl PrintingPreview {
+    pub fn matches(&self, file: &BulkFreshness) -> bool {
+        file.remote_updated_at == self.version && !file.up_to_date()
+    }
+}
+
+impl Drop for PrintingPreview {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// One Scryfall bulk file as Scryfall last published it and as this computer last imported it.
 #[derive(Clone, Debug)]
 pub struct BulkFreshness {
@@ -187,12 +208,76 @@ impl BulkDataSyncService {
         })
     }
 
+    /// Explicitly requested by the user. The metadata endpoint alone has no per-set changes.
+    pub async fn preview_printings(
+        &self,
+        progress: &(dyn Fn(BulkSyncStatus) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<PrintingPreview> {
+        let entry = self
+            .get_bulk_entries(cancel)
+            .await?
+            .into_iter()
+            .find(|f| f.r#type == "default_cards")
+            .ok_or_else(|| anyhow!("Missing Scryfall printings file."))?;
+        std::fs::create_dir_all(self.options.bulk_directory())?;
+        let name = format!("preview-{}", uuid::Uuid::new_v4());
+        let mut preview = PrintingPreview {
+            path: self.options.bulk_directory().join(format!("{name}.download")),
+            version: entry.updated_at.clone(),
+            by_set: Vec::new(),
+            cards: 0,
+            printings: 0,
+        };
+        self.download_to_file(&entry, &name, progress, cancel).await?;
+        progress(BulkSyncStatus::new("Comparing paper printings", 0, None, BulkSyncPhase::Importing));
+        run_blocking(|| {
+            let connection = self.database.open()?;
+            let ids = |sql: &str| -> rusqlite::Result<HashSet<String>> {
+                connection.prepare(sql)?.query_map([], |row| row.get(0))?.collect()
+            };
+            let known = ids("SELECT scryfall_id FROM cards")?;
+            let mut oracles = ids("SELECT oracle_id FROM oracle_cards")?;
+            let mut sets = HashMap::new();
+            let reader = BufReader::new(MultiGzDecoder::new(std::fs::File::open(&preview.path)?));
+            for line in reader.lines() {
+                check(cancel)?;
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Some(card) = serde_json::from_str::<Option<ScryfallCardDto>>(&line)? else { continue };
+                if card.set.is_empty() || !card.is_available_in_paper() || known.contains(&card.id) {
+                    continue;
+                }
+                preview.printings += 1;
+                if card_rows(&card).0.oracle_id.is_some_and(|id| oracles.insert(id)) {
+                    preview.cards += 1;
+                }
+                let name = format!("{}  ·  {}", card.set.to_uppercase(), card.set_name.unwrap_or_default());
+                *sets.entry(name).or_insert(0usize) += 1;
+            }
+            preview.by_set = sets.into_iter().collect();
+            preview.by_set.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            Ok(preview)
+        })
+    }
+
     /// Every paper printing (Scryfall's default_cards) joins the catalogue, and the faces of each artwork printed more
     /// than once that card_images doesn't hold (it keeps one printing per artwork) queue in printing_images: the set
-    /// identifier tells those printings apart. Runs from the Set Identifier page, not every Scryfall Sync: the file
+    /// identifier tells those printings apart. The file
     /// is several hundred MB and its images ~10 GB. Needs oracle_cards imported first (`sync_all`).
     pub async fn sync_printings(
         &self,
+        progress: &(dyn Fn(BulkSyncStatus) + Send + Sync),
+        cancel: &CancellationToken,
+    ) -> Result<PrintingSyncResult> {
+        self.sync_previewed_printings(None, progress, cancel).await
+    }
+
+    pub async fn sync_previewed_printings(
+        &self,
+        preview: Option<PrintingPreview>,
         progress: &(dyn Fn(BulkSyncStatus) + Send + Sync),
         cancel: &CancellationToken,
     ) -> Result<PrintingSyncResult> {
@@ -205,8 +290,13 @@ impl BulkDataSyncService {
             .ok_or_else(|| anyhow!("Scryfall's bulk data lists no default_cards file."))?;
         let mut printings_imported = None;
         if !self.is_up_to_date("default_cards", &entry.updated_at)? {
-            progress(BulkSyncStatus::new("downloading default_cards", 0, None, BulkSyncPhase::Downloading));
-            let file = self.download_to_file(entry, "default_cards", progress, cancel).await?;
+            let file =
+                if let Some(staged) = preview.as_ref().filter(|p| p.version == entry.updated_at && p.path.is_file()) {
+                    staged.path.clone()
+                } else {
+                    progress(BulkSyncStatus::new("downloading default_cards", 0, None, BulkSyncPhase::Downloading));
+                    self.download_to_file(entry, "default_cards", progress, cancel).await?
+                };
             progress(BulkSyncStatus::new("importing printings", 0, None, BulkSyncPhase::Importing));
             printings_imported = Some(run_blocking(|| self.import_default_cards(&file, progress, cancel))?);
             std::fs::remove_file(&file)?;

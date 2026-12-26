@@ -1,5 +1,5 @@
 //! Model Sync (the C# ModelSyncViewModel and ModelSync.tsx): training runs from the bucket, and the models the app
-//! downloads. The bucket connection lives on Dataset Sync.
+//! downloads. The bucket connection lives on S3 Bucket Sync.
 
 use deckino_core::n0;
 use std::rc::Rc;
@@ -26,7 +26,7 @@ const DESCRIPTION: &str =
     "Pull training runs from the bucket to this PC, and publish the current models for the app to download.";
 /// Sent on the pull's progress channel once the run is imported and its phone files are being made.
 const PHONE_FILES: i32 = -1;
-const NOT_CONNECTED: &str = "Connect the bucket on Dataset Sync to see the training runs.";
+const NOT_CONNECTED: &str = "Connect the bucket on S3 Bucket Sync to see the training runs.";
 
 pub fn entry(services: Arc<Services>, _window: &mut Window, cx: &mut App) -> PageEntry {
     let view = cx.new(|_| ModelSyncPage::new(services));
@@ -104,7 +104,7 @@ impl ModelSyncPage {
         }
     }
 
-    // The connection is saved on Dataset Sync, so it is read again each time this page opens.
+    // The connection is saved on S3 Bucket Sync, so it is read again each time this page opens.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.is_configured = self.services.camera_dataset_sync.load_credentials().is_some();
         if !self.is_configured {
@@ -618,7 +618,7 @@ impl Render for ModelSyncPage {
         .child(ui::muted(if self.is_configured {
             self.publish_status.clone()
         } else {
-            "Connect storage in Dataset Sync to publish models.".into()
+            "Connect storage in S3 Bucket Sync to publish models.".into()
         }))
         .child(
             v_flex()
@@ -634,7 +634,7 @@ impl Render for ModelSyncPage {
         } else if self.runs.is_empty() {
             ui::empty_state(
                 IconName::CloudDownload,
-                if self.is_configured { "No training runs available" } else { "Connect storage in Dataset Sync" },
+                if self.is_configured { "No training runs available" } else { "Connect storage in S3 Bucket Sync" },
                 Some(if self.is_configured {
                     "Refresh after a training run has uploaded."
                 } else {

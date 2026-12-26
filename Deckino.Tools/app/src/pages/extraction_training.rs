@@ -792,7 +792,7 @@ async fn share_run(
                     zip_path.display()
                 )
             } else {
-                "Not uploaded to the bucket: connect it on Dataset Sync; the next start uploads it.".to_string()
+                "Not uploaded to the bucket: connect it on S3 Bucket Sync; the next start uploads it.".to_string()
             },
             None,
         );

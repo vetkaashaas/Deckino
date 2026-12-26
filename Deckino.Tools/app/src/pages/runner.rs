@@ -1028,7 +1028,7 @@ pub(super) async fn share_run(
 ) -> String {
     let runs = &services.training_run_sync;
     if !runs.is_configured() {
-        return " Not uploaded: connect the bucket on Dataset Sync; the next start uploads it.".into();
+        return " Not uploaded: connect the bucket on S3 Bucket Sync; the next start uploads it.".into();
     }
     status(format!("Uploading {model_version} to the bucket…"));
     match runs.upload(kind, model_version, zip_path, cancel).await {
